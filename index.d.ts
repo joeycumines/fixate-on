@@ -238,9 +238,13 @@ export interface JudgeContext {
 /** Options for the built-in child-session judge, used when `childSessionJudge` is `true`. */
 export interface JudgeOptions {
   /** How long, in milliseconds, the built-in judge waits for a verdict from its
-   * child OpenCode session. On timeout the claim is rejected and the goal is
-   * paused. Operational failures follow {@link failurePolicy}.
-   * @default 120000 */
+   * child OpenCode session. Verification of a substantial goal can legitimately
+   * take minutes, so the default is a generous 30 minutes. Set `0` to disable
+   * the deadline entirely (no timer, no child abort). A positive value bounds a
+   * hung host operation: on timeout the child is aborted and deleted, the claim
+   * is rejected, and the goal is paused. Operational failures follow
+   * {@link failurePolicy}.
+   * @default 1800000 */
   timeoutMs?: number;
   /** The result used when the child-session API is unavailable, returns a
    * malformed response, throws, or times out. A rejected claim or an invalid

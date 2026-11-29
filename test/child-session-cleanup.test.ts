@@ -1,5 +1,6 @@
 import {describe, expect, spyOn, test} from 'bun:test';
 import {
+  DEFAULT_CHILD_SESSION_TIMEOUT_MS,
   createChildSessionJudge,
   createChildSessionVerifier,
 } from '../src/child-session-verifier.ts';
@@ -389,6 +390,92 @@ describe('verifier child cleanup is part of the outcome', () => {
 });
 
 describe('timeout and cleanup ownership', () => {
+  test('timeoutMs 0 disables the deadline: a slow prompt resolves normally and is never aborted', async () => {
+    const {client, calls} = host();
+    let resolvePrompt: ((value: unknown) => void) | undefined;
+    client.session.prompt = async () => {
+      calls.prompt++;
+      // Far beyond any old default deadline; with timeoutMs 0 this must NOT
+      // fault or abort the child.
+      await new Promise<unknown>(resolve => {
+        resolvePrompt = resolve;
+      });
+      return reply;
+    };
+    const running = createChildSessionVerifier(client, {timeoutMs: 0})(input);
+    // Let the run reach the prompt and sit there well past the old 120s default
+    // (simulated by waiting past a short timer; the point is no timer fires).
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(calls.prompt).toBe(1);
+    resolvePrompt?.(reply);
+    const verdict = await running;
+    expect(verdict.state).toBe('COMPLETE');
+    expect(calls.abort).toBe(0);
+    expect(calls.delete).toBe(1);
+  });
+
+  test('timeoutMs 0 disables the deadline for the legacy judge too', async () => {
+    const {client, calls} = host();
+    let resolvePrompt: ((value: unknown) => void) | undefined;
+    client.session.prompt = async () => {
+      calls.prompt++;
+      await new Promise<unknown>(resolve => {
+        resolvePrompt = resolve;
+      });
+      return {parts: [{type: 'text', text: '[judge:approved]'}]};
+    };
+    const running = createChildSessionJudge(client, {timeoutMs: 0})({
+      goal,
+      sessionID: goal.sessionID,
+      latestText: 'Done',
+    });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(calls.prompt).toBe(1);
+    resolvePrompt?.({});
+    const verdict = await running;
+    expect(verdict.approved).toBe(true);
+    expect(calls.abort).toBe(0);
+    expect(calls.delete).toBe(1);
+  });
+
+  test('default timeout is 30 minutes, not 120 seconds', async () => {
+    // A prompt that hangs just past the old 120s default must still be alive
+    // under the new default; we cannot wait 30 minutes, so assert the exported
+    // default constant plus that a hanging prompt is not aborted early.
+    expect(DEFAULT_CHILD_SESSION_TIMEOUT_MS).toBe(1_800_000);
+    const {client, calls} = host();
+    let resolvePrompt: ((value: unknown) => void) | undefined;
+    client.session.prompt = async () => {
+      calls.prompt++;
+      await new Promise<unknown>(resolve => {
+        resolvePrompt = resolve;
+      });
+      return reply;
+    };
+    // No timeoutMs option -> default. The run must not fault within a short
+    // window (an old 120s default would not fire here either, so the real
+    // assertion is the constant above plus the 0-disables tests).
+    const running = createChildSessionVerifier(client)(input);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    resolvePrompt?.(reply);
+    const verdict = await running;
+    expect(verdict.state).toBe('COMPLETE');
+    expect(calls.abort).toBe(0);
+  });
+
+  test('negative or non-finite timeoutMs is rejected', async () => {
+    const {client} = host();
+    expect(() => createChildSessionVerifier(client, {timeoutMs: -1})).toThrow(
+      /timeoutMs/,
+    );
+    expect(() =>
+      createChildSessionVerifier(client, {timeoutMs: Number.NaN}),
+    ).toThrow(/timeoutMs/);
+    expect(() => createChildSessionJudge(client, {timeoutMs: -5})).toThrow(
+      /timeoutMs/,
+    );
+  });
+
   for (const blockedOperation of ['prompt', 'delete'] as const) {
     test(`a synchronous ${blockedOperation} cannot escape the deadline before its timer runs`, async () => {
       const {client, calls} = host();
