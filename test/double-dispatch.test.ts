@@ -254,8 +254,14 @@ describe('v1 double-dispatch guard (hook + command template)', () => {
       },
     );
 
-    // The goal was paused: the message is human steering, not the host's echo.
-    expect(await goalStatus(hooks, sessionID)).toBe('paused');
+    // Human steering is recorded as an intervention, not swallowed by the echo
+    // guard as the host's own replay. Under the pause removal that means the goal
+    // stays active (no pause) and the session records the human turn.
+    expect(await goalStatus(hooks, sessionID)).toBe('active');
+    const runtime = (
+      hooks as unknown as {runtime?: {userInterventions: Map<string, unknown>}}
+    ).runtime;
+    expect(runtime?.userInterventions.get(sessionID)).toBeDefined();
   });
 
   test('a duplicate whose echo is NOT byte-identical still creates only one goal', async () => {

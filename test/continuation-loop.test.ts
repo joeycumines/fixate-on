@@ -307,13 +307,12 @@ test('decideContinuation returns continue by default', () => {
   expect(result.type).toBe('continue');
 });
 
-test('decideContinuation pauses on user intervention', () => {
+test('decideContinuation waits (does not pause) on user intervention', () => {
+  // An unanswered human turn holds the idle without changing goal state; the goal
+  // stays active and the next idle after the host answers continues.
   const ctx = makeIdleContext({userInterventionDetected: true});
   const result = decideContinuation(ctx, defaultOpts);
-  expect(result.type).toBe('pause');
-  if (result.type === 'pause') {
-    expect(result.stopReason).toBe('user intervention');
-  }
+  expect(result.type).toBe('wait');
 });
 
 test('decideContinuation applies pending intent when valid', () => {

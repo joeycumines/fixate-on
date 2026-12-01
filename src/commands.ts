@@ -88,6 +88,8 @@ export interface CommandOutcome {
    * attachments with the correct goal under concurrent commands.
    */
   targetGoalId?: string;
+  /** The target run captured before persistence; never adopt a later run. */
+  targetRunId?: string;
   /** The semantic revision accepted by this command, before persistence awaits. */
   targetRevision?: number;
 }
@@ -96,11 +98,13 @@ const passOutcome = (
   text: string,
   targetGoalId?: string,
   targetRevision?: number,
+  targetRunId?: string,
 ): CommandOutcome => ({
   ok: true,
   text,
   ...(targetGoalId ? {targetGoalId} : {}),
   ...(targetRevision !== undefined ? {targetRevision} : {}),
+  ...(targetRunId ? {targetRunId} : {}),
 });
 const failOutcome = (text: string): CommandOutcome => ({ok: false, text});
 
@@ -329,7 +333,7 @@ export async function handleCommandOutcome(
     if (goal.status !== 'active') {
       // Render through the shared label so the internal ledger token is not exposed.
       return passOutcome(
-        `Goal is already paused (${stopReasonLabel(goal.stopReason, goal.status, goal.stoppedAt, Date.now(), goal.updatedAt) || goal.status}).`,
+        `Goal is already paused (${stopReasonLabel(goal.stopReason) || goal.status}).`,
       );
     }
     const pauseResult = await machine.transition('paused', {
@@ -402,6 +406,7 @@ export async function handleCommandOutcome(
         'Goal is already running.',
         goal.goalId,
         goal.revision,
+        goal.runId,
       );
     }
     if (TERMINAL_STATUSES.has(goal.status)) {
@@ -425,6 +430,7 @@ export async function handleCommandOutcome(
       `Goal resumed: ${goal.condition} (turn count restarted at 0 for a fresh budget window.)`,
       goal.goalId,
       resumeResult.revision,
+      goal.runId,
     );
   }
 
@@ -611,6 +617,7 @@ export async function handleCommandOutcome(
       ].join('\n'),
       editGoal.goalId,
       edited.revision,
+      editGoal.runId,
     );
   }
 
@@ -766,6 +773,7 @@ export async function handleCommandOutcome(
         ].join('\n'),
         targetGoalId: addedGoalId,
         targetRevision: addedRevision,
+        targetRunId: addedGoal.runId,
       };
     }
     return {
@@ -773,6 +781,7 @@ export async function handleCommandOutcome(
       text: `Added and focused new goal: ${parsed.condition}`,
       targetGoalId: addedGoalId,
       targetRevision: addedRevision,
+      targetRunId: addedGoal.runId,
     };
   }
 
@@ -802,6 +811,7 @@ export async function handleCommandOutcome(
     }
 
     let firstGoalId: string | null = null;
+    let firstRunId: string | undefined;
     let firstRevision: number | undefined;
     for (let i = 0; i < objectives.length; i++) {
       const machine = session.createGoal(objectives[i], {
@@ -811,6 +821,7 @@ export async function handleCommandOutcome(
       });
       if (i === 0) {
         firstGoalId = machine.state.goalId;
+        firstRunId = machine.state.runId;
         firstRevision = machine.snapshot().revision;
       } else {
         await machine.mutate(
@@ -842,6 +853,7 @@ export async function handleCommandOutcome(
       lines.join('\n'),
       firstGoalId ?? undefined,
       firstRevision,
+      firstRunId,
     );
   }
 
@@ -941,7 +953,12 @@ export async function handleCommandOutcome(
   lines.push(
     'When the goal is fully satisfied, call update_goal with status "complete". If you are truly blocked and need the user, call update_goal with status "blocked".',
   );
-  return passOutcome(lines.join('\n'), createdGoal.goalId, createdRevision);
+  return passOutcome(
+    lines.join('\n'),
+    createdGoal.goalId,
+    createdRevision,
+    createdGoal.runId,
+  );
 }
 
 // Re-export formatters and parsers for backwards compatibility with existing consumers.

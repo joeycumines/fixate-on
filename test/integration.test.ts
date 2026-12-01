@@ -887,7 +887,7 @@ test('decideContinuation returns continue for active goal with no limits', () =>
   expect(decision.type).toBe('continue');
 });
 
-test('decideContinuation returns pause on user intervention', () => {
+test('decideContinuation waits (does not pause) on user intervention', () => {
   const goal = createGoalState('s1', 'test');
   const policy = createLoopPolicy();
   const decision = policy.decideContinuation({
@@ -901,10 +901,7 @@ test('decideContinuation returns pause on user intervention', () => {
     userInterventionDetected: true,
     activationBoundary: false,
   });
-  expect(decision.type).toBe('pause');
-  if (decision.type === 'pause') {
-    expect(decision.stopReason).toBe('user intervention');
-  }
+  expect(decision.type).toBe('wait');
 });
 
 test('budgetLimitNeeded detects when token budget is exceeded', () => {
@@ -2747,7 +2744,7 @@ test('system.transform handles null output without throwing', async () => {
   expect(threw).toBe(false);
 });
 
-test('chat.message with /goalsomething pauses goal (not a command)', async () => {
+test('chat.message with /goalsomething leaves the goal active (not a command, not a pause)', async () => {
   const {hooks} = await makePlugin();
   await runGoalCommand(hooks, 's1', 'test goal');
   await hooks['chat.message']!(
@@ -2755,12 +2752,10 @@ test('chat.message with /goalsomething pauses goal (not a command)', async () =>
     {parts: [{type: 'text', text: '/goalsomething'}]},
   );
   const status = await runGoalCommand(hooks, 's1', 'status --verbose');
-  // PAUSED-VISIBILITY-1: the INVARIANT is that a human message pauses the goal
-  // and the pause is VISIBLE in status. The reason's wording was re-specified
-  // because the raw ledger token is no longer rendered — the user reported goals
-  // reading as bare "paused" while the model was still working.
-  expect(status).toContain('paused');
-  expect(status).toContain('yielding to your message; re-arms automatically');
+  // A non-command chat line is ordinary steering now: the goal stays active and
+  // is not paused by a message.
+  expect(status).toContain('Active goal');
+  expect(status).not.toContain('yielding to your message');
 });
 
 test('chat.message with /goal status does NOT pause goal (legitimate command)', async () => {

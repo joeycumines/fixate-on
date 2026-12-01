@@ -5,13 +5,13 @@
  * - system.transform avoids volatile per-turn fields (token/turn counts) to
  *   preserve prefix caching across steady-state continuations; it updates only
  *   on status transitions and objective edits.
- * - chat.message pauses the active goal on user intervention ("latest wins").
+ * - chat.message pauses the active goal on an explicit stop directive ("latest wins");
+ *   ordinary human messages no longer pause a goal.
  * - session.idle drives the continuation loop.
  */
 
 import type {GoalStateMachine} from './state-machine.ts';
 import {createIdlePoller, evaluateQuietWindow} from './idle-poll.ts';
-import {USER_INTERVENTION_STOP_REASON} from './status-label.ts';
 import {
   findNewestMessage,
   getMessageID,
@@ -258,15 +258,10 @@ export function createHooks(deps: HookDeps): PluginHooks {
         const runnable = machines.some(m => {
           const g = m.snapshot();
           if (g.status === 'active' || g.finalizing) return true;
-          if (
-            g.status === 'paused' &&
-            g.stopReason === USER_INTERVENTION_STOP_REASON &&
-            !g.finalizing &&
-            !m.isTerminal()
-          )
-            return true;
           // Allow recovery-pending sessions to synthesize a single idle so the
-          // recovery path can execute on hosts without native idle events.
+          // recovery path can execute on hosts without native idle events. A
+          // `user intervention` pause is NOT re-driven here: ordinary human
+          // messages no longer create one, and a legacy one requires /goal resume.
           return (
             recoveryPendingHere &&
             g.status === 'paused' &&
@@ -281,6 +276,7 @@ export function createHooks(deps: HookDeps): PluginHooks {
         const observedGoals = machines.map(machine => ({
           machine,
           goal: machine.snapshot(),
+          controlEpoch: machine.currentControlEpoch,
         }));
         let messages: unknown[];
         try {
@@ -294,13 +290,13 @@ export function createHooks(deps: HookDeps): PluginHooks {
             'Failed to read session state during idle polling',
             error,
           );
-          for (const {machine, goal} of observedGoals) {
+          for (const {machine, goal, controlEpoch} of observedGoals) {
             await recordIdleReadFailure(
               sessionID,
               session,
               machine,
               deps,
-              goal,
+              {...goal, controlEpoch},
               error,
             );
           }

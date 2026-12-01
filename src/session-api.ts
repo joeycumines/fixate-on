@@ -24,6 +24,11 @@ const REPLAY_SAFE_OPERATIONS = new Set(['messages', 'get']);
 
 export type SdkShape = 'flat' | 'legacy';
 
+export interface PromptAsyncOptions {
+  /** Throws if this continuation no longer owns the turn before host admission. */
+  assertActive?: () => void;
+}
+
 export interface SessionApiOptions {
   preferredShape?: SdkShape;
   /** Opt-in adapters can stop a pending prompt before its next host call. */
@@ -40,6 +45,8 @@ export interface SessionClientCapabilities {
   promptAbortSignal?: boolean;
   /** The adapter can run a callback after activation and before admitting input. */
   promptAdmissionHook?: boolean;
+  /** Rechecks per-call continuation ownership after asynchronous preparation. */
+  promptAsyncActiveGuard?: boolean;
   /** Reads the host's durable session totals before a continuation decision. */
   readCumulativeUsage?: (sessionID: string) => Promise<unknown>;
   selectAgent?: (sessionID: string, agent: string) => Promise<void>;
@@ -61,6 +68,7 @@ export interface OpenCodeSessionApi {
   promptAsync: (
     sessionID: string,
     input: {parts?: unknown[]} & Record<string, unknown>,
+    options?: PromptAsyncOptions,
   ) => Promise<unknown>;
   createChild: (
     parentID: string,
@@ -204,6 +212,7 @@ export function createOpenCodeSessionApi(
     operation: string,
     flatInput: Record<string, unknown>,
     legacyInput: Record<string, unknown>,
+    promptAsyncOptions?: PromptAsyncOptions,
   ): Promise<T> {
     const method = sessionClient.session[operation];
     if (typeof method !== 'function') {
@@ -216,20 +225,26 @@ export function createOpenCodeSessionApi(
     const firstShape: SdkShape = knownShape ?? preferredShape;
     const firstInput = firstShape === 'flat' ? flatInput : legacyInput;
     try {
+      if (operation === 'promptAsync') promptAsyncOptions?.assertActive?.();
       // Only adapters advertising this convention receive the request option.
       // Deletion/abort stay usable after cancellation so cleanup can finish.
       const response =
-        operation === 'prompt' &&
-        (capabilities?.promptAbortSignal || capabilities?.promptAdmissionHook)
+        operation === 'promptAsync' && capabilities?.promptAsyncActiveGuard
           ? await method.call(sessionClient.session, firstInput, {
-              ...(capabilities.promptAbortSignal
-                ? {signal: options.signal}
-                : {}),
-              ...(capabilities.promptAdmissionHook
-                ? {beforeAdmission: options.beforePromptAdmission}
-                : {}),
+              assertActive: promptAsyncOptions?.assertActive,
             })
-          : await method.call(sessionClient.session, firstInput);
+          : operation === 'prompt' &&
+              (capabilities?.promptAbortSignal ||
+                capabilities?.promptAdmissionHook)
+            ? await method.call(sessionClient.session, firstInput, {
+                ...(capabilities.promptAbortSignal
+                  ? {signal: options.signal}
+                  : {}),
+                ...(capabilities.promptAdmissionHook
+                  ? {beforeAdmission: options.beforePromptAdmission}
+                  : {}),
+              })
+            : await method.call(sessionClient.session, firstInput);
       const unwrapped = unwrapData(response, operation) as T;
       shapes.set(operation, firstShape);
       return unwrapped;
@@ -293,11 +308,13 @@ export function createOpenCodeSessionApi(
     promptAsync(
       sessionID: string,
       input: {parts?: unknown[]} & Record<string, unknown> = {},
+      promptAsyncOptions?: PromptAsyncOptions,
     ): Promise<unknown> {
       return invoke(
         'promptAsync',
         {sessionID, ...input},
         {path: {id: sessionID}, body: input},
+        promptAsyncOptions,
       );
     },
     createChild(

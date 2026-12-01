@@ -11,7 +11,7 @@ import type {ContinuationDecision, IdleContext} from './continuation-loop.ts';
 import {validatePendingIntent} from './continuation-loop.ts';
 import type {HookDeps, SessionContext} from './hooks-types.ts';
 import {executeContinuation} from './hooks-continuation.ts';
-import {createGoalWorkScope} from './hooks-work-scope.ts';
+import {createGoalWorkScope} from './goal-work-scope.ts';
 import {scanPrematureExit} from './stop-guard.ts';
 import {runCompletionGate} from './completion-gate-run.ts';
 import {buildContinueMessage, renderStopLimit} from './steering.ts';
@@ -51,6 +51,12 @@ export async function executeDecision(
       );
       return;
 
+    case 'wait':
+      // A human turn is pending. Hold this idle without touching state: the goal
+      // stays active and the loop continues on the next idle once the host has
+      // answered the message. No transition, prompt, or persistence here.
+      return;
+
     case 'pause': {
       if (
         !(await scope.transition('paused', {
@@ -62,7 +68,7 @@ export async function executeDecision(
       )
         return;
       // Auto-promote next goal in ordered sequences so execution does not stall silently.
-      if (session.autoPromote && session.isOrdered()) {
+      if (scope.current() && session.autoPromote && session.isOrdered()) {
         await session.autoPromote();
       }
       break;
@@ -114,9 +120,11 @@ export async function executeDecision(
           promptInput as unknown as {
             parts: unknown[];
           } & Record<string, unknown>,
+          {assertActive: scope.assertCurrent},
         );
       } catch (error) {
-        await deps.logError('Failed to send budget limit prompt', error);
+        if (scope.current())
+          await deps.logError('Failed to send budget limit prompt', error);
       } finally {
         releasePrompt();
       }
@@ -129,278 +137,250 @@ export async function executeDecision(
 
     case 'apply-pending-intent': {
       const goal = machine.snapshot();
-      const validation = validatePendingIntent(decision.intent, goal);
-      if (!validation.valid) {
-        // Discard stale intent and re-evaluate continuation policy.
-        session.setPendingIntent(machine.snapshot().goalId, null);
-        const policy = deps.getLoopPolicy();
-        const idleCtx: IdleContext = {
-          goal: machine.snapshot(),
-          pendingIntent: null,
-          latestOutputTokens: null,
-          latestHasToolCall: false,
-          latestHasThinkingTokens: false,
-          assistantChanged: false,
-          assistantRepeated: false,
-          userInterventionDetected: false,
-          activationBoundary: false,
-        };
-        const newDecision = policy.decideContinuation(idleCtx);
-        await executeDecision(newDecision, sessionID, session, machine, deps);
-        return;
-      }
-
-      const targetStatus = decision.intent.targetStatus;
-      if (targetStatus === 'complete') {
-        // Verification pipeline:
-        // 1. Advisory phrase triage (captures context for potential recovery prompts).
-        // 2. Candidate identity capture (git HEAD + diff digest).
-        // 3. Resolve and run verifier (gmake target -> judge -> unavailable).
-        // 4. Evaluate verdict (fail-closed).
-        // 5. Settle, recover, or escalate.
-        // The verifier is authoritative; phrase triage cannot override it.
-        const triage =
-          goal.languageTriage !== false
-            ? scanPrematureExit(goal.lastAssistantText || '')
-            : {tier: 'none' as const, reason: ''};
-        const triageReason = triage.tier === 'phrase' ? triage.reason : null;
-        // Track the message ID to detect if a new assistant message arrived during
-        // verifier execution, bypassing revision CAS checks.
-        const preRunAssistantID = goal.lastAssistantMessageID;
-
-        if (deps.completionGate) {
-          await runCompletionGate({
-            goal,
-            machine,
-            session,
-            sessionID,
-            deps: {...deps, completionGate: deps.completionGate},
-            triageReason,
-            preRunAssistantID,
-            sendRecoveryPrompt: a =>
-              sendRecoveryPrompt(
-                a.sessionID,
-                session,
-                a.machine,
-                deps,
-                a.verdict,
-                a.recovery,
-                a.nextState,
-                a.phraseReason,
-                a.claimText,
-              ),
-          });
-          break;
+      try {
+        const validation = validatePendingIntent(decision.intent, goal);
+        if (!validation.valid) {
+          // Discard stale intent and re-evaluate continuation policy.
+          session.setPendingIntent(machine.snapshot().goalId, null);
+          const policy = deps.getLoopPolicy();
+          const idleCtx: IdleContext = {
+            goal: machine.snapshot(),
+            pendingIntent: null,
+            latestOutputTokens: null,
+            latestHasToolCall: false,
+            latestHasThinkingTokens: false,
+            assistantChanged: false,
+            assistantRepeated: false,
+            userInterventionDetected: false,
+            activationBoundary: false,
+          };
+          const newDecision = policy.decideContinuation(idleCtx);
+          await executeDecision(newDecision, sessionID, session, machine, deps);
+          return;
         }
 
-        // Backward compatibility fallback for custom completionJudge implementations.
-        if (deps.completionJudge) {
-          let judgeResult;
-          try {
-            judgeResult = await deps.completionJudge({
-              goal: machine.snapshot(),
+        const targetStatus = decision.intent.targetStatus;
+        if (targetStatus === 'complete') {
+          // Verification pipeline:
+          // 1. Advisory phrase triage (captures context for potential recovery prompts).
+          // 2. Candidate identity capture (git HEAD + diff digest).
+          // 3. Resolve and run the configured judge.
+          // 4. Evaluate verdict (fail-closed).
+          // 5. Settle, recover, or escalate.
+          // The verifier is authoritative; phrase triage cannot override it.
+          const triage =
+            goal.languageTriage !== false
+              ? scanPrematureExit(goal.lastAssistantText || '')
+              : {tier: 'none' as const, reason: ''};
+          const triageReason = triage.tier === 'phrase' ? triage.reason : null;
+          // Track the message ID to detect if a new assistant message arrived during
+          // verifier execution, bypassing revision CAS checks.
+          const preRunAssistantID = goal.lastAssistantMessageID;
+
+          if (deps.completionGate) {
+            await runCompletionGate({
+              goal,
+              machine,
+              session,
               sessionID,
-              latestText: goal.lastAssistantText || '',
+              deps: {...deps, completionGate: deps.completionGate},
+              triageReason,
+              preRunAssistantID,
+              sendRecoveryPrompt: a =>
+                sendRecoveryPrompt(
+                  a.sessionID,
+                  session,
+                  a.machine,
+                  deps,
+                  a.verdict,
+                  a.recovery,
+                  a.nextState,
+                  a.phraseReason,
+                  a.claimText,
+                ),
             });
-          } catch (err) {
-            judgeResult = {
-              approved: false,
-              reason: `judge error: ${err instanceof Error ? err.message : String(err)}`,
-            };
+            break;
           }
-          if (!judgeResult.approved) {
-            await machine.recordClaim({
-              actor: 'agent',
-              claimedStatus: 'complete',
-              claimText:
-                goal.lastAssistantText || 'update_goal { status: complete }',
-              check: {
-                path: 'judge',
-                verdict: 'JUDGE_REJECTED',
-                evidence: [
-                  judgeResult.reason || 'the judge rejected the claim',
-                ],
-                timestamp: Date.now(),
-              },
-              outcome: {
-                status: 'claim-refuted',
-                detail: judgeResult.reason || 'the judge rejected the claim',
-                timestamp: Date.now(),
-              },
-            });
-            const currentStatus = machine.snapshot().status;
-            if (currentStatus === 'paused' || currentStatus === 'blocked') {
-              await machine.mutate(
+
+          // Custom completionJudge implementations obey the same ownership rules
+          // as the main gate. A later human turn owns both the state and its reason.
+          if (deps.completionJudge) {
+            let judgeResult;
+            try {
+              judgeResult = await deps.completionJudge({
+                goal: machine.snapshot(),
+                sessionID,
+                latestText: goal.lastAssistantText || '',
+              });
+            } catch (err) {
+              judgeResult = {
+                approved: false,
+                reason: `judge error: ${err instanceof Error ? err.message : String(err)}`,
+              };
+            }
+            if (!scope.current()) return;
+            const reason = judgeResult.reason || 'the judge rejected the claim';
+            if (
+              !(await scope.recordClaim({
+                actor: 'agent',
+                claimedStatus: 'complete',
+                claimText:
+                  goal.lastAssistantText || 'update_goal { status: complete }',
+                check: {
+                  path: 'judge',
+                  verdict: judgeResult.approved
+                    ? 'JUDGE_APPROVED'
+                    : 'JUDGE_REJECTED',
+                  evidence: [
+                    judgeResult.approved
+                      ? 'The judge approved completion.'
+                      : reason,
+                  ],
+                  timestamp: Date.now(),
+                },
+                outcome: {
+                  status: judgeResult.approved
+                    ? 'verified-complete'
+                    : 'claim-refuted',
+                  detail: judgeResult.approved
+                    ? 'The judge approved completion.'
+                    : reason,
+                  timestamp: Date.now(),
+                },
+              }))
+            )
+              return;
+            if (!judgeResult.approved) {
+              if (
+                !(await scope.transition('paused', {
+                  source: 'update_goal',
+                  stopReason: 'judge rejected',
+                  detail: reason,
+                }))
+              )
+                return;
+              if (
+                !(await scope.mutate(
+                  g => {
+                    g.lastStatus = `The judge rejected the claim: ${reason}`;
+                  },
+                  {
+                    source: 'update_goal',
+                    detail: "Set last status to the judge's rejection reason",
+                    skipPersist: true,
+                  },
+                ))
+              )
+                return;
+              if (!scope.current()) return;
+              session.setPendingIntent(goal.goalId, null);
+              await scope.persist();
+              return;
+            }
+          } else {
+            if (
+              !(await scope.recordClaim({
+                actor: 'agent',
+                claimedStatus: 'complete',
+                claimText:
+                  goal.lastAssistantText || 'update_goal { status: complete }',
+                check: {
+                  path: 'none',
+                  verdict: 'NONE',
+                  evidence: [],
+                  timestamp: Date.now(),
+                },
+                outcome: {
+                  status: 'unverifiable-claim',
+                  detail: 'No verifier configured',
+                  timestamp: Date.now(),
+                },
+              }))
+            )
+              return;
+            if (
+              !(await scope.mutate(
                 g => {
-                  g.stopReason = 'judge rejected';
-                  g.lastStatus = `The judge rejected the claim: ${judgeResult.reason || 'the judge rejected the claim'}`;
+                  g.stopReason = 'completion verification unavailable';
+                  g.lastStatus =
+                    'Completion verification unavailable: no verifier configured';
                 },
                 {
                   source: 'update_goal',
-                  detail: `The judge rejected the claim: ${judgeResult.reason || 'the judge rejected the claim'}`,
+                  detail: 'Completion check abstained without a verifier',
                 },
-              );
-              session.setPendingIntent(machine.snapshot().goalId, null);
-              await session.persist();
+              ))
+            )
               return;
-            }
-
-            const rejectResult = await machine.transition('paused', {
-              source: 'update_goal',
-              stopReason: 'judge rejected',
-              detail: judgeResult.reason || 'the judge rejected the claim',
-            });
-            if (!rejectResult.ok) {
-              await deps.logError(
-                'Failed to transition to paused after the judge rejected the claim',
-                rejectResult.error,
-              );
-            }
-            await machine.mutate(
-              g => {
-                g.lastStatus = `The judge rejected the claim: ${judgeResult.reason || 'the judge rejected the claim'}`;
-              },
-              {
-                source: 'update_goal',
-                detail: "Set last status to the judge's rejection reason",
-                skipPersist: true,
-              },
-            );
-            session.setPendingIntent(machine.snapshot().goalId, null);
-            await session.persist();
-            return;
-          }
-          await machine.recordClaim({
-            actor: 'agent',
-            claimedStatus: 'complete',
-            claimText:
-              goal.lastAssistantText || 'update_goal { status: complete }',
-            check: {
-              path: 'judge',
-              verdict: 'JUDGE_APPROVED',
-              evidence: ['The judge approved completion.'],
-              timestamp: Date.now(),
-            },
-            outcome: {
-              status: 'verified-complete',
-              detail: 'The judge approved completion.',
-              timestamp: Date.now(),
-            },
-          });
-          const postJudgeStatus = machine.snapshot().status;
-          if (postJudgeStatus !== 'active') {
-            session.setPendingIntent(machine.snapshot().goalId, null);
-            await session.persist();
-            return;
-          }
-        } else {
-          await machine.recordClaim({
-            actor: 'agent',
-            claimedStatus: 'complete',
-            claimText:
-              goal.lastAssistantText || 'update_goal { status: complete }',
-            check: {
-              path: 'none',
-              verdict: 'NONE',
-              evidence: [],
-              timestamp: Date.now(),
-            },
-            outcome: {
-              status: 'unverifiable-claim',
-              detail: 'No verifier configured',
-              timestamp: Date.now(),
-            },
-          });
-          await machine.mutate(
-            g => {
-              g.stopReason = 'completion verification unavailable';
-              g.lastStatus =
-                'Completion verification unavailable: no verifier configured';
-            },
-            {
-              source: 'update_goal',
-              detail: 'Completion check abstained without a verifier',
-            },
-          );
-          session.setPendingIntent(machine.snapshot().goalId, null);
-          await session.persist();
-          if (deps.announceGoalDecision) {
-            await deps.announceGoalDecision(
+            if (!scope.current()) return;
+            session.setPendingIntent(goal.goalId, null);
+            if (!(await scope.persist()) || !scope.current()) return;
+            await deps.announceGoalDecision?.(
               sessionID,
               'Completion verification unavailable: no verifier configured. Goal remains active; no completion was recorded.',
             );
+            return;
           }
-          return;
+
+          if (
+            !(await scope.transition('complete', {
+              source: 'update_goal',
+              stopReason: 'completed (judge approved)',
+              detail:
+                'Goal marked complete via update_goal tool (pending intent applied)',
+            }))
+          )
+            return;
+        } else if (targetStatus === 'blocked') {
+          const blockedReason = goal.lastAssistantText
+            ? summarizeText(goal.lastAssistantText, 200)
+            : 'Marked blocked via update_goal tool';
+          if (
+            !(await scope.recordClaim({
+              actor: 'agent',
+              claimedStatus: 'blocked',
+              claimText:
+                goal.lastAssistantText || 'update_goal { status: blocked }',
+              check: {
+                path: 'none',
+                verdict: 'BLOCKED',
+                evidence: [],
+                timestamp: Date.now(),
+              },
+              outcome: {
+                status: 'blocked-acknowledged',
+                detail: blockedReason,
+                timestamp: Date.now(),
+              },
+            }))
+          )
+            return;
+          if (
+            !(await scope.transition('blocked', {
+              source: 'update_goal',
+              stopReason: 'blocked',
+              blockedReason,
+              detail:
+                'Goal marked blocked via update_goal tool (pending intent applied)',
+            }))
+          )
+            return;
         }
 
-        const completeResult = await machine.transition('complete', {
-          source: 'update_goal',
-          stopReason: 'completed (judge approved)',
-          detail:
-            'Goal marked complete via update_goal tool (pending intent applied)',
-        });
-        if (!completeResult.ok) {
-          await deps.logError(
-            'Failed to transition to complete (pending intent)',
-            completeResult.error,
-          );
-          session.setPendingIntent(machine.snapshot().goalId, null);
+        if (!scope.current()) return;
+        session.setPendingIntent(machine.snapshot().goalId, null);
+        if (!(await scope.persist())) return;
+
+        if (scope.current() && session.autoPromote && session.isOrdered()) {
+          await session.autoPromote();
+        }
+        if (targetStatus === 'complete') {
+          await session.removeGoal(goal.goalId, 'update_goal');
           await session.persist();
-          return;
         }
-      } else if (targetStatus === 'blocked') {
-        const blockedReason = goal.lastAssistantText
-          ? summarizeText(goal.lastAssistantText, 200)
-          : 'Marked blocked via update_goal tool';
-        await machine.recordClaim({
-          actor: 'agent',
-          claimedStatus: 'blocked',
-          claimText:
-            goal.lastAssistantText || 'update_goal { status: blocked }',
-          check: {
-            path: 'none',
-            verdict: 'BLOCKED',
-            evidence: [],
-            timestamp: Date.now(),
-          },
-          outcome: {
-            status: 'blocked-acknowledged',
-            detail: blockedReason,
-            timestamp: Date.now(),
-          },
-        });
-        const blockedResult = await machine.transition('blocked', {
-          source: 'update_goal',
-          stopReason: 'blocked',
-          blockedReason,
-          detail:
-            'Goal marked blocked via update_goal tool (pending intent applied)',
-        });
-        if (!blockedResult.ok) {
-          await deps.logError(
-            'Failed to transition to blocked (pending intent)',
-            blockedResult.error,
-          );
-          session.setPendingIntent(machine.snapshot().goalId, null);
-          await session.persist();
-          return;
-        }
-      }
-
-      session.setPendingIntent(machine.snapshot().goalId, null);
-      await session.persist();
-
-      // Auto-promote on terminal status to prevent ordered sequences from stalling.
-      if (
-        session.autoPromote &&
-        session.isOrdered() &&
-        (targetStatus === 'complete' || targetStatus === 'blocked')
-      ) {
-        await session.autoPromote();
-      }
-      if (targetStatus === 'complete') {
-        await session.removeGoal(goal.goalId, 'update_goal');
-        await session.persist();
+      } finally {
+        if (session.getPendingIntent(goal.goalId) === decision.intent)
+          session.setPendingIntent(goal.goalId, null);
       }
       break;
     }
@@ -421,18 +401,23 @@ export async function executeDecision(
       const stopMessage = renderStopLimit(stopGoal, decision.reason);
       const releasePrompt = acquirePromptInFlight(deps.runtime, sessionID);
       try {
-        await sessionApi.promptAsync(sessionID, {
-          parts: [
-            {
-              type: 'text',
-              text: stopMessage,
-              metadata: {[GOAL_TUI_METADATA_KEY]: {kind: 'continuation'}},
-              synthetic: true,
-            },
-          ],
-        });
+        await sessionApi.promptAsync(
+          sessionID,
+          {
+            parts: [
+              {
+                type: 'text',
+                text: stopMessage,
+                metadata: {[GOAL_TUI_METADATA_KEY]: {kind: 'continuation'}},
+                synthetic: true,
+              },
+            ],
+          },
+          {assertActive: scope.assertCurrent},
+        );
       } catch (error) {
-        await deps.logError('Failed to send stop wrap-up prompt', error);
+        if (scope.current())
+          await deps.logError('Failed to send stop wrap-up prompt', error);
       } finally {
         releasePrompt();
       }
@@ -504,9 +489,10 @@ export async function sendRecoveryPrompt(
   );
 
   // Clear pending intent to grant the agent a recovery turn to address outstanding verification gates.
+  if (!scope.current()) return;
   session.setPendingIntent(machine.snapshot().goalId, null);
   await machine.addNotice('premature-exit', message, {guard: scope.current});
-  if (!(await scope.persist())) return;
+  if (!(await scope.persist()) || !scope.current()) return;
 
   if (deps.announceGoalDecision) {
     await deps.announceGoalDecision(
@@ -537,9 +523,11 @@ export async function sendRecoveryPrompt(
       promptInput as unknown as {
         parts: unknown[];
       } & Record<string, unknown>,
+      {assertActive: scope.assertCurrent},
     );
   } catch (error) {
-    await deps.logError('Failed to send recovery prompt', error);
+    if (scope.current())
+      await deps.logError('Failed to send recovery prompt', error);
   } finally {
     releasePrompt();
   }

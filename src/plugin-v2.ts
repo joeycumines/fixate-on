@@ -44,6 +44,7 @@ import {
 import {
   isMissingSessionError,
   SessionApiError,
+  type PromptAsyncOptions,
   type SessionClientCapabilities,
 } from './session-api.ts';
 import {createGoalOutputPublisher} from './plugin-v2-command-output.ts';
@@ -94,12 +95,19 @@ export function createV2ClientShim(
 
   // v1 promptAsync callers mark steers with `synthetic: true`. Route to v2's
   // synthetic op to wake execution without injecting a genuine user turn.
-  const promptAsync: V2SessionOp = async input => {
+  const promptAsync = async (
+    input: Record<string, unknown>,
+    options?: PromptAsyncOptions,
+  ): Promise<unknown> => {
+    options?.assertActive?.();
     const translated = v1PartsToV2Text(input);
     const asyncSessionID = translated.sessionID ?? '';
     if (translated.agent && asyncSessionID) {
       await selectAgent(asyncSessionID, translated.agent);
     }
+    // Agent selection may yield to a new human turn. No await may separate this
+    // check from submitting the continuation to the host.
+    options?.assertActive?.();
     return session.synthetic({
       sessionID: asyncSessionID,
       text: translated.text,
@@ -336,6 +344,7 @@ export function createV2ClientShim(
       deleteSession: typeof session.remove === 'function',
       promptAbortSignal: true,
       promptAdmissionHook: true,
+      promptAsyncActiveGuard: true,
       readCumulativeUsage: sessionID => get({sessionID}),
       selectAgent,
       readFreshMessages: (sessionID, options) =>

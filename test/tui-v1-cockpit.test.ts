@@ -533,7 +533,7 @@ describe('cockpit navigation flow', () => {
     // After several polls it means what it should: the loop has demonstrably
     // ticked, it read the CONFIGURED root, and it did NOT announce a goal that
     // was already there — because the loop's first tick is a silent baseline,
-    // which is the property `toastYieldIsNotAMoment` depends on. If the loop had
+    // which is the property `toastBootGoalIsNotAMoment` depends on. If the loop had
     // been reading the default root instead, this goal would still be silent, so
     // the control does not distinguish the roots — it establishes that the
     // positive assertion below came from the loop's `create` synthesis and not

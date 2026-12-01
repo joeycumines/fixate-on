@@ -84,7 +84,10 @@ test('another goal, another session, or an old run cannot fence this goal', asyn
   }
 });
 
-for (const text of ['stop', 'Please work on the documentation first.']) {
+for (const [text, expected] of [
+  ['stop', 'explicit pause'],
+  ['Please work on the documentation first.', 'wait'],
+] as const) {
   test(`retained inputs still allow human intervention: ${text}`, async () => {
     const f = createIdleStateFixture();
     retainInputs(f);
@@ -97,10 +100,14 @@ for (const text of ['stop', 'Please work on the documentation first.']) {
       sessionID: f.session.sessionID,
       id: 'human-intervention-idle',
     });
-    expect(f.machine.snapshot().status).toBe('paused');
-    expect(f.machine.snapshot().stopReason).toBe(
-      text === 'stop' ? 'explicit pause' : 'user intervention',
-    );
+    if (expected === 'wait') {
+      // Ordinary steering holds the continuation without pausing the goal.
+      expect(f.machine.snapshot().status).toBe('active');
+      expect(f.machine.snapshot().stopReason).not.toBe('user intervention');
+    } else {
+      expect(f.machine.snapshot().status).toBe('paused');
+      expect(f.machine.snapshot().stopReason).toBe('explicit pause');
+    }
     expect(f.prompts).toHaveLength(0);
     expect(
       f.runtime.pendingKickoffDispatch
@@ -214,10 +221,15 @@ test('lost kickoff inputs never override the reason for a human pause', async ()
     const f = createIdleStateFixture({kickoffAdmissionPending: true});
     f.setMessages([{id: 'human', role: 'user', parts: [{type: 'text', text}]}]);
     await f.idle();
-    expect(f.machine.snapshot().status).toBe('paused');
-    expect(f.machine.snapshot().stopReason).toBe(
-      text === 'stop' ? 'explicit pause' : 'user intervention',
-    );
+    if (text === 'stop') {
+      expect(f.machine.snapshot().status).toBe('paused');
+      expect(f.machine.snapshot().stopReason).toBe('explicit pause');
+    } else {
+      // Ordinary steering is not a pause; the goal stays active.
+      expect(f.machine.snapshot().status).toBe('active');
+      expect(f.machine.snapshot().stopReason).not.toBe('user intervention');
+    }
+    // The lost-inputs path must not stomp the human turn either way.
     expect(f.machine.snapshot().kickoffAdmissionPending).toBe(true);
     expect(f.prompts).toHaveLength(0);
     expect(f.announcements.every(m => !m.includes('kickoff inputs'))).toBe(

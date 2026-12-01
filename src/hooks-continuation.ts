@@ -6,7 +6,7 @@ import type {
   GoalStateMachine,
   MutationOptions,
 } from './state-machine.ts';
-import {createGoalWorkScope} from './hooks-work-scope.ts';
+import {createGoalWorkScope} from './goal-work-scope.ts';
 import {isDeferError, isSessionGoneError} from './hooks-errors.ts';
 import {acquirePromptInFlight} from './session-runtime.ts';
 import {GOAL_TUI_METADATA_KEY} from './tui-state.ts';
@@ -43,10 +43,9 @@ export async function executeContinuation(
   )
     return;
 
-  // The private token owns only this prompt's finalizing flag. A transition
-  // clears the claim; another continuation gets a distinct token even if the
-  // host reuses its last assistant ID. Semantic agent bookkeeping and rejected
-  // mutations may copy the claim without transferring ownership of the flag.
+  // The private token owns this attempt's preparation and finalizing flag. A
+  // transition clears the claim; another continuation gets a distinct token.
+  // Agent bookkeeping may copy the claim without transferring its ownership.
   const owner = Symbol();
   const claim = {
     runId: goal.runId,
@@ -54,25 +53,30 @@ export async function executeContinuation(
     [PROMPT_OWNER]: owner,
     [PROMPT_EPOCH]: controlEpoch,
   };
-  const ownsPrompt = (current: Readonly<GoalState> = machine.snapshot()) =>
+  const ownsPreparation = (current: Readonly<GoalState> = machine.snapshot()) =>
     scope.ownsMachine() &&
-    machine.currentControlEpoch === controlEpoch &&
     current.runId === goal.runId &&
     current.status === goal.status &&
     (current.continuationClaim as typeof claim | null)?.[PROMPT_OWNER] ===
       owner;
-  const installed = await machine.mutate(
-    g => {
-      g.continuationClaim = claim;
-    },
-    {
-      source: 'idle-handler',
-      detail: 'Set continuation claim',
-      skipPersist: true,
-      guard: scope.current,
-    },
-  );
-  if (!installed.ok || !ownsPrompt()) return;
+  const ownsPrompt = (current: Readonly<GoalState> = machine.snapshot()) =>
+    ownsPreparation(current) && machine.currentControlEpoch === controlEpoch;
+
+  // One preparation transaction is released if no host call was made. Restore
+  // only values still owned by this preparation, preserving later bookkeeping
+  // (including agent progress) and every configured brake.
+  const restorePreparation: Array<(current: GoalState) => void> = [];
+  const preparedField = <K extends keyof GoalState>(
+    current: GoalState,
+    key: K,
+    value: GoalState[K],
+  ) => {
+    const before = current[key];
+    current[key] = value;
+    restorePreparation.push(g => {
+      if (g[key] === value) g[key] = before;
+    });
+  };
 
   // Agent bookkeeping may settle while persistence is awaited. It neither
   // transfers this attempt's owner nor changes the user's control boundary.
@@ -89,68 +93,75 @@ export async function executeContinuation(
     return result.ok && ownsPrompt();
   };
 
-  if (
-    !(await prepare(
+  let response: {error?: {name?: string; message?: string}} = {};
+  let promptDeferred = false;
+  let promptInvoked = false;
+  let cancelledBeforeSubmission = false;
+  let deliveredGoal: GoalState | undefined;
+  let releasePrompt = () => {};
+  try {
+    const installed = await machine.mutate(
       g => {
-        g.turnCount += 1;
-        g.lastContinueAt = Date.now();
-        if (!g.blockedAssertedThisTurn) g.blockedTurns = 0;
-        g.blockedAssertedThisTurn = false;
-        if (!decision.budgetWrapup && !decision.budgetLimit)
-          g.lastStatus = `Continuing after assistant turn ${g.turnCount}.`;
-      },
-      {source: 'idle-handler', detail: 'Incremented turn count'},
-    ))
-  )
-    return;
-
-  if (decision.budgetLimit || decision.budgetWrapup) {
-    if (
-      !(await prepare(
-        g => {
-          g.finalizing = true;
-          if (decision.budgetLimit) {
-            g.budgetLimitReported = true;
-            g.stopReason = 'budget exhausted';
-          } else {
-            g.budgetWrapupSent = true;
-            g.stopReason = 'budget wrap-up requested';
-          }
-        },
-        {source: 'idle-handler', detail: 'Set finalizing state'},
-      ))
-    )
-      return;
-  }
-
-  const message = buildContinueMessage(machine.snapshot(), {
-    budgetLimit: decision.budgetLimit,
-    budgetWrapup: decision.budgetWrapup,
-    repetitionWarning: opts.repetitionWarning,
-    warnTurnsRemaining: deps.warnTurnsRemaining,
-    warnDurationMsRemaining: deps.warnDurationMsRemaining,
-    warnTokensRemaining: deps.warnTokensRemaining,
-  });
-  if (
-    !(await prepare(
-      g => {
-        g.pendingNotices = [];
-        g.objectiveUpdatedPending = false;
+        g.continuationClaim = claim;
       },
       {
         source: 'idle-handler',
-        detail: 'Prepared continuation notices and objective update',
-        skipRevision: true,
+        detail: 'Set continuation claim',
         skipPersist: true,
+        guard: scope.current,
       },
-    ))
-  )
-    return;
+    );
+    if (!installed.ok || !ownsPrompt()) return;
+    if (
+      !(await prepare(
+        g => {
+          preparedField(g, 'turnCount', g.turnCount + 1);
+          preparedField(g, 'lastContinueAt', Date.now());
+          if (!g.blockedAssertedThisTurn) preparedField(g, 'blockedTurns', 0);
+          preparedField(g, 'blockedAssertedThisTurn', false);
+          if (!decision.budgetWrapup && !decision.budgetLimit)
+            preparedField(
+              g,
+              'lastStatus',
+              `Continuing after assistant turn ${g.turnCount}.`,
+            );
+        },
+        {source: 'idle-handler', detail: 'Incremented turn count'},
+      ))
+    )
+      return;
 
-  let response: {error?: {name?: string; message?: string}} = {};
-  let promptDeferred = false;
-  const releasePrompt = acquirePromptInFlight(runtime, sessionID);
-  try {
+    if (decision.budgetLimit || decision.budgetWrapup) {
+      if (
+        !(await prepare(
+          g => {
+            preparedField(g, 'finalizing', true);
+            if (decision.budgetLimit) {
+              preparedField(g, 'budgetLimitReported', true);
+              preparedField(g, 'stopReason', 'budget exhausted');
+            } else {
+              preparedField(g, 'budgetWrapupSent', true);
+              preparedField(g, 'stopReason', 'budget wrap-up requested');
+            }
+          },
+          {source: 'idle-handler', detail: 'Set finalizing state'},
+        ))
+      )
+        return;
+    }
+
+    // Notices stay pending until the host accepts this prompt. Clearing them
+    // before an awaited preparation loses them when the human takes the turn.
+    deliveredGoal = machine.snapshot();
+    const message = buildContinueMessage(deliveredGoal, {
+      budgetLimit: decision.budgetLimit,
+      budgetWrapup: decision.budgetWrapup,
+      repetitionWarning: opts.repetitionWarning,
+      warnTurnsRemaining: deps.warnTurnsRemaining,
+      warnDurationMsRemaining: deps.warnDurationMsRemaining,
+      warnTokensRemaining: deps.warnTokensRemaining,
+    });
+    releasePrompt = acquirePromptInFlight(runtime, sessionID);
     const promptInput: {parts: unknown[]} & Record<string, unknown> = {
       parts: [
         {
@@ -162,19 +173,48 @@ export async function executeContinuation(
       ],
     };
     if (opts.inheritedAgent) promptInput.agent = opts.inheritedAgent;
-    response =
-      (await deps.sessionApi.promptAsync(sessionID, promptInput)) ?? {};
-    promptDeferred = isDeferError(response.error);
-  } catch (error) {
-    const detail = {
-      name: error instanceof Error ? error.name : 'unknown',
-      message: error instanceof Error ? error.message : String(error),
-    };
-    promptDeferred = isDeferError(detail);
-    response = {error: detail};
+    try {
+      promptInvoked = true;
+      response =
+        (await deps.sessionApi.promptAsync(sessionID, promptInput, {
+          assertActive: () => {
+            if (!ownsPrompt()) {
+              // Both adapters run this guard before their host call, never
+              // after it. A guard refusal establishes that nothing was sent;
+              // other transport failures do not establish that fact.
+              cancelledBeforeSubmission = true;
+              throw new DOMException(
+                'Continuation was superseded',
+                'AbortError',
+              );
+            }
+          },
+        })) ?? {};
+      promptDeferred = isDeferError(response.error);
+    } catch (error) {
+      const detail = {
+        name: error instanceof Error ? error.name : 'unknown',
+        message: error instanceof Error ? error.message : String(error),
+      };
+      promptDeferred = isDeferError(detail);
+      response = {error: detail};
+    }
   } finally {
     releasePrompt();
-    if (machine.state.finalizing) {
+    if (!promptInvoked || cancelledBeforeSubmission) {
+      await machine.mutate(
+        g => {
+          for (const restore of restorePreparation.reverse()) restore(g);
+          g.continuationClaim = null;
+        },
+        {
+          source: 'idle-handler',
+          detail: 'Released unsubmitted continuation preparation',
+          guard: ownsPreparation,
+          skipRevision: true,
+        },
+      );
+    } else if (machine.state.finalizing) {
       await machine.mutate(
         g => {
           g.finalizing = false;
@@ -188,13 +228,7 @@ export async function executeContinuation(
         {
           source: 'idle-handler',
           detail: 'Cleared finalizing',
-          guard: current =>
-            scope.ownsMachine() &&
-            current.runId === goal.runId &&
-            (current.continuationClaim as typeof claim | null)?.[
-              PROMPT_OWNER
-            ] === owner &&
-            current.finalizing,
+          guard: current => ownsPreparation(current) && current.finalizing,
           // Prompt settlement is bookkeeping. A completion intent created by
           // that prompt must keep the revision it captured while executing.
           skipRevision: true,
@@ -290,6 +324,25 @@ export async function executeContinuation(
         runtime?.deferCounts.delete(deferKey);
         deferralEpochs.delete(machine);
         g.promptFailures = 0;
+        // Remove only notices included in this accepted prompt, preserving
+        // additions while the host was preparing it. A semantic change keeps
+        // the objective-update flag for the next turn instead of losing it.
+        const delivered = new Map<string, number>();
+        const key = (notice: GoalState['pendingNotices'][number]) =>
+          JSON.stringify([notice.kind, notice.message, notice.timestamp]);
+        for (const notice of deliveredGoal?.pendingNotices ?? []) {
+          const id = key(notice);
+          delivered.set(id, (delivered.get(id) ?? 0) + 1);
+        }
+        g.pendingNotices = g.pendingNotices.filter(notice => {
+          const id = key(notice);
+          const remaining = delivered.get(id) ?? 0;
+          if (!remaining) return true;
+          delivered.set(id, remaining - 1);
+          return false;
+        });
+        if (g.revision === deliveredGoal?.revision)
+          g.objectiveUpdatedPending = false;
       },
       {
         source: 'idle-handler',

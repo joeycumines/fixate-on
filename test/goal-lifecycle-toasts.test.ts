@@ -33,7 +33,6 @@ import {
   type GoalTuiSnapshot,
 } from '../src/tui-state.ts';
 import {createDiskRefreshLoop} from '../src/tui-companion-refresh.ts';
-import {YIELD_PROMISE_MS} from '../src/status-label.ts';
 import {
   BRIEFING_SESSION_KEY,
   goalNeedsTheUser,
@@ -74,7 +73,7 @@ function snap(overrides: Partial<GoalTuiSnapshot> = {}): GoalTuiSnapshot {
     stopReason: '',
     blockedReason: '',
     // 0 = "not paused", which every `snap` that does not override it means.
-    // A fixture that left this undefined would be read as an overdue yield
+    // A fixture that left this undefined would be read as an unknown stop time
     // whenever it also set stopReason "user intervention" — the same class of
     // fixture bug this file's header warns about, one field over.
     pausedAt: 0,
@@ -128,7 +127,9 @@ describe('a goal is announced when it starts or stops working', () => {
     ).toBe(true);
   });
 
-  test('the post-intervention re-arm toasts', () => {
+  test('a resume out of any paused state toasts', () => {
+    // Any paused -> active boundary is an announcement, whatever the prior stop
+    // reason — including a legacy `user intervention` pause being resumed.
     expect(
       shouldToast(
         transition('paused', {
@@ -272,10 +273,11 @@ describe('what the moment says', () => {
     expect(out.filter(m => m.includes('running again'))).toHaveLength(1);
   });
 
-  test('each real brake and each real resume is announced; a yield cycle is not', () => {
-    // The distinction that matters: a brake the plugin applied and the user
-    // undid later is two real transitions, each worth one sentence. A pause the
-    // plugin made and undid inside its own turn is neither.
+  test('a self-resolving stop produces no toast; a real stop does', () => {
+    // A stop the plugin resolves itself — here a `recovery` pause re-armed on
+    // idle, and a `queued` sequence successor — is not a moment worth a sentence.
+    // A real halt is. Ordinary human messages no longer pause a goal, so
+    // `user intervention` is legacy state and is treated as a real halt.
     const out: string[] = [];
     let now = 210_000;
     const c = new ToastCoalescer(
@@ -287,19 +289,17 @@ describe('what the moment says', () => {
       'ses-1',
     );
     out.length = 0;
-    for (let i = 0; i < 3; i++) {
-      c.accept(
-        transition('active', {
-          status: 'paused',
-          stopReason: 'user intervention',
-        }),
-        'ses-1',
-      );
-      c.accept(transition('paused', {status: 'active'}), 'ses-1');
-      now += TOAST_MIN_INTERVAL_MS + 1;
-      c.flush();
-    }
-    expect(out).toHaveLength(0); // three user messages, no storm
+    expect(
+      shouldToast(
+        transition('active', {status: 'paused', stopReason: 'recovery'}),
+      ),
+    ).toBe(false);
+    expect(
+      shouldToast(
+        transition('active', {status: 'paused', stopReason: 'queued'}),
+      ),
+    ).toBe(false);
+    // A real brake does announce.
     c.accept(
       transition('active', {status: 'paused', stopReason: 'no progress'}),
       'ses-1',
@@ -313,11 +313,17 @@ describe('what the moment says', () => {
     expect(out.filter(m => m.includes('running again'))).toHaveLength(1);
   });
 
-  test('a user-intervention cycle produces no toast at all', () => {
-    // THE regression this policy would otherwise ship. hooks.ts pauses every
-    // active goal on every human message and re-arms it on the next idle, so
-    // treating that pair as two boundaries gave two toasts per goal per message
-    // the user sent. Reproduced by driving the real coalescer: zero.
+  test('a legacy user-intervention pause announces like any other halt', () => {
+    // After the pause removal nothing produces this pause, so it can only be
+    // legacy state. It is not self-resolving, so it toasts as a real stop.
+    expect(
+      shouldToast(
+        transition('active', {
+          status: 'paused',
+          stopReason: 'user intervention',
+        }),
+      ),
+    ).toBe(true);
     const out: string[] = [];
     let now = 300_000;
     const c = new ToastCoalescer(
@@ -329,38 +335,29 @@ describe('what the moment says', () => {
       'ses-1',
     );
     out.length = 0;
-    for (let i = 0; i < 10; i++) {
-      c.accept(
-        transition('active', {
-          status: 'paused',
-          stopReason: 'user intervention',
-        }),
-        'ses-1',
-      );
-      now += 500;
-      c.accept(transition('paused', {status: 'active'}), 'ses-1');
-      now += 500;
-      c.flush();
-    }
-    expect(out).toHaveLength(0);
-  });
-
-  test("a yield is remembered per goal, so another goal's re-arm is still announced", () => {
-    const out: string[] = [];
-    const now = 310_000;
-    const c = new ToastCoalescer(
-      t => out.push(t.message),
-      () => now,
-    );
-    // Goal g1 yields for a user message; goal g2 is promoted from a sequence.
     c.accept(
       transition('active', {
-        goalId: 'g1',
         status: 'paused',
         stopReason: 'user intervention',
       }),
       'ses-1',
     );
+    now += TOAST_MIN_INTERVAL_MS + 1;
+    c.flush();
+    expect(out.filter(m => m.includes('Goal stopped'))).toHaveLength(1);
+  });
+
+  test('a self-resolving stop stays silent even when re-armed', () => {
+    // A `queued` successor promoted via auto-promote does not announce its
+    // precursor stop, but its arrival into `active` is announced once.
+    const out: string[] = [];
+    let now = 310_000;
+    const c = new ToastCoalescer(
+      t => out.push(t.message),
+      () => now,
+    );
+    c.accept(ev('create', {snapshot: snap({goalId: 'g0'})}), 'ses-1');
+    out.length = 0;
     c.accept(
       transition('paused', {
         goalId: 'g2',
@@ -369,37 +366,45 @@ describe('what the moment says', () => {
       }),
       'ses-1',
     );
-    c.accept(transition('paused', {goalId: 'g1', status: 'active'}), 'ses-1');
-    expect(out).toHaveLength(0);
+    now += TOAST_MIN_INTERVAL_MS + 1;
+    c.flush();
+    expect(out).toHaveLength(0); // the queued stop is silent
     c.accept(transition('paused', {goalId: 'g2', status: 'active'}), 'ses-1');
+    now += TOAST_MIN_INTERVAL_MS + 1;
+    c.flush();
     expect(out).toHaveLength(1);
     expect(out[0]).toContain('Goal started');
   });
 
-  test('a user-intervention cycle produces no toast even without a create event', () => {
-    // Same regression as above, driven without the create event: hooks.ts
-    // pauses every active goal on every human message and re-arms it on the
-    // next idle, so treating that pair as two boundaries gave two toasts per
-    // goal per message the user sent. Reproduced by driving the real loop,
-    // this asserts the count: zero.
+  test('with pauses gone from ordinary messages, a resume always announces — there is no suppression set', () => {
+    // The old coalescer tracked `user intervention` pauses and silenced their
+    // re-arm. That mechanism is removed with the pause-on-message behavior:
+    // ordinary messages no longer pause, so there is no churn to suppress, and
+    // any paused -> active boundary announces exactly once.
     const out: string[] = [];
     const now = 300_000;
     const c = new ToastCoalescer(
       t => out.push(t.message),
       () => now,
     );
-    for (let i = 0; i < 10; i++) {
-      c.accept(
-        transition('active', {
-          status: 'paused',
-          stopReason: 'user intervention',
-        }),
-        'ses-1',
-      );
-      c.accept(transition('paused', {status: 'active'}), 'ses-1');
-    }
-    c.flush();
-    expect(out).toHaveLength(0);
+    // A self-resolving STOP is silent (recovery / queued)...
+    expect(
+      shouldToast(
+        transition('active', {status: 'paused', stopReason: 'recovery'}),
+      ),
+    ).toBe(false);
+    expect(
+      shouldToast(
+        transition('active', {status: 'paused', stopReason: 'queued'}),
+      ),
+    ).toBe(false);
+    // ...but its arrival into active is a real start and announces.
+    c.accept(
+      transition('paused', {status: 'active', stopReason: 'recovery'}),
+      'ses-1',
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0]).toContain('Goal started');
   });
 
   test('an explicit /goal pause still announces — it is not a self-cancelling stop', () => {
@@ -723,12 +728,19 @@ describe("one session's traffic cannot silence another's", () => {
 
 describe('goals that are defined but not running', () => {
   test('self-resolving stops are excluded because the active-side toast already covers them', () => {
-    for (const stopReason of ['recovery', 'user intervention', 'queued']) {
+    for (const stopReason of ['recovery', 'queued']) {
       expect(
         goalNeedsTheUser(snap({status: 'paused', stopReason})),
         `${stopReason} resumes on its own`,
       ).toBe(false);
     }
+    // A legacy `user intervention` pause is NOT self-resolving any more: nothing
+    // re-arms it, so it needs the user and must be briefed.
+    expect(
+      goalNeedsTheUser(
+        snap({status: 'paused', stopReason: 'user intervention'}),
+      ),
+    ).toBe(true);
   });
 
   test('a running or finished goal never counts as needing the user', () => {
@@ -1244,59 +1256,38 @@ describe('the v1 companion tells the user', () => {
     );
   });
 
-  test('a yield the plugin can no longer re-arm IS in the briefing', async () => {
-    // The user-visible consequence of. Before the bound, this goal was
-    // paused with stopReason "user intervention", so the briefing EXCLUDED it as
-    // self-resolving and returned null — while every surface rendered "re-arms
-    // automatically". A goal that had stopped and would not restart, and not one
-    // word about it. Asserted on the briefing's OWN return value rather than on
-    // the predicate, because the predicate is the thing that was wrong.
+  test('a legacy user-intervention pause IS in the briefing', async () => {
+    // Ordinary messages no longer pause, so a goal paused with stopReason
+    // "user intervention" can only be legacy state from before the removal. It is
+    // no longer self-resolving, so the briefing for it must fire: a goal that has
+    // stopped and will not restart must not pass silently.
     const toasts: RecordedToast[] = [];
     const dir = await makeStateDir([
       diskGoal({
-        goalId: 'stuck-yield',
+        goalId: 'legacy-pause',
         status: 'paused',
         stopReason: 'user intervention',
-        // The PROMISE instant, which is what the bound reads. A disk fixture that
-        // set only `pausedAt` briefed for the wrong reason: the elapsed clock was
-        // being measured, so the test passed while the promise went unread.
-        stoppedAt: Date.now() - (YIELD_PROMISE_MS + 60_000),
       }),
     ]);
     await initTui(createMockApi(toasts), {directory: dir});
-    // Asserted synchronously, and the delivery IS synchronous: the coalescer
-    // emits on the spot when nothing has been emitted under the briefing key
-    // yet, which is the case in a fresh companion. Measured, after this test had
-    // spent three revisions blaming the 2s rate limit and the 500ms auto-flush
-    // for a failure that was this line's own substring: the message reads
-    // "1 goal needs you", so `.includes("need you")` never matched anything and
-    // the test asserted on an empty array for a goal that had briefed correctly
-    // all along. Two lessons, both already in this file: a failing assertion is
-    // evidence about the ASSERTION before it is evidence about the code, and a
-    // theory about scheduling is a claim until it is measured.
     const briefings = toasts.filter(t => t.message.includes('needs you'));
     expect(briefings).toHaveLength(1);
     expect(briefings[0]!.message).toContain('1 goal needs you');
   });
 
-  test('a yield the plugin CAN still re-arm is NOT in the briefing', async () => {
-    // The control, and the half of the fix that protects the feature. A change
-    // that briefed every yield would pass the test above and stop the plugin
-    // telling the user anything about goals that are about to resume on their
-    // own — the exact thing SELF_RESOLVING_STOP_REASONS exists to avoid.
+  test('a self-resolving stop is NOT in the briefing', async () => {
+    // The control, and the half that protects the feature: a change that briefed
+    // every paused goal would stop the plugin distinguishing goals that are about
+    // to resume on their own from goals that need the user.
     const toasts: RecordedToast[] = [];
     const dir = await makeStateDir([
       diskGoal({
-        goalId: 'brief-yield',
+        goalId: 'recovering',
         status: 'paused',
-        stopReason: 'user intervention',
-        stoppedAt: Date.now() - 20_000,
+        stopReason: 'recovery',
       }),
     ]);
     await initTui(createMockApi(toasts), {directory: dir});
-    // Wait out the coalescer's flush window before asserting ABSENCE, or this
-    // passes for the wrong reason: a toast not yet delivered is
-    // indistinguishable from a toast that will never be delivered.
     expect(toasts.filter(t => t.message.includes('needs you'))).toHaveLength(0);
   });
 

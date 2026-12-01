@@ -132,6 +132,16 @@ export class GoalStateMachine {
   }
 
   /**
+   * Cancel outstanding decisions immediately, without pausing the goal. This
+   * cannot wait for the mutation lock: its owner may be awaiting persistence
+   * while a human message arrives. The epoch is process-local because no
+   * asynchronous work survives a restart.
+   */
+  interruptWork(): void {
+    this.controlEpoch++;
+  }
+
+  /**
    * Create an immutable snapshot for inspection or async operations.
    * Deep-copies mutable fields (history, messageIDs, pendingNotices).
    */
@@ -324,6 +334,11 @@ export class GoalStateMachine {
         );
       }
 
+      const result = {
+        ok: true,
+        revision: this.revision,
+        controlEpoch: this.controlEpoch,
+      };
       if (!opts.skipPersist && this.callbacks.onCommit) {
         await this.callbacks.onCommit(this.snapshot(), {
           source: opts.source,
@@ -333,7 +348,7 @@ export class GoalStateMachine {
         });
       }
 
-      return {ok: true, revision: this.revision};
+      return result;
     });
   }
 
@@ -436,6 +451,11 @@ export class GoalStateMachine {
         );
       }
 
+      const result = {
+        ok: true,
+        revision: this.revision,
+        controlEpoch: this.controlEpoch,
+      };
       if (!opts.skipPersist && this.callbacks.onCommit) {
         await this.callbacks.onCommit(this.snapshot(), {
           source: opts.source,
@@ -445,7 +465,7 @@ export class GoalStateMachine {
         });
       }
 
-      return {ok: true, revision: this.revision};
+      return result;
     });
   }
 
@@ -619,7 +639,8 @@ export class GoalStateMachine {
       claimId?: string;
       timestamp?: number;
     },
-  ): Promise<ClaimRecord> {
+    options: Pick<MutationOptions, 'guard'> = {},
+  ): Promise<TransitionResult> {
     const record: ClaimRecord = {
       claimId: claim.claimId ?? crypto.randomUUID(),
       timestamp: claim.timestamp ?? Date.now(),
@@ -634,7 +655,7 @@ export class GoalStateMachine {
         ...claim.outcome,
       },
     };
-    await this.mutate(
+    return this.mutate(
       g => {
         g.claims.push(record);
         g.lastClaim = record;
@@ -643,9 +664,9 @@ export class GoalStateMachine {
       {
         source: 'update_goal',
         detail: `Recorded claim ${record.claimId}: ${claimQualityLabel(record.outcome.status)}`,
+        guard: options.guard,
       },
     );
-    return record;
   }
 
   /**
@@ -694,7 +715,7 @@ export class GoalStateMachine {
 
   /**
    * Record the stop timestamp. Restamped on every stop to indicate when
-   * the plugin last yielded or made a claim.
+   * the plugin last stopped the goal or made a claim.
    */
   markStopped(): void {
     this.goal.stoppedAt = Date.now();

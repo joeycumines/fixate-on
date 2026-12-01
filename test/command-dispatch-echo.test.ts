@@ -67,8 +67,11 @@ for (const delivery of [undefined, 'queue'] as const) {
         },
       ]);
       await fixture.idle();
-      expect(fixture.machine.state.status).toBe('paused');
-      expect(fixture.machine.state.stopReason).toBe('user intervention');
+      // The genuine human message holds the continuation, but the goal stays
+      // active: it is not paused on ordinary steering.
+      expect(fixture.machine.state.status).toBe('active');
+      expect(fixture.machine.state.stopReason).not.toBe('user intervention');
+      expect(fixture.prompts).toHaveLength(1);
     } finally {
       clock.mockRestore();
     }

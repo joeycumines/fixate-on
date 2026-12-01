@@ -91,7 +91,8 @@ describe('idle progress and delivery classification', () => {
     });
     // The only echo suppression that survives to idle is ID-scoped: the echo
     // that chat.message consumed. A later human message with the same text has
-    // a different ID and must still pause the goal.
+    // a different ID and must still be treated as a human turn (hold the
+    // continuation) rather than being swallowed as an echo.
     recordSlashEchoMessage('session-1', 'slash-echo-1');
     const hooks = createHooks(
       makeDeps(makeSession(machine), [
@@ -108,8 +109,12 @@ describe('idle progress and delivery classification', () => {
       sessionID: 'session-1',
       id: 'idle-human-resume',
     });
-    expect(machine.snapshot().status).toBe('paused');
-    expect(machine.snapshot().stopReason).toBe('user intervention');
+    // The human turn holds the goal; it is not swallowed as an echo (which would
+    // have driven a continuation, bumping turnCount) and it is not paused.
+    expect(machine.snapshot().status).toBe('active');
+    expect(machine.snapshot().stopReason).not.toBe('user intervention');
+    // makeGoal starts at turnCount 1; a driven continuation would increment it.
+    expect(machine.snapshot().turnCount).toBe(1);
   });
 
   test('duplicate idle does not consume no-progress budget for productive work', async () => {

@@ -222,12 +222,13 @@ Active goals are injected into the primary system prompt as user-provided task d
 
 When the session goes idle, the plugin waits `minDelayMs` and checks that the session is still idle and that no human message, newer assistant turn, Plan-agent switch, rejected permission, abort, or provider error intervened. Continuations preserve the initiating turn's agent, provider/model, and variant. If OpenCode reports itself busy, the plugin defers the continuation without consuming turn budget and retries on the next idle, bounded by `maxPromptFailures`.
 
-Sending a message while a goal is active aborts any in-flight continuation and pauses active goals for your turn. When your turn goes idle, goals paused by that interjection re-arm automatically, with two exceptions:
+Sending an ordinary message while a goal is active yields the turn to you. The goal stays **active**, with its objective in the system prompt. The plugin cancels pending continuations and invalidates outstanding completion decisions; OpenCode handles steering the running turn. The loop continues automatically on the next idle after the host has answered your latest message. Direct replies restart the consecutive no-progress and no-tool-call streaks without resetting accumulated turns or token usage.
 
-- Whole-message stop imperatives (`"stop"`, `"pause"`, `"hold off"`, matched conservatively so mixed instructions like `"stop the server then fix tests"` remain normal steering) pause with `explicit pause` and require `/goal resume`.
-- If a yielded turn does not settle within 15 minutes, the goal stops auto-resuming, surfaces as waiting on you, and accepts `/goal resume`.
+- Whole-message stop imperatives (`"stop"`, `"pause"`, `"hold off"`, matched conservatively so mixed instructions like `"stop the server then fix tests"` remain normal steering) pause with `explicit pause` and require `/goal resume`. An explicit stop also requests host interruption when a plugin prompt is in flight.
 
-Messages queued by the host without interrupting a running turn do not pause the goal; the plugin records a notice and history entry and continues the loop.
+Messages queued by the host also leave the goal active. The plugin records a notice and history entry, and continues the loop once the turn settles.
+
+> A goal persisted as `paused` with the legacy `user intervention` stop reason — from an older plugin version whose message handling paused goals — is not resumed automatically. Run `/goal resume` to continue it.
 
 When OpenCode compacts a session, the plugin injects a summary reconstructed from persisted goal state (objective, status, budget usage, recent progress notes, and lifecycle trail) so the goal survives compaction. Because session context is shared, token usage accrues to every unfinished goal in the session.
 
@@ -391,7 +392,7 @@ Start by inspecting the current state, stop reason, brake usage, recorded claims
 
 ### When a goal does not continue
 
-1. Check whether the pause is self-resolving. Goals paused for `user intervention`, `recovery`, or `queued` sequence ordering resume automatically, unless a `user intervention` turn runs longer than 15 minutes without settling. Goals stopped by `explicit pause`, brakes, no-progress or no-tool-call limits, prompt failures, or `recovery exhausted` wait for user action.
+1. Check whether the pause is self-resolving. Goals paused for `recovery` or `queued` sequence ordering resume automatically. Goals stopped by `explicit pause`, brakes, no-progress or no-tool-call limits, prompt failures, `recovery exhausted`, or a legacy `user intervention` pause from an older version wait for user action.
 2. Run `/goal resume` after addressing the cause. This resets the turn count and starts a fresh window for configured per-run limits while keeping the objective and history.
 3. Inspect OpenCode's structured logs for persistence, prompt dispatch, or verifier faults, and verify that the working directory and state root match across server and TUI entries.
 

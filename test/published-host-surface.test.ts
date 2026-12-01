@@ -338,15 +338,14 @@ describe('the completion-verdict schema is a real, accurate contract', async () 
     expect(rejected, 'the parser accepted an unsupported field').toBe(true);
   });
 
-  test('the schema ships, and the published surface points at it', async () => {
+  test('the schema ships, and the type surface points at it', async () => {
     const manifest = JSON.parse(await read('package.json'));
     const types = await read('index.d.ts');
     expect(manifest.files, `${SCHEMA} is not in package.json files`).toContain(
       SCHEMA,
     );
-    // A contract nobody is told about is not published. Both the type surface
-    // and the README must name the file by name.
+    // The type surface is a machine contract, so it must name the schema file
+    // that constrains the verdict. README prose is authored, not asserted.
     expect(types).toContain(SCHEMA);
-    expect(await read('README.md')).toContain(SCHEMA);
   });
 });

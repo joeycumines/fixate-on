@@ -9,9 +9,7 @@ import {PRODUCT_DISPLAY_NAME} from './tui-components.ts';
 import type {GoalStatus} from './state-machine.ts';
 import type {GoalTuiEvent, GoalTuiSnapshot} from './tui-state.ts';
 import {
-  isLiveYield,
   isSelfResolvingStop,
-  isYieldingPause,
   SELF_RESOLVING_STOP_REASONS,
   USER_INTERVENTION_STOP_REASON,
 } from './status-label.ts';
@@ -159,11 +157,6 @@ export function limitPausePhrase(stopReason: string): string | null {
 
 export {SELF_RESOLVING_STOP_REASONS} from './status-label.ts';
 
-/** Stop reasons for user intervention yields whose subsequent re-arm should not be re-announced. */
-export const YIELDING_STOP_REASONS: ReadonlySet<string> = new Set([
-  USER_INTERVENTION_STOP_REASON,
-]);
-
 const NEEDS_YOU_PHRASES: ReadonlyArray<[RegExp, string]> = [
   [/tool surface unavailable/i, 'the goal tools are gone'],
   [
@@ -191,6 +184,10 @@ const MACHINE_STRING = /[()]|\w+:|[a-z][A-Z]|_/;
 
 /** Translates an internal stop reason into a human-readable explanation. */
 export function needsYouReason(stopReason: string): string {
+  // A legacy user-intervention pause: nothing re-arms it, so it reads as a plain
+  // pause that needs /goal resume. Translated here so the raw ledger token never
+  // reaches a reader.
+  if (stopReason === USER_INTERVENTION_STOP_REASON) return 'paused';
   for (const [pattern, phrase] of NEEDS_YOU_PHRASES) {
     if (pattern.test(stopReason)) return phrase;
   }
@@ -203,43 +200,24 @@ export function needsYouReason(stopReason: string): string {
 /** Determines whether a goal is currently halted and requires user intervention to proceed. */
 export function goalNeedsTheUser(
   snapshot: GoalTuiSnapshot,
-  now?: number,
+  _now?: number,
 ): boolean {
   const status = snapshot.status;
   if (status === 'active' || status === 'finalizing' || status === 'complete')
     return false;
-  if (
-    isSelfResolvingStop(
-      status,
-      snapshot.stopReason,
-      snapshot.stoppedAt,
-      now ?? Date.now(),
-      snapshot.updatedAt,
-    )
-  )
-    return false;
+  if (isSelfResolvingStop(status, snapshot.stopReason)) return false;
   return true;
 }
 
 /** Returns the specific reason why a halted goal is waiting for the user. */
-export function reasonForGoal(snapshot: GoalTuiSnapshot, now?: number): string {
+export function reasonForGoal(
+  snapshot: GoalTuiSnapshot,
+  _now?: number,
+): string {
   if (snapshot.status === 'blocked') {
     return snapshot.blockedReason
       ? truncateCondition(snapshot.blockedReason, 40)
       : 'blocked';
-  }
-  // If a yielding pause expires without resuming, report the failure to pick the message back up.
-  if (
-    isYieldingPause(snapshot.status, snapshot.stopReason) &&
-    !isLiveYield(
-      snapshot.status,
-      snapshot.stopReason,
-      snapshot.stoppedAt,
-      now ?? Date.now(),
-      snapshot.updatedAt,
-    )
-  ) {
-    return 'it did not pick your message back up';
   }
   if (snapshot.status === 'budgetLimited' && !snapshot.stopReason)
     return 'the token budget ran out';
@@ -408,8 +386,6 @@ export class ToastCoalescer {
   >();
   /** Tracks active announcements per `session|goal` to avoid duplicate start toasts. */
   private announced = new Set<string>();
-  /** Goals paused for user intervention, awaiting resume. */
-  private yielding = new Set<string>();
   private pumpTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -434,26 +410,12 @@ export class ToastCoalescer {
     if (memoryKey) {
       if (event.kind === 'remove' && event.goalId) {
         this.announced.delete(memoryKey);
-        this.yielding.delete(memoryKey);
       } else if (event.kind === 'create') {
         this.claimStartAnnouncement(sessionKey, goalId);
-      } else if (
-        event.snapshot?.status === 'paused' &&
-        YIELDING_STOP_REASONS.has(event.snapshot.stopReason)
-      ) {
-        // Track yields prior to emission checks so subsequent resumes can be identified and silenced.
-        this.yielding.add(memoryKey);
-        this.pruneRemembered();
       }
     }
     let firstTime = false;
     if (!shouldToast(event)) return;
-    if (side === 'start' && memoryKey) {
-      if (this.yielding.has(memoryKey)) {
-        this.yielding.delete(memoryKey);
-        return;
-      }
-    }
     if (side === 'start' && goalId)
       firstTime = this.claimStartAnnouncement(sessionKey, goalId);
     this.enqueue(sessionKey, formatCuratedToast(event, firstTime), goalId);
@@ -518,18 +480,12 @@ export class ToastCoalescer {
     return true;
   }
 
-  /** Enforces bounded memory limits across announcement and yielding tracking sets. */
+  /** Enforces the bounded memory limit on announcement tracking. */
   private pruneRemembered(): void {
-    while (this.announced.size + this.yielding.size > REMEMBERED_LIMIT) {
+    while (this.announced.size > REMEMBERED_LIMIT) {
       const oldest = this.announced.values().next();
-      if (!oldest.done) {
-        this.announced.delete(oldest.value);
-        continue;
-      }
-      // If announced set is empty but memory still exceeds the cap, evict oldest yield.
-      const oldestYield = this.yielding.values().next();
-      if (oldestYield.done) return;
-      this.yielding.delete(oldestYield.value);
+      if (oldest.done) return;
+      this.announced.delete(oldest.value);
     }
   }
 

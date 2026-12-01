@@ -35,7 +35,12 @@ import {
 } from './command-dispatch.ts';
 import {outputTokensForMessage} from './accounting.ts';
 import {summarizeText} from './child-session-verifier.ts';
-import {GOAL_TUI_METADATA_KEY} from './tui-state.ts';
+import {
+  humanTurnPending,
+  observeHumanTurn,
+  readHumanMessage,
+  recordHumanTurn,
+} from './human-turn.ts';
 import {SERVER_MODE_HEADER, TUI_MODE_HEADER} from './commands.ts';
 
 export function sleep(ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -76,17 +81,20 @@ export async function recordIdleReadFailure(
   session: SessionContext,
   machine: GoalStateMachine,
   deps: HookDeps,
-  observed: {runId: string; revision: number},
+  observed: {runId: string; revision: number; controlEpoch?: number},
   error: unknown,
 ): Promise<void> {
   const isOwnedTarget = () =>
     ownsIdleMachine(sessionID, session, machine, deps);
+  const controlEpoch = observed.controlEpoch ?? machine.currentControlEpoch;
   const matchesObservation = (goal: Readonly<GoalState>) =>
     isOwnedTarget() &&
+    machine.currentControlEpoch === controlEpoch &&
+    !humanTurnPending(deps.runtime, sessionID) &&
     goal.runId === observed.runId &&
     goal.revision === observed.revision &&
     (goal.status === 'active' || goal.finalizing);
-  if (!isOwnedTarget()) return;
+  if (!matchesObservation(machine.snapshot())) return;
   const sessionGone = isSessionGoneError(error);
   const maxFailures = deps.defaultOpts?.maxPromptFailures ?? 3;
   let failures = 0;
@@ -110,8 +118,11 @@ export async function recordIdleReadFailure(
   if (!mutation.ok) return;
   let receipt: string | undefined;
   let pauseRevision: number | undefined;
+  let pauseEpoch: number | undefined;
   const stillPaused = (goal: Readonly<GoalState>) =>
     isOwnedTarget() &&
+    machine.currentControlEpoch === pauseEpoch &&
+    !humanTurnPending(deps.runtime, sessionID) &&
     goal.runId === observed.runId &&
     goal.revision === pauseRevision &&
     goal.status === 'paused';
@@ -128,6 +139,7 @@ export async function recordIdleReadFailure(
     });
     if (paused.ok) {
       pauseRevision = paused.revision;
+      pauseEpoch = paused.controlEpoch;
       await machine.addNotice('prompt-failure', message, {guard: stillPaused});
       receipt = message;
     }
@@ -146,9 +158,11 @@ export async function processIdleEvent(
   deps: HookDeps,
 ): Promise<void> {
   const goal = machine.snapshot();
+  let controlEpoch = machine.currentControlEpoch;
   if (goal.status !== 'active' && !goal.finalizing) return;
   const matchesObservation = (current: Readonly<GoalState>) =>
     ownsIdleMachine(sessionID, session, machine, deps) &&
+    machine.currentControlEpoch === controlEpoch &&
     current.runId === goal.runId &&
     current.revision === goal.revision &&
     (current.status === 'active' || current.finalizing);
@@ -216,7 +230,14 @@ export async function processIdleEvent(
     );
   } catch (error) {
     await deps.logError('Failed to read session state for continuation', error);
-    await recordIdleReadFailure(sessionID, session, machine, deps, goal, error);
+    await recordIdleReadFailure(
+      sessionID,
+      session,
+      machine,
+      deps,
+      {...goal, controlEpoch},
+      error,
+    );
     return;
   }
   if (!ownsIdleMachine(sessionID, session, machine, deps)) return;
@@ -288,6 +309,98 @@ export async function processIdleEvent(
     if (id !== '' && queued?.has(id) === true) return true;
     return getMessageDelivery(message) === 'queue';
   };
+  // Observe the human boundary before accounting for assistant progress. The
+  // hook can arrive before its user message is saved, so transcript scanning
+  // alone cannot authorize a continuation during that interval.
+  let latestHumanIntervention: string | null = null;
+  const queuedNotices: string[] = [];
+  const queuedIDs: string[] = [];
+  const seenNoticeIDs = new Set<string>();
+  const interventionBoundary = goal.userCommandStartedAt ?? goal.createdAt;
+  let pastNewestAssistant = false;
+  let foundReplyInput = false;
+  let replyToTranscriptHuman = false;
+  let clearedPendingIntent = false;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    const envelope = message as {role?: string; info?: {role?: string}} | null;
+    const role = envelope?.info?.role ?? envelope?.role;
+    if (role === 'assistant' || role === 'agent') {
+      pastNewestAssistant = true;
+      continue;
+    }
+    // Synthetic continuation inputs are boundaries too: an older real human
+    // message must never exempt the reply to a newer plugin continuation.
+    const isReplyInput =
+      role === 'user' && pastNewestAssistant && !foundReplyInput;
+    if (isReplyInput) foundReplyInput = true;
+    const human = readHumanMessage(message);
+    if (
+      !human ||
+      human.text.includes(SERVER_MODE_HEADER) ||
+      human.text.includes(TUI_MODE_HEADER) ||
+      isCommandTemplateEcho(human.text) ||
+      isSlashEchoMessage(sessionID, human.id) ||
+      (human.createdAt !== null &&
+        interventionBoundary > 0 &&
+        human.createdAt < interventionBoundary)
+    )
+      continue;
+    if (isReplyInput) replyToTranscriptHuman = true;
+    if (isQueuedMessage(message, human.id)) {
+      const noticeID =
+        human.id ||
+        `queued-text:${human.text.length}:${human.text.slice(0, 200)}`;
+      if (
+        currentDeliverySets().surfaced?.has(noticeID) ||
+        seenNoticeIDs.has(noticeID)
+      )
+        continue;
+      seenNoticeIDs.add(noticeID);
+      queuedNotices.push(human.text);
+      queuedIDs.push(noticeID);
+    } else if (!pastNewestAssistant && latestHumanIntervention === null) {
+      latestHumanIntervention = human.text;
+      // History remains the fallback when a host omits the chat hook. Do not
+      // replace a newer pre-persistence marker with an older transcript input.
+      const recorded = runtime?.userInterventions.get(sessionID);
+      const recordedIndex = recorded?.messageID
+        ? messages.findIndex(
+            entry => readHumanMessage(entry)?.id === recorded.messageID,
+          )
+        : -1;
+      const newerThanRecorded = recordedIndex >= 0 && index > recordedIndex;
+      if (
+        (!recorded?.pending || newerThanRecorded) &&
+        recorded?.messageID !== human.id &&
+        !isExplicitStopMessage(human.text)
+      ) {
+        recordHumanTurn(runtime, sessionID, {
+          text: human.text,
+          messageID: human.id,
+          explicitStop: false,
+        });
+        for (const target of session.listMachines?.() ?? [machine]) {
+          if (target.snapshot().status === 'complete') continue;
+          target.interruptWork();
+          if (session.getPendingIntent(target.snapshot().goalId))
+            clearedPendingIntent = true;
+          session.setPendingIntent(target.snapshot().goalId, null);
+        }
+        // This idle discovered the boundary synchronously. Keep ownership only
+        // to record queued notices and wait; all older work remains invalid.
+        controlEpoch = machine.currentControlEpoch;
+        runtime?.continuationControllers.get(sessionID)?.abort();
+      }
+    }
+  }
+  if (clearedPendingIntent) {
+    await session.persist();
+    if (!matchesObservation(machine.snapshot())) return;
+  }
+  const humanTurn = observeHumanTurn(runtime, sessionID, messages);
+  const humanReply = humanTurn.reply || replyToTranscriptHuman;
+  const waitingForHuman = humanTurn.pending || latestHumanIntervention !== null;
   const cycleMessages = sliceCurrentCycleMessages(messages, {
     lastNoToolCallMessageID: goal.lastNoToolCallMessageID,
     lastAssistantMessageID: goal.lastAssistantMessageID,
@@ -319,7 +432,7 @@ export async function processIdleEvent(
   const repetitionInfo = detectRepetitiveDegeneration(latestText);
   const hasRepetition = repetitionInfo.isRepetitive;
 
-  if (!waitingForKickoff()) {
+  if (!waitingForKickoff() && !waitingForHuman) {
     const tracking = await machine.mutate(
       g => {
         g.lastAssistantText = latestText;
@@ -329,6 +442,16 @@ export async function processIdleEvent(
         // tool calls do not register as stalls, while hung turns still trip the brake.
         if (isNewAssistantTurn) {
           g.lastProgressAt = Date.now();
+        }
+        if (humanReply) {
+          // Answering the human is not a plugin continuation. Restart only the
+          // consecutive stall streaks; lifetime turns, tokens and cost remain.
+          g.noToolCallTurns = 0;
+          g.noProgressTurns = 0;
+          g.lastNoToolCallMessageID = turnKey;
+          g.lastCountedProgressMessageID = turnKey;
+          g.stalledTurnCounted = false;
+          return;
         }
         if (latestHasToolCall) {
           g.noToolCallTurns = 0;
@@ -395,7 +518,12 @@ export async function processIdleEvent(
     if (!tracking.ok) return;
   }
 
-  if (!waitingForKickoff() && goal.lastContinueAt && runtime) {
+  if (
+    !waitingForKickoff() &&
+    !waitingForHuman &&
+    goal.lastContinueAt &&
+    runtime
+  ) {
     const elapsed = Math.max(0, Date.now() - goal.lastContinueAt);
     const minDelay = goal.minDelayMs ?? deps.defaultOpts?.minDelayMs ?? 1500;
     if (elapsed < minDelay) {
@@ -410,178 +538,6 @@ export async function processIdleEvent(
   const postDelayGoal = machine.snapshot();
   if (!matchesObservation(postDelayGoal)) return;
 
-  // Detect pending user interventions: if a user submits input and the host delays or
-  // drops the chat.message hook, avoid continuation so the human turn is respected.
-  // Injected plugin prompts, command echoes, and mode headers are excluded.
-  //
-  // Only INTERRUPTING input yields the goal. OpenCode's inbox distinguishes "steer"
-  // (wakes execution mid-turn) from "queue" (waits for the turn boundary); a queued
-  // message — e.g. one sent by another agent while this turn runs — must not pause
-  // the goal, it is surfaced as a notice instead (see below). When the host exposes
-  // no delivery distinction (delivery undefined), a user message after the last
-  // assistant message is treated as interrupting, preserving the v1 behavior.
-  let latestHumanIntervention: string | null = null;
-  const queuedNotices: string[] = [];
-  const queuedIDs: string[] = [];
-  // Two independent scans over the message history:
-  //  - the trailing scan finds an UNANSWERED human intervention and stops at the
-  //    newest assistant, so an old delivery-less user message is not a fresh stop;
-  //  - the queued scan looks across the whole history for delivery-tagged user
-  //    messages not yet surfaced. On v2 the host consumes and answers queued input
-  //    before experimental.idle runs, so those messages sit BEHIND an assistant
-  //    and are invisible to the trailing scan.
-  const seenNoticeIDs = new Set<string>();
-  const collectQueuedNotice = (msg: unknown): void => {
-    if (!msg || typeof msg !== 'object') return;
-    const parts =
-      (msg as {parts?: unknown[]}).parts ??
-      (
-        (msg as {info?: {parts?: unknown[]}}).info as
-          {parts?: unknown[]} | undefined
-      )?.parts ??
-      [];
-    const msgInjected =
-      (msg as {synthetic?: boolean}).synthetic === true ||
-      (msg as {info?: {synthetic?: boolean}}).info?.synthetic === true ||
-      Boolean(
-        (msg as {metadata?: Record<string, unknown>}).metadata?.[
-          GOAL_TUI_METADATA_KEY
-        ],
-      ) ||
-      Boolean(
-        (msg as {info?: {metadata?: Record<string, unknown>}}).info?.metadata?.[
-          GOAL_TUI_METADATA_KEY
-        ],
-      );
-    if (
-      msgInjected ||
-      parts.some(p => {
-        const part = p as {
-          synthetic?: boolean;
-          metadata?: Record<string, unknown>;
-        } | null;
-        return (
-          part?.synthetic === true ||
-          Boolean(part?.metadata?.[GOAL_TUI_METADATA_KEY])
-        );
-      })
-    )
-      return;
-    const text = getTextFromParts(parts);
-    const messageID = getMessageID(msg);
-    if (
-      !text ||
-      text.includes(SERVER_MODE_HEADER) ||
-      text.includes(TUI_MODE_HEADER) ||
-      isCommandTemplateEcho(text) ||
-      isSlashEchoMessage(sessionID, messageID)
-    )
-      return;
-    if (!isQueuedMessage(msg, messageID)) return;
-    const messageTime =
-      (msg as {time?: {created?: unknown}}).time?.created ??
-      (msg as {info?: {time?: {created?: unknown}}}).info?.time?.created;
-    // A replacement goal is created after the command began. A human stop that
-    // arrived in the removal/persistence gap is newer than the command but older
-    // than the replacement object, so creation time cannot bound interventions.
-    const interventionBoundary = goal.userCommandStartedAt ?? goal.createdAt;
-    if (
-      typeof messageTime === 'number' &&
-      Number.isFinite(messageTime) &&
-      interventionBoundary > 0 &&
-      messageTime < interventionBoundary
-    )
-      return;
-    // Some hosts omit message IDs for queued input. Derive a stable dedup key
-    // from the text so the same message is not re-announced on every idle.
-    const noticeID =
-      messageID !== ''
-        ? messageID
-        : `queued-text:${text.length}:${text.slice(0, 200)}`;
-    const {surfaced} = currentDeliverySets();
-    if (surfaced?.has(noticeID) === true || seenNoticeIDs.has(noticeID)) return;
-    seenNoticeIDs.add(noticeID);
-    queuedNotices.push(text);
-    queuedIDs.push(noticeID);
-  };
-
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i] as {
-      info?: {
-        role?: string;
-        synthetic?: boolean;
-        metadata?: Record<string, unknown>;
-      };
-      role?: string;
-      synthetic?: boolean;
-      metadata?: Record<string, unknown>;
-    } | null;
-    if (!msg) continue;
-    const role = msg.info?.role ?? msg.role;
-    if (role === 'assistant' || role === 'agent') break;
-    if (role !== 'user') continue;
-    const effectiveDelivery = isQueuedMessage(msg, getMessageID(msg))
-      ? 'queue'
-      : undefined;
-    // A queued message never interrupts; it is collected by the full-history
-    // scan below. Only interrupting (or unknown-delivery) input yields the goal.
-    if (effectiveDelivery === 'queue') continue;
-    const parts =
-      (msg as {parts?: unknown[]}).parts ??
-      (msg.info as {parts?: unknown[]} | undefined)?.parts ??
-      [];
-    const msgInjected =
-      (msg as {synthetic?: boolean}).synthetic === true ||
-      msg.info?.synthetic === true ||
-      Boolean(
-        (msg as {metadata?: Record<string, unknown>}).metadata?.[
-          GOAL_TUI_METADATA_KEY
-        ],
-      ) ||
-      Boolean(msg.info?.metadata?.[GOAL_TUI_METADATA_KEY]);
-    if (
-      msgInjected ||
-      parts.some(p => {
-        const part = p as {
-          synthetic?: boolean;
-          metadata?: Record<string, unknown>;
-        } | null;
-        return (
-          part?.synthetic === true ||
-          Boolean(part?.metadata?.[GOAL_TUI_METADATA_KEY])
-        );
-      })
-    )
-      continue;
-    const text = getTextFromParts(parts);
-    if (
-      !text ||
-      text.includes(SERVER_MODE_HEADER) ||
-      text.includes(TUI_MODE_HEADER) ||
-      isCommandTemplateEcho(text) ||
-      isSlashEchoMessage(sessionID, getMessageID(msg))
-    )
-      continue;
-    // A command can await removal persistence before creating its replacement.
-    // Human input in that gap is newer than the command but older than the new
-    // goal object; the command's admission time is the ordering boundary. Old
-    // records without it fall back to creation time.
-    const interventionBoundary = goal.userCommandStartedAt ?? goal.createdAt;
-    const messageTime =
-      (msg as {time?: {created?: unknown}}).time?.created ??
-      (msg as {info?: {time?: {created?: unknown}}}).info?.time?.created;
-    if (
-      latestHumanIntervention === null &&
-      interventionBoundary > 0 &&
-      typeof messageTime === 'number' &&
-      Number.isFinite(messageTime) &&
-      messageTime < interventionBoundary
-    )
-      continue;
-    if (latestHumanIntervention === null) latestHumanIntervention = text;
-  }
-  for (let i = messages.length - 1; i >= 0; i--)
-    collectQueuedNotice(messages[i]);
   if (queuedNotices.length > 0) {
     // Collect every unsurfaced queued message in chronological order (the scan
     // walked newest-first, so reverse) and surface them as one notice.
@@ -597,7 +553,7 @@ export async function processIdleEvent(
     }
     // Record in the lifecycle trail (type 'notice', not 'tracking', so the
     // signal-filtered history view keeps it) — the ledger then carries why the
-    // goal did not yield despite a user-role message being present. Guarded by
+    // goal was not driven despite a user-role message being present. Guarded by
     // isTerminal because mutate throws on terminal machines.
     if (!machine.isTerminal()) {
       await machine.mutate(() => {}, {
@@ -642,7 +598,7 @@ export async function processIdleEvent(
   // continuation would omit its retained attachments or settle it using an
   // unrelated turn. Human intervention still reaches the pause policy below;
   // the admission retry owns starting work, independently for each goal.
-  if (waitingForKickoff() && latestHumanIntervention === null) {
+  if (waitingForKickoff() && !waitingForHuman) {
     const retained = retainedKickoff();
     if (retained) {
       if (
@@ -683,7 +639,7 @@ export async function processIdleEvent(
     latestHasThinkingTokens,
     assistantChanged,
     assistantRepeated: Boolean(assistantRepeated),
-    userInterventionDetected: latestHumanIntervention !== null,
+    userInterventionDetected: waitingForHuman,
     activationBoundary: false,
   };
 
@@ -742,7 +698,8 @@ export async function processIdleEvent(
   if (!matchesObservation(machine.snapshot())) return;
   await executeDecision(decision, sessionID, session, machine, deps, {
     repetitionWarning:
-      hasRepetition || (goal.turnCount > 0 && !latestHasToolCall),
+      !humanReply &&
+      (hasRepetition || (goal.turnCount > 0 && !latestHasToolCall)),
     inheritedAgent: cleanAgent,
   });
 }

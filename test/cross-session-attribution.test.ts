@@ -35,10 +35,7 @@ import {
 } from '../src/tui-views.ts';
 import type {GoalTuiSnapshot} from '../src/tui-state.ts';
 import {createTuiStateStore} from '../src/tui-state.ts';
-import {
-  USER_INTERVENTION_STOP_REASON,
-  YIELD_PROMISE_MS,
-} from '../src/status-label.ts';
+import {USER_INTERVENTION_STOP_REASON} from '../src/status-label.ts';
 
 function snap(overrides: Partial<GoalTuiSnapshot> = {}): GoalTuiSnapshot {
   return {
@@ -160,21 +157,20 @@ describe('whose goal is on screen', () => {
     expect(foreignSessionLabel(snap({sessionID: THEIRS}))).toBe(THEIRS);
   });
 
-  test('the yield tag still renders beside the attribution, not instead of it', () => {
+  test('the pause tag still renders beside the attribution, not instead of it', () => {
     // Both features landed in the same week; neither may eat the other. A goal
-    // that is BOTH yielding and foreign must say both.
-    const foreignYielding = snap({
+    // that is BOTH paused and foreign must say both. Yields no longer exist, so
+    // the row tag is the plain status.
+    const foreignPaused = snap({
       sessionID: THEIRS,
       status: 'paused',
       stopReason: USER_INTERVENTION_STOP_REASON,
-      // A LIVE yield. The row's tag is conditional on the promise still holding,
-      // which is measured from the stop instant — and the fixture's sentinel
-      // `updatedAt` is 1970, so a yield with no instant reads as long overdue.
       stoppedAt: Date.now(),
       updatedAt: Date.now(),
     });
-    const row = goalListRow(foreignYielding, 0, MINE);
-    expect(row.title).toContain('[paused: yielding]');
+    const row = goalListRow(foreignPaused, 0, MINE);
+    expect(row.title).toContain('[paused]');
+    expect(row.title).not.toContain('yielding');
     expect(row.description).toContain('Another session');
   });
 });
@@ -378,61 +374,24 @@ describe("the surfaces that show a goal's status also show whose session it is",
     ).toHaveLength(0);
   });
 
-  test('an OVERDUE yield stops claiming it will re-arm, on the rendered card', () => {
-    // THE FOUR SURFACES, ASSERTED ON THE RENDERED TEXT.'s own claim was
-    // that the promise was made in four places and a fix that changed one leaves
-    // the user believing the other three — and that claim was FALSE for one whole
-    // commit, because every call site passed the ELAPSED clock and the promise
-    // clock was written and read by nobody. A mutation on the writer passed the
-    // whole suite: the field was stamped, renewed and serialised correctly, so the
-    // plumbing was checked and the promise was not.
-    //
-    // So this asserts the OUTPUT of the real renderer, for both halves, and the
-    // case differs from the live-yield test above in ONE variable: how long ago
-    // the promise was last renewed. That is the whole rule.
+  test('a legacy pause renders its translated reason, not the raw token, on the card', () => {
+    // The card's Stop line routes the ledger token through the shared translation
+    // so it never reaches a reader raw. A legacy `user intervention` pause now
+    // reads as an ordinary pause that needs /goal resume.
     const MINE_S = 'ses_mine';
-    const overdue = snap({
+    const legacy = snap({
       status: 'paused',
       stopReason: USER_INTERVENTION_STOP_REASON,
       sessionID: MINE_S,
-      stoppedAt: Date.now() - (YIELD_PROMISE_MS + 60_000),
-      updatedAt: Date.now() - (YIELD_PROMISE_MS + 60_000),
+      stoppedAt: Date.now(),
+      updatedAt: Date.now(),
     });
-    const text = cardText(overdue, MINE_S);
-    expect(
-      text,
-      'the card must stop promising a re-arm it cannot deliver',
-    ).toContain('did not re-arm');
-    expect(text, 'and must not claim it will re-arm').not.toContain(
-      're-arms automatically',
+    const text = cardText(legacy, MINE_S);
+    expect(text).toContain('paused by an earlier message; run /goal resume');
+    expect(text, 'the ledger token must never reach a reader').not.toContain(
+      'user intervention',
     );
-
-    // The control, and it is the half that actually distinguishes the two clocks.
-    //
-    // A first version set every instant to "now" and the card mutant SURVIVED it:
-    // with `pausedAt` also fresh, both clocks agree and the test cannot tell them
-    // apart. The shape that matters is the one a real conversation produces — the
-    // goal was paused 16 minutes ago and the human has been talking since, so
-    // `pausedAt` is old while `stoppedAt` is seconds old. THE ELAPSED CLOCK IS
-    // OLD AND THE PROMISE IS FRESH, and only the promise decides what the card
-    // says. This is the defect's own shape, at the surface was never wired
-    // to.
-    const live = snap({
-      status: 'paused',
-      stopReason: USER_INTERVENTION_STOP_REASON,
-      sessionID: MINE_S,
-      pausedAt: Date.now() - 16 * 60_000,
-      stoppedAt: Date.now() - 2_000,
-      updatedAt: Date.now() - 2_000,
-    });
-    const liveText = cardText(live, MINE_S);
-    expect(
-      liveText,
-      'a promise renewed seconds ago must still report the re-arm',
-    ).toContain('re-arms automatically');
-    expect(liveText, 'and must not be announced as stuck').not.toContain(
-      'did not re-arm',
-    );
+    expect(text).not.toContain('yielding to your message');
   });
 
   test('with no session route the v2 card claims no ownership either', () => {
@@ -440,25 +399,20 @@ describe("the surfaces that show a goal's status also show whose session it is",
     expect(text).not.toContain('another session');
   });
 
-  test("the v2 card's stop reason is translated, and a yield still reads as one", () => {
-    // `stoppedAt` explicitly, because a yield is only "live" while its promise
-    // holds, and the promise is measured from the STOP instant. Without it this
-    // fixture fell through to `updatedAt`, which in `snap` is the sentinel 2 —
-    // 1970 as a timestamp — so the yield read as 56 years overdue and the card
-    // correctly said "did not re-arm". The test was green for the wrong reason
-    // before the promise clock was wired, and this is what that looked like.
-    const yielding = snap({
+  test("the v2 card's stop reason is translated, and a legacy pause reads as one", () => {
+    const legacy = snap({
       status: 'paused',
       stopReason: USER_INTERVENTION_STOP_REASON,
       sessionID: THEIRS,
       stoppedAt: Date.now(),
       updatedAt: Date.now(),
     });
-    const text = cardText(yielding, MINE);
-    expect(text).toContain('yielding to your message; re-arms automatically');
+    const text = cardText(legacy, MINE);
+    expect(text).toContain('paused by an earlier message; run /goal resume');
     expect(text, 'the ledger token must never reach a reader').not.toContain(
       'user intervention',
     );
+    expect(text).not.toContain('yielding to your message');
     // Attribution and translation coexist on one card.
     expect(text).toContain('another session');
   });

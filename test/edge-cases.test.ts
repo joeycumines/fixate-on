@@ -777,13 +777,10 @@ test('formatStatus includes stop reason when paused', () => {
   goal.status = 'paused';
   goal.stopReason = 'user intervention';
   const text = formatStatus(goal);
-  // PAUSED-VISIBILITY-1: the INVARIANT is that the stop reason is SHOWN. The
-  // wording was re-specified because the raw ledger token is no longer rendered
-  // — the user reported goals reading as bare "paused" while the model was still
-  // working, so the user-intervention reason now says what is true AND what
-  // happens next. The assertion is stronger than before: it requires the reason
-  // to appear, and requires the ledger token NOT to leak.
-  expect(text).toContain('yielding to your message; re-arms automatically');
+  // The stop reason is SHOWN, translated so the raw ledger token does not leak.
+  // A legacy `user intervention` pause now reads as an ordinary pause that needs
+  // /goal resume.
+  expect(text).toContain('paused by an earlier message; run /goal resume');
   expect(text).not.toContain('user intervention');
 });
 

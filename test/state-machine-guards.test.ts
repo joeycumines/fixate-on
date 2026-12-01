@@ -108,7 +108,11 @@ test('a guarded tracking mutation preserves a valid completion revision', async 
       skipRevision: true,
     },
   );
-  expect(result).toEqual({ok: true, revision: observed.revision});
+  expect(result).toEqual({
+    ok: true,
+    revision: observed.revision,
+    controlEpoch: machine.currentControlEpoch,
+  });
   expect(machine.state.promptFailures).toBe(1);
   expect(machine.state.history.at(-1)?.type).toBe('tracking');
   expect(

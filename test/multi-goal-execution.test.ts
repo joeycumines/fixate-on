@@ -409,8 +409,8 @@ describe('multi-goal execution: one idle drives EVERY unfinished goal', () => {
   });
 });
 
-describe('human steering pauses and re-arms the WHOLE session', () => {
-  test('chat.message pauses all running goals; next idle re-arms and continues all', async () => {
+describe('human steering leaves the WHOLE session active and drives it', () => {
+  test('chat.message leaves all running goals active; next idle continues all', async () => {
     const session = new MultiGoalSession([
       ['goal-A', 'Alpha duties'],
       ['goal-B', 'Beta duties'],
@@ -426,17 +426,23 @@ describe('human steering pauses and re-arms the WHOLE session', () => {
       {parts: [{type: 'text', text: 'hold on, real quick'}]},
     );
 
-    expect(session.machines[0]!.state.status).toBe('paused');
-    expect(session.machines[0]!.state.stopReason).toBe('user intervention');
-    expect(session.machines[1]!.state.status).toBe('paused');
-    expect(session.machines[1]!.state.stopReason).toBe('user intervention');
+    // Ordinary steering no longer pauses: both goals stay active.
+    expect(session.machines[0]!.state.status).toBe('active');
+    expect(session.machines[1]!.state.status).toBe('active');
 
-    // The human's turn completes; next idle re-arms BOTH goals and drives both.
-    msgs = [{role: 'assistant', id: 'm2', parts: []}];
+    // The human's turn completes; next idle drives BOTH goals.
+    msgs = [
+      {
+        role: 'user',
+        id: 'human-steering',
+        parts: [{type: 'text', text: 'hold on, real quick'}],
+      },
+      {role: 'assistant', id: 'm2', parts: []},
+    ];
     await hooks.event!({
       type: 'session.idle',
       sessionID: 'session-1',
-      id: 'idle-rearm-multi',
+      id: 'idle-continue-multi',
     });
 
     expect(session.machines[0]!.state.status).toBe('active');
@@ -446,66 +452,28 @@ describe('human steering pauses and re-arms the WHOLE session', () => {
     expect(calls[1]!.text).toContain('Beta duties');
   });
 
-  test("a second human message RENEWES the yield's promise", async () => {
-    //, and the reason the promise clock is its own field. `chat.message` only
-    // pauses goals that are active or finalizing, so a goal ALREADY in a yield is
-    // never re-paused — and with the clock anchored to the pause, a
-    // conversation's opening message set a 15-minute window that nothing could
-    // renew. Measured before this rule: two messages with no idle between them
-    // left the instant identical, and every surface flipped to "did not re-arm"
-    // on schedule while the user was actively talking to the agent.
-    //
-    // So the assertion is on the RENEWAL, through the real hook, and the goal
-    // differs from the case above in one thing only: it is already yielded.
+  test('an idle with an unanswered human message holds both goals (no continuation)', async () => {
+    // The human-turn gate is now a per-idle `wait`: the goal stays active but no
+    // continuation is driven until a newer assistant turn exists.
     const session = new MultiGoalSession([['goal-A', 'Alpha duties']]);
-    const {api} = makeApi();
+    const {api, calls} = makeApi();
+    // The newest message is the human's own; no assistant reply yet.
+    (api as {messages: (s: string) => Promise<unknown[]>}).messages =
+      async () => [
+        {role: 'assistant', id: 'm1', parts: []},
+        {role: 'user', id: 'u1', parts: [{type: 'text', text: 'hold on'}]},
+      ];
     const hooks = createHooks(makeDeps(session, api));
-    const state = session.machines[0]!.state;
 
-    await hooks['chat.message']!(
-      {sessionID: 'session-1'},
-      {parts: [{type: 'text', text: 'first'}]},
-    );
-    expect(state.stopReason).toBe('user intervention');
-    const afterFirst = state.stoppedAt;
-    expect(afterFirst).toBeGreaterThan(0);
+    await hooks.event!({
+      type: 'session.idle',
+      sessionID: 'session-1',
+      id: 'idle-wait-multi',
+    });
 
-    // The goal is still paused, and still promising. A second message must move
-    // the promise forward — otherwise the bound is measuring the first message
-    // of the conversation rather than the promise it is supposed to measure.
-    await new Promise<void>(r => setTimeout(r, 5));
-    await hooks['chat.message']!(
-      {sessionID: 'session-1'},
-      {parts: [{type: 'text', text: 'second'}]},
-    );
-    expect(state.status).toBe('paused');
-    expect(state.stopReason).toBe('user intervention');
-    expect(state.stoppedAt).toBeGreaterThan(afterFirst);
-
-    // And an EXPLICIT stop is not a yield, so it must not renew a promise the
-    // plugin is not making. "pause" is the phrasing the dispatch module's own
-    // EXPLICIT_STOP_PHRASES list recognises; "/goal pause" would not reach here
-    // at all, because a slash line is filtered as a command before any of this.
-    //
-    // The assertion is on the CLOCK, not on the stopReason, and that is
-    // deliberate: the pause loop only touches goals that are active or finalizing,
-    // so a goal already in a yield keeps its stopReason through an explicit-stop
-    // message. That is pre-existing behaviour and out of scope here — what this
-    // test owns is that an explicit stop does not extend a promise the plugin has
-    // stopped making. (Two earlier versions of this assertion each reported a
-    // defect that was the test's own phrasing, which is the same lesson as the
-    // substring bug recorded in test/goal-lifecycle-toasts.test.ts.)
-    await hooks['chat.message']!(
-      {sessionID: 'session-1'},
-      {parts: [{type: 'text', text: 'pause'}]},
-    );
-    const afterStop = state.stoppedAt;
-    await new Promise<void>(r => setTimeout(r, 5));
-    await hooks['chat.message']!(
-      {sessionID: 'session-1'},
-      {parts: [{type: 'text', text: 'still there?'}]},
-    );
-    expect(state.stoppedAt).toBe(afterStop);
+    // Active (not paused) but not driven over the human turn.
+    expect(session.machines[0]!.state.status).toBe('active');
+    expect(calls.length).toBe(0);
   });
 });
 

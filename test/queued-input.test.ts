@@ -1,7 +1,7 @@
 // queued-input.test.ts — FX-K locks: a message sent to the session WITHOUT
-// interrupting the running turn (inbox delivery "queue") must not yield the goal,
-// and the user must be notified. Only interrupting ("steer") human input pauses
-// with 'user intervention' — the existing intervention tests remain the contract.
+// interrupting the running turn (inbox delivery "queue") must not pause the goal,
+// and the user must be notified. Only interrupting ("steer") human input is an
+// intervention — the existing intervention tests remain the contract.
 //
 // Host evidence: OpenCode (1.x and 2.x through v2.2.5) keeps the delivery mode on
 // the session inbox (packages/schema/src/session-inbox.ts: Delivery = "steer" |
@@ -273,7 +273,7 @@ describe('event recording: inbox and queued input lands in runtime delivery sets
   });
 });
 
-describe('idle path: queued input does not yield the goal and notifies the user', () => {
+describe('idle path: queued input does not pause the goal and notifies the user', () => {
   test('message annotated delivery queue after the last assistant message keeps the goal active and announces', async () => {
     const machine = new GoalStateMachine(makeActiveGoal(), {
       onCommit: async () => {},
@@ -332,7 +332,7 @@ describe('idle path: queued input does not yield the goal and notifies the user'
     expect(announcements.length).toBe(1);
   });
 
-  test('steer-annotated message after the last assistant message still pauses as user intervention', async () => {
+  test('steer-annotated message after the last assistant message holds the goal (no continuation), not paused', async () => {
     const machine = new GoalStateMachine(makeActiveGoal(), {
       onCommit: async () => {},
     });
@@ -349,12 +349,13 @@ describe('idle path: queued input does not yield the goal and notifies the user'
 
     await driveIdle(hooks);
 
-    expect(machine.snapshot().status).toBe('paused');
-    expect(machine.snapshot().stopReason).toBe('user intervention');
+    // An unanswered human turn is a hold, not a pause: the goal stays active.
+    expect(machine.snapshot().status).toBe('active');
+    expect(machine.snapshot().stopReason).not.toBe('user intervention');
     expect(api.promptsSent).toHaveLength(0);
   });
 
-  test('steer id recorded via runtime event still pauses as user intervention', async () => {
+  test('steer id recorded via runtime event holds the goal (no continuation)', async () => {
     const machine = new GoalStateMachine(makeActiveGoal(), {
       onCommit: async () => {},
     });
@@ -372,12 +373,12 @@ describe('idle path: queued input does not yield the goal and notifies the user'
 
     await driveIdle(hooks);
 
-    expect(machine.snapshot().status).toBe('paused');
-    expect(machine.snapshot().stopReason).toBe('user intervention');
+    expect(machine.snapshot().status).toBe('active');
+    expect(machine.snapshot().stopReason).not.toBe('user intervention');
     expect(api.promptsSent).toHaveLength(0);
   });
 
-  test('delivery-less user message after the last assistant message still pauses (v1 behavior preserved)', async () => {
+  test('delivery-less user message after the last assistant message holds the goal (no continuation)', async () => {
     const machine = new GoalStateMachine(makeActiveGoal(), {
       onCommit: async () => {},
     });
@@ -389,11 +390,12 @@ describe('idle path: queued input does not yield the goal and notifies the user'
 
     await driveIdle(hooks);
 
-    expect(machine.snapshot().status).toBe('paused');
-    expect(machine.snapshot().stopReason).toBe('user intervention');
+    expect(machine.snapshot().status).toBe('active');
+    expect(machine.snapshot().stopReason).not.toBe('user intervention');
+    expect(api.promptsSent).toHaveLength(0);
   });
 
-  test('queued message is skipped over: a delivery-less message behind it still wins (pauses)', async () => {
+  test('queued message is skipped over: a delivery-less message behind it still wins (holds)', async () => {
     const machine = new GoalStateMachine(makeActiveGoal(), {
       onCommit: async () => {},
     });
@@ -418,10 +420,11 @@ describe('idle path: queued input does not yield the goal and notifies the user'
 
     await driveIdle(hooks);
 
-    expect(machine.snapshot().status).toBe('paused');
-    expect(machine.snapshot().stopReason).toBe('user intervention');
-    // The queued message ahead of it was still surfaced to the user before the
-    // pause: the notice rides the goal's notice channel into the pause detail.
+    // The interrupting (delivery-less) message holds the goal: active, not driven.
+    expect(machine.snapshot().status).toBe('active');
+    expect(machine.snapshot().stopReason).not.toBe('user intervention');
+    expect(api.promptsSent).toHaveLength(0);
+    // The queued message ahead of it was still surfaced to the user.
     expect(
       machine.snapshot().history.some(h => h.detail.includes('queued note')),
     ).toBe(true);

@@ -636,6 +636,7 @@ describe('a session refused at startup keeps its goals when the refusal lifts', 
       await writeFile(statePath, JSON.stringify(before), 'utf8');
 
       const owner = spawnForeignOwner();
+      let disposePlugin: (() => Promise<void>) | undefined;
       try {
         // ONLY the refused arm takes the lease. A first version created it
         // unconditionally, which meant the "control" also loaded with a refusal —
@@ -662,14 +663,13 @@ describe('a session refused at startup keeps its goals when the refusal lifts', 
           {directory: root},
           {idlePoller: false, registerAgents: false},
         );
+        disposePlugin = async () => {
+          await hooks.dispose?.();
+        };
         // Release the foreign owner, then cause ONE write.
         owner.kill('SIGKILL');
         await rm(join(dir, 'state.json.lock'), {recursive: true, force: true});
         const output = {parts: [] as unknown[]};
-        // The baseline is read BEFORE the command. Capturing it afterwards compares the
-        // post-write file with itself, which never differs — a wait that can only time
-        // out, which is how this first attempt failed.
-        const beforeWrite = await readFile(statePath, 'utf8');
         await hooks['command.execute.before']!(
           {
             command: 'goal',
@@ -678,22 +678,11 @@ describe('a session refused at startup keeps its goals when the refusal lifts', 
           },
           output,
         );
-        // WAIT FOR THE WRITES TO SETTLE, not for the first one to land. "The content
-        // changed" is satisfied by an INTERMEDIATE write: measured, the file changed
-        // while still holding only the prior goal, with the command already reporting
-        // "Added and focused new goal". Waiting for the content to be unchanged across
-        // several consecutive polls is a statement about the writes finishing, not
-        // about the answer — the assertions below judge the result.
-        //
-        // The predicate deliberately does not ask "are there two goals yet".
-        let previous = '';
-        let stablePolls = 0;
-        await waitFor(async () => {
-          const now = await readFile(statePath, 'utf8');
-          stablePolls = now === previous ? stablePolls + 1 : 0;
-          previous = now;
-          return stablePolls >= 4 && now !== beforeWrite;
-        }, 'the post-release writes to settle');
+        expect(JSON.stringify(output.parts)).toContain(
+          'Added and focused new goal',
+        );
+        // The awaited command owns its WAL and snapshot completion. Inspect
+        // before disposal, so a shutdown flush cannot hide a stale checkpoint.
         const after = JSON.parse(await readFile(statePath, 'utf8')) as {
           goals: Array<{goalId: string}>;
           pendingIntents: Array<{goalId: string}>;
@@ -704,6 +693,7 @@ describe('a session refused at startup keeps its goals when the refusal lifts', 
           intentSurvived: after.pendingIntents.some(i => i.goalId === priorId),
         };
       } finally {
+        await disposePlugin?.();
         owner.kill('SIGKILL');
       }
     } finally {

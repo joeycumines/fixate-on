@@ -102,18 +102,10 @@ export function formatStatusHeadline(
     lines.push(
       `Next: keep working toward the objective; the loop continues on idle. Detail: /${commandName} status --verbose`,
     );
-  } else if (
-    isSelfResolvingStop(
-      goal.status,
-      goal.stopReason,
-      goal.stoppedAt,
-      Date.now(),
-      goal.updatedAt,
-    )
-  ) {
+  } else if (isSelfResolvingStop(goal.status, goal.stopReason)) {
     // Avoid prompting "resume" if the stop is self-resolving; calling resume resets turnCount mid-turn.
     lines.push(
-      `Next: nothing — ${stopReasonLabel(goal.stopReason ?? '', goal.status, goal.stoppedAt, Date.now(), goal.updatedAt)}. Detail: /${commandName} status --verbose`,
+      `Next: nothing — ${stopReasonLabel(goal.stopReason ?? '')}. Detail: /${commandName} status --verbose`,
     );
   } else {
     lines.push(
@@ -232,9 +224,7 @@ export function formatStatus(
   );
 
   if (goal.status !== 'active') {
-    lines.push(
-      `Stopped: ${stopReasonLabel(goal.stopReason || 'unknown', goal.status, goal.stoppedAt, Date.now(), goal.updatedAt)}`,
-    );
+    lines.push(`Stopped: ${stopReasonLabel(goal.stopReason || 'unknown')}`);
     if (goal.blockedReason) lines.push(`Blocked reason: ${goal.blockedReason}`);
     if (goal.status === 'blocked') {
       lines.push(
@@ -323,7 +313,7 @@ export function formatGoalList(
             : 'idle';
       const state =
         goal.status !== 'active' || goal.stopReason
-          ? ` — ${goal.stopReason ? stopReasonLabel(goal.stopReason, goal.status, goal.stoppedAt, Date.now(), goal.updatedAt) : goal.status}`
+          ? ` — ${goal.stopReason ? stopReasonLabel(goal.stopReason) : goal.status}`
           : '';
       lines.push(`${index + 1}. [${marker}] ${goal.condition}${state}`);
     });
