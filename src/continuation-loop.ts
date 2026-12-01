@@ -1,10 +1,17 @@
 import type {GoalState, PendingIntent} from './state-machine.ts';
 import {chargedTokens} from './accounting.ts';
-import {USER_INTERVENTION_STOP_REASON} from './status-label.ts';
 
 export type ContinuationDecision =
   | {type: 'continue'; budgetWrapup: boolean; budgetLimit: boolean}
   | {type: 'pause'; reason: string; stopReason: string}
+  /**
+   * Hold this idle turn without changing goal state: an unanswered human turn is
+   * newer than the last assistant turn, so driving a continuation now would talk
+   * over the user. Unlike `pause`, this persists nothing — the goal stays
+   * `active`, keeps its place in the system prompt, and the next idle after the
+   * host answers the human message continues automatically.
+   */
+  | {type: 'wait'; reason: string}
   | {type: 'budget-limit'}
   | {type: 'apply-pending-intent'; intent: PendingIntent}
   | {type: 'stop'; reason: string};
@@ -155,7 +162,7 @@ export function isLowProgressTurn(
  * Core continuation decision function (pure, side-effect free).
  *
  * Decision priority:
- * 1. User intervention -> pause
+ * 1. User intervention -> wait (hold this idle, keep the goal active)
  * 2. Pending intent -> apply terminal transition
  * 3. Budget limit (API cost) -> terminal budget-limit
  * 4. Turn/duration/context limits -> stop
@@ -170,13 +177,15 @@ export function decideContinuation(
 ): ContinuationDecision {
   const {goal} = ctx;
 
-  // 1. User intervention: latest human instruction takes precedence.
+  // 1. User intervention: an unanswered human turn takes precedence. This is a
+  // hold, not a pause — the goal is not settled, it simply does not drive a
+  // continuation over the user's turn. The next idle after the host answers the
+  // message continues as usual, so nothing here can leave the goal stuck.
   if (ctx.userInterventionDetected) {
     return {
-      type: 'pause',
+      type: 'wait',
       reason:
-        'Auto-continue paused because a new human message arrived; the latest instruction wins.',
-      stopReason: USER_INTERVENTION_STOP_REASON,
+        'Auto-continue held for a human turn; the latest instruction wins and the loop resumes after it is answered.',
     };
   }
 

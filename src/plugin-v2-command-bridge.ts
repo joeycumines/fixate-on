@@ -28,6 +28,7 @@ import {
 import {GOAL_TUI_METADATA_KEY} from './tui-state.ts';
 import {GOAL_COMMAND_TEMPLATE_PREFIX} from './native-agent-config.ts';
 import type {PluginHooks} from './hooks.ts';
+import {humanTurnPending} from './human-turn.ts';
 import {
   acquirePromptInFlight,
   kickoffAdmissionGuard,
@@ -157,6 +158,15 @@ export async function registerV2GoalCommandBridge(
                     ?.find(m => m.snapshot().goalId === targetGoalId)
                     ?.snapshot()
                 : undefined;
+              const stoppedActivation =
+                res.stoppedRevision !== undefined &&
+                target?.goalId === res.targetGoalId &&
+                target?.runId === res.targetRunId &&
+                target?.revision === res.stoppedRevision &&
+                target?.status === 'paused' &&
+                target.stopReason === 'explicit pause'
+                  ? target
+                  : undefined;
               // Explicit resume can re-admit a retained payload even if the goal
               // was already active. Never duplicate an admission still in flight.
               if (
@@ -186,11 +196,7 @@ export async function registerV2GoalCommandBridge(
               logV2DiagnosticEvent(
                 `command.transform ${sessionID} cmd=${res.subcmd || 'status'} enteredActive=${String(res.enteredActive)}`,
               );
-              const activated = res.activatedGoal ?? res.after;
-              if (!res.enteredActive || !activated) {
-                // Non-activating commands (status/list/history/pause/clear/
-                // handback/review) need a passive display channel: even a
-                // synthetic with resume:false enters the host's model inbox.
+              const publishReceipt = async () => {
                 if (res.ok && res.rendered) {
                   const publishOutput =
                     deps.publishOutput ?? pluginOptions.goalMessenger;
@@ -200,18 +206,28 @@ export async function registerV2GoalCommandBridge(
                     );
                   await publishOutput(sessionID, res.rendered);
                 }
+              };
+              const activated =
+                res.activatedGoal ?? stoppedActivation ?? res.after;
+              if ((!res.enteredActive && !stoppedActivation) || !activated) {
+                // Non-activating commands need a passive display channel:
+                // even a synthetic with resume:false enters the model inbox.
+                await publishReceipt();
                 return;
               }
               const live = runtime.sessionGoals
                 .get(sessionID)
                 ?.find(m => m.snapshot().goalId === activated.goalId)
                 ?.snapshot();
+              const expectedRevision = stoppedActivation
+                ? res.stoppedRevision
+                : res.targetRevision;
               if (
                 !live ||
                 live.runId !== activated.runId ||
-                live.status !== 'active' ||
-                (res.targetRevision !== undefined &&
-                  live.revision !== res.targetRevision)
+                live.status !== (stoppedActivation ? 'paused' : 'active') ||
+                (expectedRevision !== undefined &&
+                  live.revision !== expectedRevision)
               )
                 throw new Error(
                   'Goal changed before kickoff admission; no prompt was sent.',
@@ -278,17 +294,30 @@ export async function registerV2GoalCommandBridge(
                 runId: live.runId,
                 dispatch,
                 attempts: 0,
-                inFlight: !waitForPrevious,
+                inFlight: !waitForPrevious && !stoppedActivation,
               };
               // Claim this goal's dispatch before the await. Late completion can
               // only remove this exact object, never another goal or replacement.
               runtime.clearKickoffTimer?.(sessionID, live.goalId);
               retainKickoffDispatch(runtime, sessionID, pending);
-              if (waitForPrevious) {
-                // Another command can claim admission while this command awaits
-                // its state commit. Keep the new inputs as the successor; the
-                // older call's completion cannot remove this dispatch identity.
-                runtime.scheduleKickoff?.(sessionID, live.goalId, live.runId);
+              if (stoppedActivation) {
+                // A stop in the command-save gap parks the exact accepted run.
+                // Keep its inputs available for an explicit resume without
+                // attaching them to a later activation or admitting them now.
+                await publishReceipt();
+                return;
+              }
+              if (
+                waitForPrevious ||
+                humanTurnPending(runtime, sessionID) ||
+                runtime.userInterventions.get(sessionID) !== interventionAtStart
+              ) {
+                // A newer human turn or an older admission still owns the host.
+                // Keep this payload for the first eligible idle; the older
+                // call's completion cannot remove this dispatch identity.
+                pending.inFlight = false;
+                if (!humanTurnPending(runtime, sessionID))
+                  runtime.scheduleKickoff?.(sessionID, live.goalId, live.runId);
                 return;
               }
               const releasePrompt = acquirePromptInFlight(runtime, sessionID);
@@ -306,16 +335,31 @@ export async function registerV2GoalCommandBridge(
                 const intervention = runtime.userInterventions.get(sessionID);
                 if (
                   intervention !== interventionAtStart &&
-                  intervention &&
+                  intervention?.stopReason === 'explicit pause' &&
                   beforeAdmission?.status === 'active' &&
                   beforeAdmission.runId === live.runId
                 ) {
                   await beforeAdmissionMachine!.transition('paused', {
                     source: 'chat-message',
-                    stopReason: intervention.stopReason,
-                    detail:
-                      'A newer human message cancelled kickoff admission.',
+                    stopReason: 'explicit pause',
+                    detail: 'An explicit stop cancelled kickoff admission.',
                   });
+                }
+                if (
+                  beforeAdmission?.status === 'active' &&
+                  beforeAdmission.runId === live.runId &&
+                  (humanTurnPending(runtime, sessionID) ||
+                    intervention !== interventionAtStart)
+                ) {
+                  // Preserve the original payload until the host answers the
+                  // human turn. Ordinary steering does not pause the goal.
+                  if (!humanTurnPending(runtime, sessionID))
+                    runtime.scheduleKickoff?.(
+                      sessionID,
+                      live.goalId,
+                      live.runId,
+                    );
+                  return;
                 }
                 if (
                   runtime.canDriveSession?.(sessionID) === false ||
@@ -359,6 +403,27 @@ export async function registerV2GoalCommandBridge(
                   runtime.pendingKickoffDispatch
                     ?.get(sessionID)
                     ?.get(live.goalId) === pending;
+                if (
+                  !(error instanceof KickoffConfirmationError) &&
+                  owns &&
+                  !runtime.disposed &&
+                  runtime.canDriveSession?.(sessionID) !== false &&
+                  currentGoal?.status === 'active' &&
+                  currentGoal.runId === live.runId &&
+                  runtime.userInterventions.get(sessionID) !==
+                    interventionAtStart
+                ) {
+                  // Agent selection and host input preparation can outlive the
+                  // command. Cancellation by a human turn is a deferral, not a
+                  // failed admission; the pending payload remains retryable.
+                  if (!humanTurnPending(runtime, sessionID))
+                    runtime.scheduleKickoff?.(
+                      sessionID,
+                      live.goalId,
+                      live.runId,
+                    );
+                  return;
+                }
                 if (owns && !runtime.disposed) {
                   if (error instanceof KickoffConfirmationError) {
                     removeKickoffDispatch(runtime, sessionID, pending);

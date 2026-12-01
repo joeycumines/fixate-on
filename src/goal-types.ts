@@ -401,6 +401,8 @@ export interface TransitionResult {
   ok: boolean;
   error?: string;
   revision?: number;
+  /** Control boundary at the commit, before any asynchronous persistence. */
+  controlEpoch?: number;
 }
 
 export interface MutationOptions {

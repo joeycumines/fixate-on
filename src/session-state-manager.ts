@@ -515,11 +515,16 @@ export class SessionStateManager implements SessionLifecycleHost {
     this.persistedState = state;
   }
 
-  /** Flushes a session's projected state to disk. */
+  /** Checkpoints only after pending lifecycle commits can enter the projection. */
   async persist(
     sessionID: string,
     confirmation?: KickoffHistoryCommit,
   ): Promise<boolean> {
+    // Creation is synchronous in memory but queued in the WAL. Projecting before
+    // that commit omits pendingCreateIds and can leave a successfully added goal
+    // absent from the snapshot indefinitely. Internal commit/rollback callbacks
+    // use persistFn directly, so this public barrier cannot wait on itself.
+    await this.drainWalWrites();
     return this.persistFn(sessionID, confirmation);
   }
 

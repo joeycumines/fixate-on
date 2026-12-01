@@ -103,7 +103,7 @@ OpenCode 1.x (`opencode`) and 2.x (`opencode2`) each read a different file, and 
 }
 ```
 
-For a local checkout on 2.x, released builds reject a configured plugin **file** target (`configured plugin path must be a directory`), so point at a small adapter directory that re-exports the bundles: `server.js` re-exporting `plugin/fixate-on/plugin.js`, `tui.js` re-exporting `plugin/fixate-on/tui-v2.js` (not the package's `./tui`, which is the 1.x companion). `hack/e2e-harness/plugin-dir/` in this repository is a working copy. The same directory target is used in both `opencode.json` and `cli.json`; a `file://` URL pointing directly at `tui-v2.js` is not loaded by the 2.x TUI. The full recipes, including the shared-config variant that serves both versions from one `opencode.json`, are in [the README's installation section](../README.md#loading-from-local-source).
+For a local checkout on 2.x, released builds reject a configured plugin **file** target (`configured plugin path must be a directory`), so point at a small adapter directory that re-exports the bundles: `server.js` re-exporting `plugin/fixate-on/plugin.js`, `tui.js` re-exporting `plugin/fixate-on/tui-v2.js` (not the package's `./tui`, which is the 1.x companion). `hack/e2e-harness/plugin-dir/` in this repository is a working copy. The same directory target is used in both `opencode.json` and `cli.json`; a `file://` URL pointing directly at `tui-v2.js` is not loaded by the 2.x TUI. The full recipes, including the shared-config variant that serves both versions from one `opencode.json`, are in [the README's local-source section](../README.md#local-source-and-opencode-2x-directory-adapter).
 
 With the pair in place, smoke-test the pairing:
 
@@ -281,18 +281,15 @@ boundary**: a moment that changes whether the goal is working.
 | Goal created or cleared | yes |
 | Started working — session resume, sequence auto-promote, resume after a brake | yes |
 | Stopped working — stall, deferral, execution error, `/goal pause`, brake, complete, blocked | yes |
-| Paused for your next message, and re-armed when your turn ends | no, either half |
 | The plugin's own recovery pause while restoring a session | no |
 | Every continuation of a goal that is already working | no |
 | Token and turn accounting | no |
 
-The two silent rows follow from the same rule. On every human message
-`hooks.ts` pauses each active goal and the idle handler re-arms it, so the user
-just spoke and the goal hands the turn straight back; announcing either half
-produced two toasts per goal per message sent. The recovery pause is the
-plugin's own bookkeeping during hydration. Both are recognised from the stop's
-own `stopReason` — the companion sees the pause and remembers which goals are
-mid-yield — so no producer had to change to tell a yield from a resume.
+The recovery pause is bookkeeping during hydration and stays silent. Its return
+to `active` on the first idle is announced like other resumes. Ordinary human
+messages leave the goal `active` while the plugin holds continuations until the
+latest message is answered. They create no pause or resume boundary for the
+companion to announce.
 
 Telling "started" from "still working" needs the status the goal held *before*
 the event. A running goal rewrites its persisted state on every turn, so
@@ -322,23 +319,12 @@ state directory, so a state file caught mid-write cannot turn every running goal
 into a fresh "Goal started". It is not silent about facts: after the companion's
 first authoritative read it emits at most one summary naming how many goals in
 the workspace are stopped and waiting on you, grouped by reason. Goals that
-resume on their own — `recovery`, `user intervention`, `queued` — are excluded,
-because the boundary announcement already covers them. The exclusion for
-`user intervention` is conditional: the pause is a promise that the plugin
-will re-arm the goal when your turn ends, and on a version that delivers no idle
-events the poller is the only thing that can keep that promise. The poller
-can refuse — the newest message is yours and no reply has arrived, the reply
-carries no id, or the turn never reports itself settled — and each refusal is
-correct, because a gate that stops a continuation being injected into a live
-turn is protecting against a worse harm than a goal that waits.
+resume on their own — `recovery`, `queued` — are excluded, because the boundary
+announcement already covers them.
 
-So a yield past `YIELD_PROMISE_MS` (15 minutes, read from the goal's own
-persisted clock so a restart cannot forgive it) stops being counted as
-self-resolving. It briefs as "it did not pick your message back up", the card
-reads `did not re-arm` rather than `re-arms automatically`, and `/goal status`
-offers a resume. A yield inside its window is unchanged, which is the half that
-matters: the exclusion exists so a goal about to resume is not announced as
-though it needed you.
+A legacy `user intervention` pause (from an older plugin version whose message
+handling paused goals) is NOT self-resolving: nothing re-arms it any more, so it
+is briefed like any other stop and requires `/goal resume`.
 
 ### Event Types
 

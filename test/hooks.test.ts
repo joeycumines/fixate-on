@@ -291,7 +291,7 @@ test('system.transform handles non-string system blocks without throwing', async
 
 // chat.message
 
-test('chat.message pauses active goal on user intervention', async () => {
+test('chat.message leaves an active goal active on ordinary steering', async () => {
   const machine = new GoalStateMachine(makeGoal(), {
     onCommit: async () => {},
   });
@@ -304,8 +304,26 @@ test('chat.message pauses active goal on user intervention', async () => {
     {parts: [{type: 'text', text: 'Let me fix something'}]},
   );
 
+  // Steering no longer pauses; the idle decision holds the continuation instead.
+  expect(machine.snapshot().status).toBe('active');
+  expect(machine.snapshot().stopReason).toBe('');
+});
+
+test('chat.message pauses an active goal on an explicit stop', async () => {
+  const machine = new GoalStateMachine(makeGoal(), {
+    onCommit: async () => {},
+  });
+  const session = makeSessionContext({machine});
+  const deps = makeDeps({session});
+  const hooks = createHooks(deps);
+
+  await hooks['chat.message']!(
+    {sessionID: 'session-1'},
+    {parts: [{type: 'text', text: 'stop'}]},
+  );
+
   expect(machine.snapshot().status).toBe('paused');
-  expect(machine.snapshot().stopReason).toBe('user intervention');
+  expect(machine.snapshot().stopReason).toBe('explicit pause');
 });
 
 test('chat.message ignores slash commands', async () => {
@@ -1123,9 +1141,9 @@ test('autoPromote not called when session is not ordered', async () => {
   expect(promoteCalled).toBe(false);
 });
 
-// judge rejection on goal paused during judge await
+// A newer lifecycle decision supersedes either answer from the legacy judge.
 
-test('judge rejection sets stopReason even when goal paused during judge await', async () => {
+test('judge rejection preserves a user pause committed during judge await', async () => {
   const machine = new GoalStateMachine(makeGoal(), {
     onCommit: async () => {},
   });
@@ -1148,11 +1166,10 @@ test('judge rejection sets stopReason even when goal paused during judge await',
   const deps = {
     ...makeDeps({session, sessionApi: mockApi}),
     completionJudge: async () => {
-      // Simulate race: user sends a message during the judge's async await,
-      // triggering the chat.message hook which pauses the goal.
+      // The user's explicit pause commits while the judge is still running.
       await machine.transition('paused', {
         source: 'chat-message',
-        stopReason: 'user intervention',
+        stopReason: 'explicit pause',
       });
       return {approved: false, reason: 'tests still failing'};
     },
@@ -1167,13 +1184,13 @@ test('judge rejection sets stopReason even when goal paused during judge await',
 
   const result = machine.snapshot();
   expect(result.status).toBe('paused');
-  expect(result.stopReason).toBe('judge rejected');
-  expect(result.lastStatus).toContain('The judge rejected the claim');
-  expect(result.lastStatus).toContain('tests still failing');
+  expect(result.stopReason).toBe('explicit pause');
+  expect(result.claims).toHaveLength(0);
+  expect(result.lastStatus).not.toContain('The judge rejected the claim');
   expect(session.getPendingIntent('goal-1')).toBeNull();
 });
 
-test('judge rejection sets stopReason even when goal blocked during judge await', async () => {
+test('judge rejection preserves a blocker committed during judge await', async () => {
   const machine = new GoalStateMachine(makeGoal(), {
     onCommit: async () => {},
   });
@@ -1215,9 +1232,9 @@ test('judge rejection sets stopReason even when goal blocked during judge await'
 
   const result = machine.snapshot();
   expect(result.status).toBe('blocked');
-  expect(result.stopReason).toBe('judge rejected');
-  expect(result.lastStatus).toContain('The judge rejected the claim');
-  expect(result.lastStatus).toContain('incomplete tests');
+  expect(result.stopReason).toBe('blocked');
+  expect(result.blockedReason).toBe('Need user input');
+  expect(result.claims).toHaveLength(0);
   expect(session.getPendingIntent('goal-1')).toBeNull();
 });
 
@@ -2564,7 +2581,7 @@ test('budget-limit action tracks promptInFlightSessions during prompt', async ()
 
 // chat.message should abort in-flight prompts for non-active goals
 
-test('chat.message aborts in-flight prompt even when goal is paused (stop wrap-up)', async () => {
+test('an explicit stop aborts in-flight prompt even when the goal is already paused', async () => {
   const goal = makeGoal({status: 'paused', stopReason: 'max turns reached'});
   const machine = new GoalStateMachine(goal, {
     onCommit: async () => {},
@@ -2623,9 +2640,7 @@ test('chat.message aborts in-flight prompt even when goal is paused (stop wrap-u
   await hooks['chat.message']!(
     {sessionID: 'session-1'},
     {
-      parts: [
-        {type: 'text', text: 'Hey, stop summarizing and do this instead'},
-      ],
+      parts: [{type: 'text', text: 'stop'}],
     },
   );
 

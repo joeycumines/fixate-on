@@ -13,6 +13,7 @@ import type {
 } from './state-machine.ts';
 import type {GoalResult} from './persistence.ts';
 import type {UsageSnapshot} from './accounting.ts';
+import type {HumanTurn} from './human-turn.ts';
 
 export interface DefaultGoalOptions {
   maxTokens?: number;
@@ -73,6 +74,27 @@ export interface KickoffInputConfirmation extends KickoffHistoryCommit {
 export interface KickoffInputHistory {
   known: boolean;
   unconfirmed: ReadonlySet<string>;
+}
+
+export interface SlashCommandResult {
+  handled: boolean;
+  ok: boolean;
+  sessionID: string;
+  args: string;
+  subcmd: string;
+  text: string;
+  receipt: string;
+  rendered: string;
+  before: GoalState | null;
+  after: GoalState | null;
+  activatedGoal: GoalState | null;
+  enteredActive: boolean;
+  targetGoalId?: string;
+  targetRunId?: string;
+  targetRevision?: number;
+  /** Revision of the explicit stop directly after the accepted activation. */
+  stoppedRevision?: number;
+  error?: string;
 }
 
 export interface RuntimeState {
@@ -143,10 +165,7 @@ export interface RuntimeState {
    */
   liveSessions: Set<string>;
   /** Human steering survives a command's temporary gap with no live goals. */
-  userInterventions: Map<
-    string,
-    {stopReason: 'explicit pause' | 'user intervention'}
-  >;
+  userInterventions: Map<string, HumanTurn>;
   pendingIntents: Map<string, PendingIntent>;
   /**
    * Message ids known to arrive as non-interrupting inbox input (delivery
@@ -155,8 +174,8 @@ export interface RuntimeState {
    * `session.inbox.delivery.changed` (OpenCode 2.x through v2.2.5) and
    * `session.input.admitted` / `session.input.queued` / `session.input.steered`
    * (newer hosts), keyed by session ID to a set of message ids. On 1.x hosts no
-   * delivery distinction is observable, so queued input still pauses there. A
-   * queued message must not yield the goal; it is surfaced to the user as a
+   * delivery distinction is observable, so pending human input holds the next
+   * continuation there. Queued input is surfaced to the user as a
    * notice instead.
    */
   queuedInputMessageIDs: Map<string, Set<string>>;
@@ -256,23 +275,7 @@ export interface RuntimeState {
       userCommandStartedAt?: number;
       source?: 'user-command' | 'goal-command';
     },
-  ) => Promise<{
-    handled: boolean;
-    ok: boolean;
-    sessionID: string;
-    args: string;
-    subcmd: string;
-    text: string;
-    receipt: string;
-    rendered: string;
-    before: GoalState | null;
-    after: GoalState | null;
-    activatedGoal: GoalState | null;
-    enteredActive: boolean;
-    targetGoalId?: string;
-    targetRevision?: number;
-    error?: string;
-  }>;
+  ) => Promise<SlashCommandResult>;
   drainPersistence: (() => Promise<boolean>) | null;
   disposed: boolean;
 }

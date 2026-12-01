@@ -499,11 +499,9 @@ describe('ToastCoalescer — remembered memory bound', () => {
    * invariant of internal sets, and the only honest assertion is on them. */
   function memoryOf(coalescer: ToastCoalescer): {
     announced: Set<string>;
-    yielding: Set<string>;
   } {
     return coalescer as unknown as {
       announced: Set<string>;
-      yielding: Set<string>;
     };
   }
 
@@ -513,22 +511,6 @@ describe('ToastCoalescer — remembered memory bound', () => {
     for (let i = 0; i <= LIMIT + 10; i++) {
       c.accept(ev('create', {snapshot: snap({goalId: `g-${i}`})}), 's1');
     }
-    expect(memory.announced.size + memory.yielding.size).toBeLessThanOrEqual(
-      LIMIT,
-    );
-  });
-
-  test('yield-only overflow is pruned — a yield that never re-arms cannot outgrow the bound', () => {
-    const c = new ToastCoalescer(() => {});
-    const memory = memoryOf(c);
-    // Fill yielding past the limit with announced empty — the defect case:
-    // pruneRemembered only evicted from announced and returned when exhausted,
-    // so a yield-only overflow was never pruned.
-    for (let i = 0; i < LIMIT + 100; i++) memory.yielding.add(`s1|g-${i}`);
-    // Trigger prune via accept(create), which calls claimStartAnnouncement → pruneRemembered
-    c.accept(ev('create', {snapshot: snap({goalId: 'trigger'})}), 's1');
-    expect(memory.announced.size + memory.yielding.size).toBeLessThanOrEqual(
-      LIMIT,
-    );
+    expect(memory.announced.size).toBeLessThanOrEqual(LIMIT);
   });
 });

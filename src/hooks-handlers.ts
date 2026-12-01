@@ -28,6 +28,7 @@ import {GOAL_TUI_METADATA_KEY} from './tui-state.ts';
 import {SERVER_MODE_HEADER, TUI_MODE_HEADER} from './commands.ts';
 import {captureRunBaseline} from './handback.ts';
 import {getTextFromParts} from './message-helpers.ts';
+import {recordHumanTurn} from './human-turn.ts';
 import {isInternalAgent} from './agent-resolve.ts';
 import {brakeCeiling, brakeCeilingFormatted} from './brake-format.ts';
 import {copyGoalsToForkedSession, extractForkParentID} from './fork-bind.ts';
@@ -166,30 +167,64 @@ export function createChatMessageHook(
       return;
     }
 
-    // Latest user instruction takes precedence session-wide: pause every active goal.
-    // Explicit stop directives remain paused; regular text can be re-armed later.
+    // Latest user instruction takes precedence session-wide: only an explicit stop
+    // directive pauses a goal. Ordinary steering text is NOT a pause — the idle path
+    // holds the next continuation for the unanswered human turn (see
+    // decideContinuation's `wait`), and the goal stays active so its objective keeps
+    // its place in the system prompt. Recording the intervention below still fences
+    // kickoff admission and command dispatch against this turn.
     const explicitStop = isExplicitStopMessage(text);
     if (deps.runtime?.canDriveSession?.(input.sessionID) === false) return;
     // Record before any await and before checking for machines. Replacement
     // removes the old goal before persisting/creating the new one; a stop in
     // that gap still cancels the older command's eventual activation.
-    deps.runtime?.userInterventions.set(input.sessionID, {
-      stopReason: explicitStop
-        ? 'explicit pause'
-        : USER_INTERVENTION_STOP_REASON,
-    });
+    if (deps.runtime) {
+      const messageID =
+        input.messageID ??
+        output.message?.id ??
+        parts
+          .map(p => (p as {metadata?: {inputID?: string}})?.metadata?.inputID)
+          .find(id => typeof id === 'string');
+      recordHumanTurn(deps.runtime, input.sessionID, {
+        text,
+        messageID,
+        explicitStop,
+      });
+    }
+    const session = getSessionContext(input.sessionID);
+    const machines = sessionMachines(session);
+    let clearedPendingIntent = false;
+    for (const machine of machines) {
+      // A completed decision has already committed; finish its archival. All
+      // other outstanding work loses ownership before the first awaited write.
+      if (machine.snapshot().status === 'complete') continue;
+      machine.interruptWork();
+      if (session?.getPendingIntent(machine.snapshot().goalId))
+        clearedPendingIntent = true;
+      session?.setPendingIntent(machine.snapshot().goalId, null);
+    }
     deps.runtime?.continuationControllers.get(input.sessionID)?.abort();
-    if (deps.runtime?.promptInFlightSessions.has(input.sessionID)) {
-      // Host interruption can wait for a running tool. Pause plugin state
-      // immediately; waiting for that response would keep admission open.
+    if (
+      explicitStop &&
+      deps.runtime?.promptInFlightSessions.has(input.sessionID)
+    ) {
+      // The host already steers ordinary input into its running turn. Interrupt
+      // only an explicit stop: interrupting ordinary input can discard the
+      // host's pending turn and produces a terminal execution event.
       void Promise.resolve()
         .then(() => deps.sessionApi.abort?.(input.sessionID))
         .catch(() => {});
     }
 
-    const session = getSessionContext(input.sessionID);
+    if (!explicitStop) {
+      // The control boundary cancels stale work without changing goal status.
+      // Pending terminal requests are persisted independently of revisions;
+      // durably remove them so recovery cannot restore the superseded claim.
+      if (clearedPendingIntent) await session?.persist();
+      return;
+    }
+
     if (!session) return;
-    const machines = sessionMachines(session);
     if (machines.length === 0) return;
     let pausedAny = false;
     for (const machine of machines) {
@@ -197,64 +232,41 @@ export function createChatMessageHook(
       if (g.status !== 'active' && !g.finalizing) continue;
       await machine.transition('paused', {
         source: 'chat-message',
-        stopReason: explicitStop
-          ? 'explicit pause'
-          : USER_INTERVENTION_STOP_REASON,
-        detail: explicitStop
-          ? 'Paused by an explicit stop directive; run /goal resume to continue.'
-          : 'Paused because a new human message arrived; latest instruction wins.',
+        stopReason: 'explicit pause',
+        detail:
+          'Paused by an explicit stop directive; run /goal resume to continue.',
       });
       pausedAny = true;
     }
 
-    // Refresh the yield timeout for user interventions upon receiving each human message.
-    if (!explicitStop) {
-      let renewedAny = false;
-      for (const machine of machines) {
-        const g = machine.snapshot();
-        if (
-          g.status !== 'paused' ||
-          g.stopReason !== USER_INTERVENTION_STOP_REASON
-        )
-          continue;
-        machine.markStopped();
-        renewedAny = true;
-      }
-      if (renewedAny) await session.persist();
-    } else {
-      // Explicit stops park the goal until resumed. Mutate rather than transition
-      // since 'paused' -> 'paused' is not a valid transition in the state machine.
-      let restatedAny = false;
-      for (const machine of machines) {
-        const g = machine.snapshot();
-        if (
-          g.status !== 'paused' ||
-          g.stopReason !== USER_INTERVENTION_STOP_REASON
-        )
-          continue;
-        await machine.mutate(
-          goal => {
-            goal.stopReason = 'explicit pause';
-            goal.stoppedAt = Date.now();
-          },
-          {
-            source: 'chat-message',
-            detail:
-              'Explicit stop directive while yielding; the goal is parked until /goal resume.',
-            skipPersist: true,
-          },
-        );
-        restatedAny = true;
-      }
-      if (restatedAny) await session.persist();
+    // Explicit stops park the goal until resumed. Mutate rather than transition
+    // since 'paused' -> 'paused' is not a valid transition in the state machine.
+    // This also converts a legacy `user intervention` pause (from before the
+    // pause removal) into an explicit one, matching what the user just asked for.
+    let restatedAny = false;
+    for (const machine of machines) {
+      const g = machine.snapshot();
+      if (
+        g.status !== 'paused' ||
+        g.stopReason !== USER_INTERVENTION_STOP_REASON
+      )
+        continue;
+      await machine.mutate(
+        goal => {
+          goal.stopReason = 'explicit pause';
+          goal.stoppedAt = Date.now();
+        },
+        {
+          source: 'chat-message',
+          detail:
+            'Explicit stop directive on a legacy user-intervention pause; the goal is parked until /goal resume.',
+          skipPersist: true,
+        },
+      );
+      restatedAny = true;
     }
+    if (restatedAny) await session.persist();
     if (pausedAny) await session.persist();
-    const delayController = deps.runtime?.continuationControllers.get(
-      input.sessionID,
-    );
-    if (delayController) {
-      delayController.abort();
-    }
   };
 }
 
@@ -767,33 +779,15 @@ export function createEventHook(
       await session.persist();
     }
 
+    // Only goals that are already runnable are driven on idle. A `paused` goal —
+    // including a legacy `user intervention` pause from before the pause removal —
+    // requires an explicit `/goal resume`; ordinary human messages no longer
+    // create one, so nothing here has to re-arm it.
     const runnable = machines.filter(m => {
       const g = m.snapshot();
-      return (
-        g.status === 'active' ||
-        g.finalizing ||
-        // Re-arm user intervention pauses once the user's turn settles at this idle event.
-        (g.status === 'paused' &&
-          g.stopReason === USER_INTERVENTION_STOP_REASON &&
-          !g.finalizing &&
-          !m.isTerminal())
-      );
+      return g.status === 'active' || g.finalizing;
     });
     if (runnable.length === 0) return;
-
-    for (const machine of runnable) {
-      const g = machine.snapshot();
-      if (
-        g.status !== 'paused' ||
-        g.stopReason !== USER_INTERVENTION_STOP_REASON
-      )
-        continue;
-      await machine.transition('active', {
-        source: rearmSource,
-        stopReason: '',
-        detail: `Re-armed after user intervention (${rearmOrigin}); goal duties remain.`,
-      });
-    }
     await session.persist();
 
     // Compaction-loop brake: pause execution if the session has undergone repeated

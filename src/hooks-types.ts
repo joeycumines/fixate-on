@@ -12,6 +12,7 @@ import type {
   RuntimeState,
 } from './session-state-manager.ts';
 import type {VerifierAvailability} from './steering.ts';
+import type {PromptAsyncOptions} from './session-api.ts';
 
 export interface SessionApi {
   messages: (sessionID: string, opts?: {limit?: number}) => Promise<unknown[]>;
@@ -20,6 +21,7 @@ export interface SessionApi {
   promptAsync: (
     sessionID: string,
     input: {parts: unknown[]},
+    options?: PromptAsyncOptions,
   ) => Promise<{error?: {name?: string}}>;
   abort?: (sessionID: string) => Promise<unknown>;
 }
@@ -102,8 +104,11 @@ export interface PluginHooks {
     model?: string;
   }) => Promise<void>;
   'chat.message'?: (
-    input: {sessionID: string},
-    output: {parts: unknown[]},
+    input: {sessionID: string; messageID?: string},
+    output: {
+      parts: unknown[];
+      message?: {id?: string; [key: string]: unknown};
+    },
   ) => Promise<void>;
   'command.execute.before'?: (
     input: {sessionID?: string; command?: string; arguments?: string},

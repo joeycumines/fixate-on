@@ -480,8 +480,7 @@ export function deserializeGoal(raw: unknown): GoalState {
     startedAt: toNonNegativeInteger(source.startedAt),
     pausedAt: toNonNegativeInteger(source.pausedAt),
     // Absent on records written before this field existed. 0 means "unknown stop
-    // time", which is distinct from "not stopped" — the promise bound treats the
-    // two differently, and collapsing them would cause stuck yields to hold promises indefinitely.
+    // time", which is distinct from "not stopped" — the two must not be collapsed.
     stoppedAt: toNonNegativeInteger(source.stoppedAt),
     finishedAt:
       typeof source.finishedAt === 'number' ? source.finishedAt : null,

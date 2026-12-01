@@ -476,7 +476,7 @@ export async function autoPromoteOwned(
   for (const machine of goals) {
     if (machine.state.goalId === focusedId) continue;
     // Only goals with a 'queued' stopReason can be promoted. Other non-terminal
-    // states (e.g. pauses, yields, or brakes) reflect intentional interventions and must be preserved.
+    // states (e.g. pauses or brakes) reflect intentional interventions and must be preserved.
     if (!machine.isTerminal() && machine.state.stopReason === 'queued') {
       mgr.runtime.focusedGoalId.set(sessionID, machine.state.goalId);
       await machine.mutate(

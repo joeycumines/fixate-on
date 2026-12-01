@@ -4,10 +4,11 @@
 // produce the desired TRANSITION").
 //
 // Locks three mechanical parity fixes:
-// FIX-A user-intervention pause RE-ARMS on the next idle (yield instantly,
-// then keep grinding — the loop cancels the countdown on genuine human
-// input and continues on the following session.idle). Explicit pauses
-// ("paused") and restart recovery ("recovery") stay paused.
+// FIX-A ordinary human messages no longer pause a goal (pause removal): the
+// idle path holds the next continuation for the unanswered human turn and the
+// goal stays active; a legacy persisted user-intervention pause does NOT
+// re-arm — it needs /goal resume. Explicit pauses ("paused") and restart
+// recovery ("recovery") stay paused.
 // FIX-B v1 no-agent-turn KICKOFF: a goal-creating slash command on stock v1
 // launches no model turn, so no session.idle ever fires and the loop
 // never wakes. command.execute.before now schedules a delayed kickoff
@@ -135,8 +136,11 @@ function makeDeps(session: SessionContext, sessionApi: SessionApi): HookDeps {
   };
 }
 
-describe('user-intervention pause re-arms on idle (yield-then-continue)', () => {
-  test("paused 'user intervention' + idle -> re-armed active AND continuation prompt sent", async () => {
+describe('human messages no longer pause a goal (pause removal)', () => {
+  test("a legacy 'user intervention' pause requires /goal resume — it is not re-armed on idle", async () => {
+    // After the pause removal, ordinary messages leave goals active; a persisted
+    // `user intervention` pause can only be legacy state and it is NOT
+    // self-resolving, so an idle must not resume it or send a continuation.
     const machine = new GoalStateMachine(makePausedGoal('user intervention'), {
       onCommit: async () => {},
     });
@@ -154,15 +158,12 @@ describe('user-intervention pause re-arms on idle (yield-then-continue)', () => 
     await hooks.event!({
       type: 'session.idle',
       sessionID: 'session-1',
-      id: 'idle-rearm-1',
+      id: 'idle-legacy-1',
     });
 
-    // The TRANSITION happened: goal is active again...
-    expect(machine.snapshot().status).toBe('active');
-    expect(machine.snapshot().stopReason).toBe('');
-    //...and the loop drove it: exactly one synthetic continuation went out.
-    expect(api.promptsSent.length).toBe(1);
-    expect(api.promptsSent[0]!.text).toContain('Continue working');
+    // Still paused, no continuation: it needs an explicit resume.
+    expect(machine.snapshot().status).toBe('paused');
+    expect(api.promptsSent.length).toBe(0);
   });
 
   test("explicit pause ('paused') stays paused — no auto-resume, no prompt", async () => {
@@ -594,26 +595,14 @@ describe('v1 echo guard: chat.message replaying command-hook output', () => {
 
     expect(machine.snapshot().status).toBe('active');
 
-    // A genuine human message right after still pauses (guard is echo-specific).
+    // A genuine human message right after leaves it active (echo guard is
+    // echo-specific; ordinary steering no longer pauses at all).
     await hooks['chat.message']!(
       {sessionID: 'session-1'},
       {
         parts: [{type: 'text', text: 'stop working on that'}],
       },
     );
-    expect(machine.snapshot().status).toBe('paused');
-    expect(machine.snapshot().stopReason).toBe('user intervention');
-
-    // And FIX-A still re-arms it on the next idle.
-    const api2 = makeMockSessionApi([
-      {role: 'assistant', id: 'm1', parts: [{type: 'text', text: 'ack'}]},
-    ]);
-    const hooks2 = createHooks(makeDeps(session, api2));
-    await hooks2.event!({
-      type: 'session.idle',
-      sessionID: 'session-1',
-      id: 'idle-echo-rearm',
-    });
     expect(machine.snapshot().status).toBe('active');
   });
 
@@ -660,8 +649,9 @@ describe('v1 echo guard: chat.message replaying command-hook output', () => {
         parts: [{type: 'text', text: 'actually pivot to the docs instead'}],
       },
     );
-    expect(machine.snapshot().status).toBe('paused');
-    expect(machine.snapshot().stopReason).toBe('user intervention');
+    // Ordinary steering leaves the goal active; it no longer pauses.
+    expect(machine.snapshot().status).toBe('active');
+    expect(machine.snapshot().stopReason).toBe('');
 
     await hooks['chat.message']!(
       {sessionID: 'session-echo-q'},
@@ -669,7 +659,7 @@ describe('v1 echo guard: chat.message replaying command-hook output', () => {
         parts: [{type: 'text', text: 'status'}],
       },
     );
-    expect(machine.snapshot().status).toBe('paused');
+    expect(machine.snapshot().status).toBe('active');
   });
 });
 
@@ -726,7 +716,7 @@ describe('explicit stop: conversational halt is not re-armed at idle', () => {
     expect(machine.snapshot().stopReason).toBe('explicit pause');
   });
 
-  test("a long mixed sentence containing 'stop' remains re-armable steering", async () => {
+  test("a long mixed sentence containing 'stop' leaves the goal active (no pause)", async () => {
     const goal = createGoalState('session-steer', 'Fix the server', {
       minDelayMs: 0,
       goalId: 'goal-steer',
@@ -755,8 +745,11 @@ describe('explicit stop: conversational halt is not re-armed at idle', () => {
         ],
       },
     );
-    expect(machine.snapshot().stopReason).toBe('user intervention');
+    // Mixed instructions are ordinary steering: the goal stays active, not paused.
+    expect(machine.snapshot().status).toBe('active');
+    expect(machine.snapshot().stopReason).toBe('');
 
+    // The human's turn completes; the next idle drives a continuation.
     const api2 = makeMockSessionApi([
       {
         role: 'assistant',
@@ -768,9 +761,10 @@ describe('explicit stop: conversational halt is not re-armed at idle', () => {
     await hooks2.event!({
       type: 'session.idle',
       sessionID: 'session-steer',
-      id: 'idle-steer-rearm',
+      id: 'idle-steer-continue',
     });
     expect(machine.snapshot().status).toBe('active');
+    expect(api2.promptsSent.length).toBeGreaterThan(0);
   });
 
   test('isExplicitStopMessage normalizes punctuation and case, rejects mixed content', () => {

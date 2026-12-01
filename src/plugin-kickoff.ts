@@ -16,52 +16,26 @@ import {
 import {findLatestAssistantMessage, getMessageID} from './message-helpers.ts';
 import {GOAL_TUI_METADATA_KEY} from './tui-state.ts';
 import type {SessionContext} from './hooks-types.ts';
+import {humanTurnPending} from './human-turn.ts';
+import {createGoalWorkScope} from './goal-work-scope.ts';
 import {
   acquirePromptInFlight,
   kickoffAdmissionGuard,
   removeKickoffDispatch,
   type RuntimeState,
   type PendingKickoffDispatch,
+  type SlashCommandResult,
 } from './session-runtime.ts';
 import type {SessionStateManager} from './session-state-manager.ts';
 import type {OpenCodeSessionApi} from './session-api.ts';
 import {TERMINAL_STATUSES, type GoalState} from './state-machine.ts';
 import {KickoffConfirmationError} from './plugin-v2-command.ts';
 
-export interface SlashCommandResult {
-  handled: boolean;
-  ok: boolean;
-  sessionID: string;
-  args: string;
-  subcmd: string;
-  text: string;
-  receipt: string;
-  rendered: string;
-  before: GoalState | null;
-  after: GoalState | null;
-  activatedGoal: GoalState | null;
-  enteredActive: boolean;
-  targetGoalId?: string;
-  targetRevision?: number;
-  error?: string;
-}
-
 export interface KickoffWiring {
   kickoffTimers: Map<string, ReturnType<typeof setTimeout>>;
   clearKickoffTimer: (sessionID: string, goalId?: string) => void;
   scheduleKickoff: (sessionID: string, goalId: string, runId: string) => void;
-  executeSlashCommand: (
-    input: {sessionID?: string; command?: string; arguments?: string},
-    options?: {
-      skipKickoff?: boolean;
-      skipReplayRecord?: boolean;
-      clearKickoffOnSkip?: boolean;
-      preserveKickoffOnSkip?: boolean;
-      hasAttachments?: boolean;
-      userCommandStartedAt?: number;
-      source?: 'user-command' | 'goal-command';
-    },
-  ) => Promise<SlashCommandResult>;
+  executeSlashCommand: NonNullable<RuntimeState['executeSlashCommand']>;
   commandExecuteBefore: (
     input: {sessionID?: string; command?: string; arguments?: string},
     output: {parts: unknown[]},
@@ -290,6 +264,10 @@ export function createKickoffWiring(args: {
       busyDefers.delete(key);
       void (async () => {
         if (runtime.disposed || !runtime.canDriveSession?.(sessionID)) return;
+        // The host owns the human turn. Idle schedules retained inputs again
+        // after its answer; waiting must not spend the kickoff retry budget.
+        if (humanTurnPending(runtime, sessionID)) return;
+        const interventionAtStart = runtime.userInterventions.get(sessionID);
         let machine = machineByGoalId(sessionID, goalId);
         let snap = machine?.snapshot();
         let pending = runtime.pendingKickoffDispatch
@@ -340,6 +318,8 @@ export function createKickoffWiring(args: {
           !machine ||
           runtime.disposed ||
           !runtime.canDriveSession?.(sessionID) ||
+          humanTurnPending(runtime, sessionID) ||
+          runtime.userInterventions.get(sessionID) !== interventionAtStart ||
           snap?.runId !== runId ||
           snap.status !== 'active'
         )
@@ -389,6 +369,14 @@ export function createKickoffWiring(args: {
               beforeAdmission.runId !== runId
             )
               return;
+            if (
+              humanTurnPending(runtime, sessionID) ||
+              runtime.userInterventions.get(sessionID) !== interventionAtStart
+            ) {
+              if (!humanTurnPending(runtime, sessionID))
+                scheduleKickoff(sessionID, goalId, runId);
+              return;
+            }
             await runtime.retryPendingKickoffDispatch(
               sessionID,
               retained.dispatch,
@@ -397,6 +385,7 @@ export function createKickoffWiring(args: {
                 sessionID,
                 retained,
                 snap.revision,
+                interventionAtStart,
               ),
             );
             admitted = true;
@@ -424,6 +413,17 @@ export function createKickoffWiring(args: {
               return;
             }
             if (goal.status !== 'active') return;
+            if (
+              humanTurnPending(runtime, sessionID) ||
+              runtime.userInterventions.get(sessionID) !== interventionAtStart
+            ) {
+              // A newer human turn invalidates this attempt, not its inputs.
+              // If it has already finished, arm the retained dispatch again;
+              // otherwise the first answered idle owns that scheduling.
+              if (!humanTurnPending(runtime, sessionID))
+                scheduleKickoff(sessionID, goalId, runId);
+              return;
+            }
             retained.attempts = (retained.attempts ?? 0) + 1;
             if (retained.attempts >= MAX_KICKOFF_RETRY_ATTEMPTS) {
               retained.exhausted = true;
@@ -504,13 +504,34 @@ export function createKickoffWiring(args: {
         };
         if (resolvedAgent)
           promptInput.agent = stripAgentListSortPrefix(resolvedAgent);
+        const kickoffSession = getSessionContext(sessionID);
+        if (!kickoffSession) return;
+        const scope = createGoalWorkScope(sessionID, kickoffSession, machine, {
+          runtime,
+        });
         const releasePrompt = acquirePromptInFlight(runtime, sessionID);
         try {
           await sessionApi.promptAsync(
             sessionID,
             promptInput as {parts: unknown[]},
+            {
+              assertActive: () => {
+                scope.assertCurrent();
+                if (
+                  humanTurnPending(runtime, sessionID) ||
+                  runtime.userInterventions.get(sessionID) !==
+                    interventionAtStart ||
+                  runtime.pendingKickoffDispatch?.get(sessionID)?.has(goalId)
+                )
+                  throw new DOMException(
+                    'Kickoff was superseded',
+                    'AbortError',
+                  );
+              },
+            },
           );
         } catch {
+          // A stale guard never reached the host and spends no retry budget.
           // The regular idle path owns continuation prompt failures.
         } finally {
           releasePrompt();
@@ -629,22 +650,45 @@ export function createKickoffWiring(args: {
         userCommandStartedAt,
       });
       const intervention = runtime.userInterventions.get(sessionID);
-      if (outcome.ok && intervention !== interventionAtStart && intervention) {
+      let stoppedRevision: number | undefined;
+      if (
+        outcome.ok &&
+        intervention !== interventionAtStart &&
+        intervention?.stopReason === 'explicit pause'
+      ) {
         const target = outcome.targetGoalId
           ? session.getMachineById?.(outcome.targetGoalId)
           : null;
-        if (target?.snapshot().status === 'active') {
-          const paused = await target.transition('paused', {
+        const commanded = target?.snapshot();
+        if (
+          commanded?.status === 'active' &&
+          commanded.runId === outcome.targetRunId &&
+          commanded.revision === outcome.targetRevision
+        ) {
+          const paused = await target!.transition('paused', {
             source: 'chat-message',
-            stopReason: intervention.stopReason,
+            expectedRevision: outcome.targetRevision,
+            stopReason: 'explicit pause',
             detail:
-              'A human message arrived while the goal command was being saved; kickoff cancelled.',
+              'An explicit stop arrived while the goal command was being saved; kickoff cancelled.',
           });
           if (paused.ok) {
             await session.persist();
             outcome.text +=
-              '\nGoal paused because a newer human message arrived before kickoff.';
+              '\nGoal paused because an explicit stop arrived before kickoff.';
           }
+        }
+        const stopped = target?.snapshot();
+        if (
+          stopped?.status === 'paused' &&
+          stopped.stopReason === 'explicit pause' &&
+          stopped.runId === outcome.targetRunId &&
+          outcome.targetRevision !== undefined &&
+          stopped.revision === outcome.targetRevision + 1
+        ) {
+          // The command's accepted activation followed by exactly one explicit
+          // stop still owns its inputs. A later edit/resume/replacement does not.
+          stoppedRevision = stopped.revision;
         }
       }
       const text = outcome.text;
@@ -671,6 +715,23 @@ export function createKickoffWiring(args: {
       const canActivate = ['set', 'add', 'sequence', 'resume', 'edit'].includes(
         action,
       );
+      const supersededHumanTurn = Boolean(
+        outcome.ok &&
+        canActivate &&
+        interventionAtStart?.pending &&
+        runtime.userInterventions.get(sessionID) === interventionAtStart,
+      );
+      if (
+        outcome.ok &&
+        canActivate &&
+        interventionAtStart &&
+        runtime.userInterventions.get(sessionID) === interventionAtStart
+      ) {
+        // A successful new work command supersedes an older handoff. Retain
+        // identity so a command already overtaken by newer human input cannot
+        // clear that newer turn, and old admission guards remain invalidated.
+        interventionAtStart.pending = false;
+      }
       if (canActivate && namedGoalId) {
         const named = afterByGoal.get(namedGoalId) ?? null;
         const prior = beforeByGoal.get(namedGoalId);
@@ -752,6 +813,18 @@ export function createKickoffWiring(args: {
           !edited.kickoffAdmissionPending
         )
           activatedGoal = edited;
+      }
+      if (
+        supersededHumanTurn &&
+        (action === 'resume' || action === 'edit') &&
+        namedGoalId &&
+        !runtime.pendingKickoffDispatch?.get(sessionID)?.get(namedGoalId)
+          ?.inFlight
+      ) {
+        // A held goal is already active, but an explicit work command must
+        // still restart its continuation when no host reply will arrive.
+        const commanded = afterByGoal.get(namedGoalId);
+        if (commanded?.status === 'active') activatedGoal = commanded;
       }
       // A command waiting on persistence cannot adopt a newer activation.
       if (
@@ -837,9 +910,11 @@ export function createKickoffWiring(args: {
         activatedGoal,
         enteredActive,
         ...(outcome.targetGoalId ? {targetGoalId: outcome.targetGoalId} : {}),
+        ...(outcome.targetRunId ? {targetRunId: outcome.targetRunId} : {}),
         ...(outcome.targetRevision !== undefined
           ? {targetRevision: outcome.targetRevision}
           : {}),
+        ...(stoppedRevision !== undefined ? {stoppedRevision} : {}),
         ...(outcome.ok ? {} : {error: text}),
       };
     } catch (err) {

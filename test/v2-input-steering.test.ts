@@ -153,7 +153,7 @@ describe('v2 input synthesis: session.input.admitted drives the chat.message hoo
     expect(machine.snapshot().stopReason).toBe('explicit pause');
   });
 
-  test("ordinary human text pauses as re-armable 'user intervention'", async () => {
+  test('ordinary human text leaves the goal active (no pause)', async () => {
     const machine = new GoalStateMachine(makeActiveGoal(), {
       onCommit: async () => {},
     });
@@ -166,8 +166,9 @@ describe('v2 input synthesis: session.input.admitted drives the chat.message hoo
       admittedEvent('session-1', 'also update the docs').data,
     );
 
-    expect(machine.snapshot().status).toBe('paused');
-    expect(machine.snapshot().stopReason).toBe('user intervention');
+    // Steering no longer pauses; the idle decision holds the continuation instead.
+    expect(machine.snapshot().status).toBe('active');
+    expect(machine.snapshot().stopReason).toBe('');
   });
 
   test("synthetic pending input is marked so the handler's own guard skips it", async () => {
@@ -262,7 +263,7 @@ describe('idle defense: the loop never drives over a pending human turn', () => 
     expect(api.promptsSent).toHaveLength(0);
   });
 
-  test("newest message ordinary human text → 'user intervention' pause, no prompt sent", async () => {
+  test('newest message ordinary human text → goal stays active, no prompt sent (wait)', async () => {
     const machine = new GoalStateMachine(makeActiveGoal(), {
       onCommit: async () => {},
     });
@@ -282,8 +283,9 @@ describe('idle defense: the loop never drives over a pending human turn', () => 
       id: 'idle-1',
     });
 
-    expect(machine.snapshot().status).toBe('paused');
-    expect(machine.snapshot().stopReason).toBe('user intervention');
+    // The human-turn gate is a hold, not a pause: still active, not driven.
+    expect(machine.snapshot().status).toBe('active');
+    expect(machine.snapshot().stopReason).toBe('');
     expect(api.promptsSent).toHaveLength(0);
   });
 

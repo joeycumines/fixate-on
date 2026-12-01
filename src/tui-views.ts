@@ -92,7 +92,7 @@ export function goalListRow(
 ): {title: string; description: string} {
   const foreign = isForeignGoal(goal, activeSessionID);
   return {
-    title: `${index + 1}. [${statusTag(goal.status, goal.stopReason, goal.stoppedAt, undefined, goal.updatedAt)}] ${goal.condition.substring(0, 60)}`,
+    title: `${index + 1}. [${statusTag(goal.status)}] ${goal.condition.substring(0, 60)}`,
     description:
       (foreign ? `Another session (${foreignSessionLabel(goal)}) | ` : '') +
       `Tokens: ${goal.totalTokens}/${brakeCeiling(goal.maxTokens)} Turns: ${goal.turnCount}/${brakeCeiling(goal.maxTurns)}`,
@@ -192,7 +192,7 @@ export function goalCardLines(
   if (goal.stopReason) {
     lines.push({
       subdued: true,
-      text: `  Stop:       ${stopReasonLabel(goal.stopReason, goal.status, goal.stoppedAt, undefined, goal.updatedAt)}`,
+      text: `  Stop:       ${stopReasonLabel(goal.stopReason)}`,
     });
   }
   lines.push({text: `  ${tokenGauge(goal.totalTokens, goal.maxTokens)}`});
@@ -250,9 +250,7 @@ export function formatGoalStatusDashboard(
     }
 
     if (goal.stopReason) {
-      lines.push(
-        `  Stop:       ${stopReasonLabel(goal.stopReason, goal.status, goal.stoppedAt, undefined, goal.updatedAt)}`,
-      );
+      lines.push(`  Stop:       ${stopReasonLabel(goal.stopReason)}`);
     }
     if (goal.blockedReason) {
       lines.push(`  Blocked:    ${goal.blockedReason}`);

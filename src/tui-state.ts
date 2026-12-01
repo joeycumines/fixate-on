@@ -78,13 +78,13 @@ export interface GoalTuiSnapshot {
   readonly stopReason: string;
   readonly blockedReason: string;
   /**
-   * Timestamp (epoch ms) when the goal was last paused; 0 when not paused.
-   * Used by display surfaces to determine how long a yield has been parked.
+   * Timestamp (epoch ms) when the elapsed-time clock was paused; 0 while it runs.
+   * Used to exclude paused intervals from elapsed run time.
    */
   readonly pausedAt: number;
   /**
    * Timestamp (epoch ms) when the current stop state was applied; 0 when not stopped.
-   * Unlike `pausedAt`, this is renewed on every stop to enforce yield-promise timeouts.
+   * Renewed on each stop, while `pausedAt` is set once per paused interval.
    */
   readonly stoppedAt: number;
   readonly createdAt: number;

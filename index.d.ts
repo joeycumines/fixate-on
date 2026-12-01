@@ -136,24 +136,13 @@ export interface GoalTuiSnapshot {
   readonly usage: Readonly<UsageSnapshot>;
   readonly stopReason: string;
   readonly blockedReason: string;
-  /** When the goal was last paused; `0` when it is not paused.
-   *
-   * Carried on the snapshot because a display surface cannot answer "is this
-   * yield still holding its promise" without knowing how long the goal has been
-   * parked. A yield (`stopReason: "user intervention"`) is applied on every human
-   * message and re-armed on the next idle; where the host delivers no idle, the
-   * poller may be unable to deliver one, and the goal then sits still while every
-   * surface still promises it will move. A surface reading only `stopReason` has
-   * to either promise forever or never promise at all. */
+  /** When the elapsed-time clock was paused; `0` while that clock runs.
+   * Used to exclude paused intervals from elapsed run time. Ordinary human
+   * messages leave the goal active and do not pause that clock. */
   readonly pausedAt: number;
-  /** When this stop was applied; `0` when the goal is not stopped. Renewed on
-   * every stop, unlike `pausedAt`, which the elapsed-time clock stamps once.
-   *
-   * Read by the yield-promise bound: a goal yielded to a human message is
-   * due to re-arm, and on a host that delivers no idle events the poller is
-   * the only thing that can keep that promise. Past the bound the goal stops
-   * being reported as self-resolving, so it briefs and `/goal status` offers a
-   * resume instead of claiming the plugin will restart it. */
+  /** When the current stop was applied; `0` when the goal is not stopped.
+   * Renewed on each stop, unlike `pausedAt`, which is set once per paused
+   * interval. Retained for status snapshots and persisted-state compatibility. */
   readonly stoppedAt: number;
   readonly createdAt: number;
   readonly updatedAt: number;
@@ -339,7 +328,9 @@ export interface GoalsPluginOptions {
   /** The number of consecutive tool-free continuation turns ("talk only" turns)
    * allowed before the goal is paused. This complements the no-progress check by
    * catching loops that produce output without using tools. Set it for one goal
-   * with `--no-tool-turns`. Set the plugin option to `0` to disable the check.
+   * with `--no-tool-turns`. Direct replies to human input restart this streak
+   * without resetting accumulated turns or token usage. Set the plugin option
+   * to `0` to disable the check.
    * @default 3 */
   noToolCallTurnsBeforePause?: number;
   /** The fraction, strictly between 0 and 1, of a budget (turns, duration or
@@ -555,9 +546,9 @@ export interface GoalsPluginHooks {
    * the moment the directory becomes known, so the handback diff reports only
    * what this goal changed. */
   'chat.params': (input: unknown) => Promise<void>;
-  /** Detects user intervention and pauses the active goal immediately, so a
-   * person answering the assistant stops the continuation loop rather than
-   * racing it. */
+  /** Cancels pending plugin work when a human message arrives. Ordinary input
+   * leaves goals active while the host answers; an explicit stop pauses them
+   * and requests interruption of an in-flight plugin prompt. */
   'chat.message': (input: unknown, output: unknown) => Promise<void>;
   /** Omitted entirely when {@link GoalsPluginOptions.registerCommand} is `false`. */
   'command.execute.before'?: (input: unknown, output: unknown) => Promise<void>;
