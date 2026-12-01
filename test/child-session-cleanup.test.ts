@@ -1,5 +1,7 @@
 import {describe, expect, spyOn, test} from 'bun:test';
 import {
+  DEFAULT_CHILD_SESSION_TIMEOUT_MS,
+  MAX_CHILD_SESSION_TIMEOUT_MS,
   createChildSessionJudge,
   createChildSessionVerifier,
 } from '../src/child-session-verifier.ts';
@@ -389,6 +391,225 @@ describe('verifier child cleanup is part of the outcome', () => {
 });
 
 describe('timeout and cleanup ownership', () => {
+  test('timeoutMs 0 disables the deadline: a slow prompt resolves normally and is never aborted', async () => {
+    const {client, calls} = host();
+    const promptEntered = deferred<unknown>();
+    client.session.prompt = async () => {
+      calls.prompt++;
+      // Far beyond any old default deadline; with timeoutMs 0 this must NOT
+      // fault or abort the child.
+      promptEntered.resolve(undefined);
+      await new Promise<unknown>(resolve => {
+        resolvePrompt = resolve;
+      });
+      return reply;
+    };
+    let resolvePrompt: ((value: unknown) => void) | undefined;
+    const setTimeoutSpy = spyOn(globalThis, 'setTimeout');
+    const running = createChildSessionVerifier(client, {timeoutMs: 0})(input);
+    // Wait for the prompt to actually be entered (no fixed sleep): the latch
+    // proves the run reached the host call before we release it.
+    await promptEntered.promise;
+    expect(calls.prompt).toBe(1);
+    // timeoutMs 0 arms zero deadline timers, so even a huge monotonic jump
+    // cannot trip checkActive.
+    const nowSpy = spyOn(performance, 'now').mockReturnValue(
+      Number.MAX_SAFE_INTEGER,
+    );
+    try {
+      resolvePrompt?.(reply);
+      const verdict = await running;
+      expect(verdict.state).toBe('COMPLETE');
+    } finally {
+      nowSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+    }
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+    expect(calls.abort).toBe(0);
+    expect(calls.delete).toBe(1);
+  });
+
+  test('timeoutMs 0 disables the deadline for the legacy judge too', async () => {
+    const {client, calls} = host();
+    const promptEntered = deferred<unknown>();
+    let resolvePrompt: ((value: unknown) => void) | undefined;
+    client.session.prompt = async () => {
+      calls.prompt++;
+      promptEntered.resolve(undefined);
+      await new Promise<unknown>(resolve => {
+        resolvePrompt = resolve;
+      });
+      return {parts: [{type: 'text', text: '[judge:approved]'}]};
+    };
+    const setTimeoutSpy = spyOn(globalThis, 'setTimeout');
+    const running = createChildSessionJudge(client, {timeoutMs: 0})({
+      goal,
+      sessionID: goal.sessionID,
+      latestText: 'Done',
+    });
+    await promptEntered.promise;
+    expect(calls.prompt).toBe(1);
+    const nowSpy = spyOn(performance, 'now').mockReturnValue(
+      Number.MAX_SAFE_INTEGER,
+    );
+    try {
+      resolvePrompt?.({});
+      const verdict = await running;
+      expect(verdict.approved).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+    }
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+    expect(calls.abort).toBe(0);
+    expect(calls.delete).toBe(1);
+  });
+
+  test('default timeout arms exactly one timer at 1_800_000 ms and survives a monotonic jump short of it', async () => {
+    expect(DEFAULT_CHILD_SESSION_TIMEOUT_MS).toBe(1_800_000);
+    const {client, calls} = host();
+    const promptEntered = deferred<unknown>();
+    let resolvePrompt: ((value: unknown) => void) | undefined;
+    client.session.prompt = async () => {
+      calls.prompt++;
+      promptEntered.resolve(undefined);
+      await new Promise<unknown>(resolve => {
+        resolvePrompt = resolve;
+      });
+      return reply;
+    };
+    const setTimeoutSpy = spyOn(globalThis, 'setTimeout');
+    const baseNow = performance.now();
+    const nowSpy = spyOn(performance, 'now').mockReturnValue(baseNow);
+    const running = createChildSessionVerifier(client)(input);
+    await promptEntered.promise;
+    // The default (no timeoutMs option) arms one deadline timer at 30 minutes.
+    const armed = setTimeoutSpy.mock.calls
+      .map(call => call[1])
+      .filter((delay): delay is number => typeof delay === 'number');
+    expect(armed).toContain(1_800_000);
+    // A +125s monotonic jump is still short of the deadline: the run must not
+    // fault. (The old 120s default would have aborted here.)
+    nowSpy.mockReturnValue(baseNow + 125_000);
+    resolvePrompt?.(reply);
+    const verdict = await running;
+    nowSpy.mockRestore();
+    setTimeoutSpy.mockRestore();
+    expect(verdict.state).toBe('COMPLETE');
+    expect(calls.abort).toBe(0);
+    expect(calls.delete).toBe(1);
+  });
+
+  test('the default deadline faults a prompt that crosses 1_800_000 ms of monotonic time', async () => {
+    const {client, calls} = host();
+    const promptEntered = deferred<unknown>();
+    let resolvePrompt: ((value: unknown) => void) | undefined;
+    client.session.prompt = async () => {
+      calls.prompt++;
+      promptEntered.resolve(undefined);
+      await new Promise<unknown>(resolve => {
+        resolvePrompt = resolve;
+      });
+      return reply;
+    };
+    const baseNow = performance.now();
+    const nowSpy = spyOn(performance, 'now').mockReturnValue(baseNow);
+    const realSetTimeout = globalThis.setTimeout;
+    try {
+      const running = createChildSessionVerifier(client)(input);
+      await promptEntered.promise;
+      // Jump the clock past the deadline, then release the prompt so the run
+      // path's own checkActive observes the crossed deadline (the 30-minute
+      // timer callback cannot fire in test time).
+      nowSpy.mockReturnValue(baseNow + 1_800_001);
+      resolvePrompt?.(reply);
+      // The run rejects on its own; the 30-minute deadline timer is still
+      // pending, so unref it via a real short timer to let the process exit.
+      await expect(running).rejects.toThrow('timed out');
+      // The run path's own checkActive faults on the crossed deadline; the
+      // session.abort call belongs to the timer callback, which cannot fire in
+      // test time, so only the deletion is asserted here.
+      expect(calls.delete).toBe(1);
+    } finally {
+      nowSpy.mockRestore();
+      void realSetTimeout;
+    }
+  });
+
+  test('the default deadline is armed by the legacy judge factory too', async () => {
+    const {client} = host();
+    const promptEntered = deferred<unknown>();
+    client.session.prompt = async () => {
+      promptEntered.resolve(undefined);
+      await new Promise<unknown>(resolve => {
+        setTimeout(resolve, 50);
+      });
+      return {parts: [{type: 'text', text: '[judge:approved]'}]};
+    };
+    const setTimeoutSpy = spyOn(globalThis, 'setTimeout');
+    try {
+      const running = createChildSessionJudge(client)({
+        goal,
+        sessionID: goal.sessionID,
+        latestText: 'Done',
+      });
+      await promptEntered.promise;
+      const armed = setTimeoutSpy.mock.calls
+        .map(call => call[1])
+        .filter((delay): delay is number => typeof delay === 'number');
+      expect(armed).toContain(1_800_000);
+      const verdict = await running;
+      expect(verdict.approved).toBe(true);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  });
+
+  test('negative, non-finite, null, and beyond-32-bit timeoutMs are rejected', async () => {
+    const {client} = host();
+    expect(() => createChildSessionVerifier(client, {timeoutMs: -1})).toThrow(
+      /timeoutMs/,
+    );
+    expect(() =>
+      createChildSessionVerifier(client, {timeoutMs: Number.NaN}),
+    ).toThrow(/timeoutMs/);
+    expect(() =>
+      createChildSessionVerifier(client, {
+        timeoutMs: Number.POSITIVE_INFINITY,
+      }),
+    ).toThrow(/timeoutMs/);
+    expect(() =>
+      createChildSessionVerifier(client, {
+        timeoutMs: MAX_CHILD_SESSION_TIMEOUT_MS + 1,
+      }),
+    ).toThrow(/timeoutMs/);
+    expect(() =>
+      createChildSessionVerifier(client, {
+        timeoutMs: Number.MAX_SAFE_INTEGER,
+      }),
+    ).toThrow(/timeoutMs/);
+    // null must NOT fall back to the 30-minute default via `??`.
+    expect(() =>
+      createChildSessionVerifier(client, {
+        timeoutMs: null as unknown as number,
+      }),
+    ).toThrow(/timeoutMs/);
+    expect(() => createChildSessionJudge(client, {timeoutMs: -5})).toThrow(
+      /timeoutMs/,
+    );
+    expect(() =>
+      createChildSessionJudge(client, {
+        timeoutMs: null as unknown as number,
+      }),
+    ).toThrow(/timeoutMs/);
+    // The maximum representable deadline is accepted (it fits 32-bit setTimeout).
+    expect(() =>
+      createChildSessionVerifier(client, {
+        timeoutMs: MAX_CHILD_SESSION_TIMEOUT_MS,
+      }),
+    ).not.toThrow();
+  });
+
   for (const blockedOperation of ['prompt', 'delete'] as const) {
     test(`a synchronous ${blockedOperation} cannot escape the deadline before its timer runs`, async () => {
       const {client, calls} = host();

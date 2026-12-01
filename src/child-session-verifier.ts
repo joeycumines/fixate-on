@@ -30,6 +30,44 @@ export interface JudgeVerdict {
   reason: string;
 }
 
+/**
+ * Default deadline for a child-session verifier/judge run, in milliseconds.
+ *
+ * Verification of a substantial goal can legitimately take minutes — the
+ * verifier model inspects the workspace and reasons about it — so the default
+ * is generous (30 minutes). Set `timeoutMs: 0` for no deadline at all; a
+ * positive value still bounds a hung host operation and cancels the child.
+ */
+export const DEFAULT_CHILD_SESSION_TIMEOUT_MS = 1_800_000;
+
+/**
+ * Largest deadline `setTimeout` can arm: delays beyond the signed 32-bit
+ * integer max are truncated to 1 ms by the runtime (TimeoutOverflowWarning),
+ * which would turn a huge "no timeout" value into an instant abort.
+ */
+export const MAX_CHILD_SESSION_TIMEOUT_MS = 0x7fffffff;
+
+/**
+ * Resolve a configured timeout: `0` disables the deadline entirely.
+ * `undefined` falls back to the default; `null` (and any non-finite or
+ * negative value) throws, because `??` must not silently turn `null` into a
+ * positive default when callers mean "no deadline".
+ */
+function resolveTimeoutMs(timeoutMs: number | undefined): number {
+  const value =
+    timeoutMs === undefined ? DEFAULT_CHILD_SESSION_TIMEOUT_MS : timeoutMs;
+  if (
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > MAX_CHILD_SESSION_TIMEOUT_MS
+  ) {
+    throw new TypeError(
+      `timeoutMs must be a number in [0, ${MAX_CHILD_SESSION_TIMEOUT_MS}] (0 disables)`,
+    );
+  }
+  return value;
+}
+
 export interface JudgeContext {
   goal: GoalState;
   sessionID: string;
@@ -382,10 +420,11 @@ export function createChildSessionJudge(
 ): Judge {
   const {
     agent = 'goal-verify',
-    timeoutMs = 120_000,
+    timeoutMs: rawTimeoutMs,
     sdkShape = 'legacy',
     failurePolicy = 'reject',
   } = options;
+  const timeoutMs = resolveTimeoutMs(rawTimeoutMs);
 
   if (failurePolicy !== 'reject' && failurePolicy !== 'approve') {
     throw new TypeError(
@@ -518,12 +557,17 @@ async function runChildSession<T>(
   ) {
     throw new Error('child-session cleanup unsupported by host');
   }
-  const deadline = performance.now() + options.timeoutMs;
-  const controller = new AbortController();
+  const deadline =
+    options.timeoutMs > 0 ? performance.now() + options.timeoutMs : Infinity;
+  // With no deadline (timeoutMs=0) there is nothing to abort: no controller,
+  // no signal, and the race below never sees a settling timeout promise.
+  const controller = options.timeoutMs > 0 ? new AbortController() : undefined;
   const api = createSessionApiForJudge(
     client,
     options.sdkShape,
-    controller.signal,
+    // With no deadline (timeoutMs=0) the signal must never abort: a disabled
+    // deadline means verification may run as long as the model needs.
+    controller?.signal,
     capabilities?.promptAdmissionHook
       ? async () => {
           checkActive();
@@ -544,6 +588,7 @@ async function runChildSession<T>(
   const checkActive = () => {
     // A synchronous host operation can block the event loop past the deadline
     // and then resolve in microtasks before the timeout callback runs.
+    // timeoutMs=0 disables the deadline entirely (deadline is Infinity).
     if (timedOut || performance.now() >= deadline) throw timeoutError();
   };
   const readChildPermissions = async (): Promise<Record<string, unknown>> => {
@@ -600,11 +645,17 @@ async function runChildSession<T>(
   };
 
   let timerID: ReturnType<typeof setTimeout> | undefined;
+  // timeoutMs=0 means no deadline: no timer is armed, no abort is sent, and
+  // checkActive never trips (deadline is Infinity). Skip the race entirely so
+  // no never-settling promise is allocated just to lose the race.
+  if (options.timeoutMs === 0) {
+    return await run0();
+  }
   const timeout = new Promise<T>((_resolve, reject) => {
     timerID = setTimeout(() => {
       timedOut = true;
       const error = timeoutError();
-      controller.abort(error);
+      controller!.abort(error);
       reject(
         primaryFailure
           ? combineChildSessionErrors(primaryFailure.error, error)
@@ -621,7 +672,15 @@ async function runChildSession<T>(
       void cleanup().catch(() => {});
     }, options.timeoutMs);
   });
-  const run = (async (): Promise<T> => {
+  try {
+    // The race observes the run's eventual rejection even when timeout wins.
+    // A COMPLETE value cannot escape before cleanup succeeds.
+    return await Promise.race([run0(), timeout]);
+  } finally {
+    if (timerID !== undefined) clearTimeout(timerID);
+  }
+
+  async function run0(): Promise<T> {
     let value!: T;
     try {
       // Preserve the parent's read restrictions while imposing the verifier's
@@ -684,13 +743,6 @@ async function runChildSession<T>(
     if (primaryFailure) throw primaryFailure.error;
     checkActive();
     return value;
-  })();
-  try {
-    // The race observes the run's eventual rejection even when timeout wins.
-    // A COMPLETE value cannot escape before cleanup succeeds.
-    return await Promise.race([run, timeout]);
-  } finally {
-    if (timerID !== undefined) clearTimeout(timerID);
   }
 }
 
@@ -735,10 +787,11 @@ export function createChildSessionVerifier(
 ): VerifierJudgeFn {
   const {
     agent = 'goal-verify',
-    timeoutMs = 120_000,
+    timeoutMs: rawTimeoutMs,
     sdkShape = 'legacy',
     failurePolicy = 'reject',
   } = options;
+  const timeoutMs = resolveTimeoutMs(rawTimeoutMs);
 
   if (failurePolicy !== 'reject' && failurePolicy !== 'approve') {
     throw new TypeError(

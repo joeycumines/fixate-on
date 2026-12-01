@@ -31,7 +31,14 @@ and cleanup retain their existing ownership and reporting behavior. Monotonic
 deadline checks also reject a result when a synchronous host operation blocks the
 event loop beyond the limit before its timer can fire, including during cleanup.
 The plugin cannot preempt such synchronous host code; it refuses a late
-attestation once control returns.
+attestation once control returns. The default deadline is 30 minutes
+(`timeoutMs`, configurable via `judgeOptions`); `timeoutMs: 0` disables it
+entirely, so verification of a substantial goal may run for as long as the model
+needs without the child being cancelled by the plugin (`0` removes only the
+plugin-initiated deadline — host and provider timeouts still apply). A timeout
+is an attestation fault, not a verdict: it is retried with backoff under the
+configured `failurePolicy` and never rejects the claim or pauses the goal on its
+own.
 
 OpenCode 1.x uses its synchronous prompt-response contract. Older responses that
 contain only completed text or parts remain supported. When a response includes
