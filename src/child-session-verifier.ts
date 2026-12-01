@@ -40,11 +40,30 @@ export interface JudgeVerdict {
  */
 export const DEFAULT_CHILD_SESSION_TIMEOUT_MS = 1_800_000;
 
-/** Resolve a configured timeout: `0` disables the deadline entirely. */
+/**
+ * Largest deadline `setTimeout` can arm: delays beyond the signed 32-bit
+ * integer max are truncated to 1 ms by the runtime (TimeoutOverflowWarning),
+ * which would turn a huge "no timeout" value into an instant abort.
+ */
+export const MAX_CHILD_SESSION_TIMEOUT_MS = 0x7fffffff;
+
+/**
+ * Resolve a configured timeout: `0` disables the deadline entirely.
+ * `undefined` falls back to the default; `null` (and any non-finite or
+ * negative value) throws, because `??` must not silently turn `null` into a
+ * positive default when callers mean "no deadline".
+ */
 function resolveTimeoutMs(timeoutMs: number | undefined): number {
-  const value = timeoutMs ?? DEFAULT_CHILD_SESSION_TIMEOUT_MS;
-  if (!Number.isFinite(value) || value < 0) {
-    throw new TypeError('timeoutMs must be a non-negative number (0 disables)');
+  const value =
+    timeoutMs === undefined ? DEFAULT_CHILD_SESSION_TIMEOUT_MS : timeoutMs;
+  if (
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > MAX_CHILD_SESSION_TIMEOUT_MS
+  ) {
+    throw new TypeError(
+      `timeoutMs must be a number in [0, ${MAX_CHILD_SESSION_TIMEOUT_MS}] (0 disables)`,
+    );
   }
   return value;
 }
@@ -540,13 +559,15 @@ async function runChildSession<T>(
   }
   const deadline =
     options.timeoutMs > 0 ? performance.now() + options.timeoutMs : Infinity;
-  const controller = new AbortController();
+  // With no deadline (timeoutMs=0) there is nothing to abort: no controller,
+  // no signal, and the race below never sees a settling timeout promise.
+  const controller = options.timeoutMs > 0 ? new AbortController() : undefined;
   const api = createSessionApiForJudge(
     client,
     options.sdkShape,
     // With no deadline (timeoutMs=0) the signal must never abort: a disabled
     // deadline means verification may run as long as the model needs.
-    options.timeoutMs > 0 ? controller.signal : undefined,
+    controller?.signal,
     capabilities?.promptAdmissionHook
       ? async () => {
           checkActive();
@@ -625,34 +646,41 @@ async function runChildSession<T>(
 
   let timerID: ReturnType<typeof setTimeout> | undefined;
   // timeoutMs=0 means no deadline: no timer is armed, no abort is sent, and
-  // checkActive never trips (deadline is Infinity).
-  const timeout =
-    options.timeoutMs > 0
-      ? new Promise<T>((_resolve, reject) => {
-          timerID = setTimeout(() => {
-            timedOut = true;
-            const error = timeoutError();
-            controller.abort(error);
-            reject(
-              primaryFailure
-                ? combineChildSessionErrors(primaryFailure.error, error)
-                : error,
-            );
-            if (childID && typeof session.abort === 'function') {
-              const id = childID;
-              void Promise.resolve()
-                .then(() => api.abort(id))
-                .catch(() => {});
-            }
-            // Cleanup must begin even if get/prompt never settles. If creation is
-            // still pending, the run path records and cleans its late child below.
-            void cleanup().catch(() => {});
-          }, options.timeoutMs);
-        })
-      : new Promise<T>(() => {
-          // Never settles: the run promise alone decides the race.
-        });
-  const run = (async (): Promise<T> => {
+  // checkActive never trips (deadline is Infinity). Skip the race entirely so
+  // no never-settling promise is allocated just to lose the race.
+  if (options.timeoutMs === 0) {
+    return await run0();
+  }
+  const timeout = new Promise<T>((_resolve, reject) => {
+    timerID = setTimeout(() => {
+      timedOut = true;
+      const error = timeoutError();
+      controller!.abort(error);
+      reject(
+        primaryFailure
+          ? combineChildSessionErrors(primaryFailure.error, error)
+          : error,
+      );
+      if (childID && typeof session.abort === 'function') {
+        const id = childID;
+        void Promise.resolve()
+          .then(() => api.abort(id))
+          .catch(() => {});
+      }
+      // Cleanup must begin even if get/prompt never settles. If creation is
+      // still pending, the run path records and cleans its late child below.
+      void cleanup().catch(() => {});
+    }, options.timeoutMs);
+  });
+  try {
+    // The race observes the run's eventual rejection even when timeout wins.
+    // A COMPLETE value cannot escape before cleanup succeeds.
+    return await Promise.race([run0(), timeout]);
+  } finally {
+    if (timerID !== undefined) clearTimeout(timerID);
+  }
+
+  async function run0(): Promise<T> {
     let value!: T;
     try {
       // Preserve the parent's read restrictions while imposing the verifier's
@@ -715,13 +743,6 @@ async function runChildSession<T>(
     if (primaryFailure) throw primaryFailure.error;
     checkActive();
     return value;
-  })();
-  try {
-    // The race observes the run's eventual rejection even when timeout wins.
-    // A COMPLETE value cannot escape before cleanup succeeds.
-    return await Promise.race([run, timeout]);
-  } finally {
-    if (timerID !== undefined) clearTimeout(timerID);
   }
 }
 

@@ -34,7 +34,11 @@ The plugin cannot preempt such synchronous host code; it refuses a late
 attestation once control returns. The default deadline is 30 minutes
 (`timeoutMs`, configurable via `judgeOptions`); `timeoutMs: 0` disables it
 entirely, so verification of a substantial goal may run for as long as the model
-needs without the child being cancelled.
+needs without the child being cancelled by the plugin (`0` removes only the
+plugin-initiated deadline — host and provider timeouts still apply). A timeout
+is an attestation fault, not a verdict: it is retried with backoff under the
+configured `failurePolicy` and never rejects the claim or pauses the goal on its
+own.
 
 OpenCode 1.x uses its synchronous prompt-response contract. Older responses that
 contain only completed text or parts remain supported. When a response includes

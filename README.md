@@ -433,7 +433,7 @@ await GoalsPlugin(
 );
 ```
 
-- `timeoutMs` (default `1800000` ms, i.e. 30 minutes): Maximum time to wait for the child-session judge to return a verdict. Verification of a substantial goal can legitimately take minutes, so the default is deliberately generous. Set `0` to disable the deadline entirely (no timer, no child abort — the run lasts as long as the model needs). A positive value still bounds a hung host operation: on timeout the child session is aborted and deleted, and the claim is rejected.
+- `timeoutMs` (default `1800000` ms, i.e. 30 minutes): Maximum time to wait for the child-session judge to return a verdict. Verification of a substantial goal can legitimately take minutes, so the default is deliberately generous. Set `0` to disable the deadline entirely (no timer, no child abort — the run lasts as long as the model needs; host/provider timeouts still apply). A positive value still bounds a hung host operation: on timeout the child session is aborted and deleted and the failure is recorded as an **attestation fault** — retried with backoff under `failurePolicy`, never treated as a verdict rejecting the claim or pausing the goal on its own. Values above `2147483647` are rejected (they would overflow the runtime timer into an instant abort).
 - `failurePolicy` (default `"reject"`): Fails closed on attestation faults. Setting `"approve"` acts solely as a compatibility escape hatch that synthesizes a `WORKING` verdict (never `COMPLETE`) so bounded recovery continues. `judgeOptions` is ignored when a custom `judge` callback is provided.
 
 ### Advisory phrase triage
