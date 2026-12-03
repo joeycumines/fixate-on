@@ -37,7 +37,7 @@ toast on screen, so data events would flood the UI).
 ```
 OpenCode 1.x (toast channel)
 
-  Server Plugin (src/plugin.ts)          TUI Companion Plugin (src/tui.ts)
+  Server Plugin (src/plugin.ts)          TUI Companion (src/tui-v1.ts)
     - goal state                          - state store
     - state machine                       - dashboard formatter
     - persistence                         - keymap handlers
@@ -50,14 +50,14 @@ OpenCode 1.x (toast channel)
 
 ## Installation
 
-OpenCode 1.x (`opencode`) and 2.x (`opencode2`) each read a different file, and each loads a different companion entrypoint:
+OpenCode 1.x (`opencode`) and 2.x (`opencode2`) read different files. Both load the companion from the package's one `./tui` entry, which carries a 1.x entrypoint (`tui`) and a 2.x entrypoint (`setup`):
 
 | File | Read by | Holds |
 |:---|:---|:---|
 | `opencode.json` | 1.x server | the server plugin (`plugin` array) |
-| `tui.json` (`~/.config/opencode/tui.json` or `$OPENCODE_TUI_CONFIG`) | 1.x TUI only | the 1.x companion (`fixate-on/tui`); putting it in `opencode.json` does not load it |
-| `cli.json` | 2.x TUI | the 2.x companion, loaded through a directory adapter (see [Installation](#installation)) |
-| `opencode.json` (`plugins`) | 2.x server | the server plugin (`{package, options}` entries; released 2.x builds require a directory for local paths) |
+| `tui.json` (`~/.config/opencode/tui.json` or `$OPENCODE_TUI_CONFIG`) | 1.x TUI only | the companion (`fixate-on`); on 1.x, an `opencode.json` entry alone does not load it |
+| `cli.json` | 2.x TUI | optional companion entry, for companion options or a remote server |
+| `opencode.json` (`plugins`) | 2.x server and TUI | the server plugin; the companion loads with it |
 
 **OpenCode 1.x**: server plugin in `opencode.json`, companion in `tui.json`:
 
@@ -76,34 +76,46 @@ OpenCode 1.x (`opencode`) and 2.x (`opencode2`) each read a different file, and 
 ```json
 {
   "plugin": [
-    "fixate-on/tui"
+    "fixate-on"
   ]
 }
 ```
 
-**OpenCode 2.x**: server plugin in `opencode.json` under `plugins`, companion in `cli.json`:
+**OpenCode 2.x**: one entry. `opencode2 plugin add fixate-on` writes it:
 
 `opencode.json`:
 
 ```json
 {
   "plugins": [
-    { "package": "file:///absolute/path/to/plugin-wrappers/fixate-on", "options": { "stateRoot": ".opencode/goals" } }
+    "fixate-on"
   ]
 }
 ```
 
-`cli.json` (the companion uses the same directory adapter; a bare `fixate-on/tui-v2` package spec is parsed as GitHub shorthand, and a direct `file://` URL to a `tui-v2.js` file is skipped by the 2.x TUI loader):
+The server lists the plugin with `"features": {"server": true, "tui": true}`,
+and the TUI loads `./tui` from the same installed package. It does so without
+the entry's options and without installing anything, so two cases still need an
+entry in `cli.json`: companion options, and a TUI whose machine or package cache
+differs from the server's:
+
+`cli.json`:
 
 ```json
 {
   "plugins": [
-    { "package": "file:///absolute/path/to/plugin-wrappers/fixate-on", "options": { "stateRoot": ".opencode/goals" } }
+    { "package": "fixate-on", "options": { "logLevel": "info" } }
   ]
 }
 ```
 
-For a local checkout on 2.x, released builds reject a configured plugin **file** target (`configured plugin path must be a directory`), so point at a small adapter directory that re-exports the bundles: `server.js` re-exporting `plugin/fixate-on/plugin.js`, `tui.js` re-exporting `plugin/fixate-on/tui-v2.js` (not the package's `./tui`, which is the 1.x companion). `hack/e2e-harness/plugin-dir/` in this repository is a working copy. The same directory target is used in both `opencode.json` and `cli.json`; a `file://` URL pointing directly at `tui-v2.js` is not loaded by the 2.x TUI. The full recipes, including the shared-config variant that serves both versions from one `opencode.json`, are in [the README's local-source section](../README.md#local-source-and-opencode-2x-directory-adapter).
+For an npm install, use the bare package name. A subpath such as `fixate-on/tui` is
+parsed as GitHub shorthand: measured on 2.4.3 it fails with
+`NpmInstallFailedError`, and on 1.19.6 it stalls startup on a Git prompt.
+
+For a local checkout on 2.2.0 and later, run `bun run bundle` and use the
+repository directory as the target; `package.json` `exports` resolve as they do
+for an npm install. See [the README's local-source section](../README.md#local-source).
 
 With the pair in place, smoke-test the pairing:
 
@@ -114,13 +126,21 @@ With the pair in place, smoke-test the pairing:
 ```
 
 The server plugin (`fixate-on`) manages goal state, persistence,
-and the command execution loop. The TUI companion (`fixate-on/tui` on 1.x,
-the v2 companion on 2.x) subscribes to goal lifecycle events and renders
-interactive panels. Set the identical `stateRoot` option (or
-`FIXATE_ON_STATE_ROOT`) on the server entry and the companion entry: on 2.x
-they resolve the root independently and host discovery may strip entry options,
-so one entry alone is not enough; on 1.x they are two entries in two files and
-must agree. Confirm the pairing with `/goal status`.
+and the command execution loop. The TUI companion subscribes to goal lifecycle events and renders
+interactive panels.
+
+On 1.x they are two entries in two files and must agree: set the identical
+`stateRoot` option (or `FIXATE_ON_STATE_ROOT`) on both. On 2.x the server plugin
+registers the `fixate-on-state` RPC, whose `root` method returns
+`{"stateRoot": "<absolute path>"}`. The companion calls it for the workspace
+location at startup, after `server.connected` and `plugin.updated`, and when the
+plugin announces a new registration with the RPC's `changed` event, which is how
+an edited `stateRoot` option arrives. A different answer moves the dashboard to
+the new root. The companion's own
+`stateRoot` option overrides the answer. Without an answer the companion uses
+`FIXATE_ON_STATE_ROOT`, then the default. The path is the server's: a TUI on
+another machine cannot read it, and shows no persisted goals. Confirm the
+pairing with `/goal status`.
 
 ## Dual-Mode Command Execution
 
@@ -191,13 +211,14 @@ A headless client can consume the event `rpc.fixate-on-output.output` on the
 host's event stream. After a missed event it can request the latest receipt:
 
 ```http
-POST /api/rpc/fixate-on-output/latest
+POST /api/rpc/fixate-on-output/latest?location[directory]=/absolute/workspace
 Content-Type: application/json
 
 {"input":{"sessionID":"ses_example"}}
 ```
 
-The response is `{"output": <receipt or null>}`. The server retains one receipt
+The location selects the plugin instance; without it the host uses the server
+process's own directory. The response is `{"output": <receipt or null>}`. The server retains one receipt
 per session, up to 256 sessions, for its current process lifetime. This is a
 display channel, not a persisted transcript. The TUI companion is required for
 automatic display of native command receipts; a server-only client must consume
@@ -400,29 +421,35 @@ requires the lag documented with numbers rather than left implicit.
 | `src/tui-analytics.ts` | Cost per turn, burn rate, ETA projection (pure) | `accounting.ts`, `tui-components.ts`, `tui-state.ts` |
 | `src/tui-sound.ts` | Lifecycle event to attention-sound name (pure) | `state-machine.ts`, `tui-state.ts` |
 | `src/tui-disk-state.ts` | Enumerates and reads every session's persisted goal state | `fs-portable.ts` (the bounded, symlink-refusing read), `session-paths.ts` (the layout), `state-machine.ts`, `tui-state.ts` |
-| `src/tui-companion-refresh.ts` | v1 disk refresh loop | `tui-disk-state.ts`, `tui-state.ts` |
-| `src/tui.ts` | v1 TUI companion entrypoint | `tui-action-labels.ts`, `tui-companion-refresh.ts`, `tui-components.ts`, `tui-disk-state.ts`, `tui-sound.ts`, `tui-state.ts`, `tui-toast-policy.ts`, `tui-views.ts`, plus `@opencode-ai/plugin` and `@opencode-ai/plugin/tui` |
-| `src/tui-v2.ts` | v2 TUI companion entrypoint | `tui-action-labels.ts`, `tui-components.ts`, `tui-dashboard-route.tsx`, `tui-disk-state.ts`, `tui-state.ts`, `tui-v2-command-output.ts`, `tui-v2-events.ts`, `tui-v2-receipt-dialog.tsx`, `tui-views.ts` |
+| `src/tui-companion-refresh.ts` | Disk refresh loop shared by both companions | `tui-disk-state.ts`, `tui-state.ts` |
+| `src/tui.ts` | Companion bundle entry for both hosts (`{id, tui, setup}`) | `tui-state.ts`, `tui-v1.ts`, `tui-v2.ts` |
+| `src/tui-v1.ts` | v1 TUI companion entrypoint | `tui-action-labels.ts`, `tui-companion-refresh.ts`, `tui-components.ts`, `tui-disk-state.ts`, `tui-sound.ts`, `tui-state.ts`, `tui-toast-policy.ts`, `tui-views.ts`, plus `@opencode-ai/plugin` and `@opencode-ai/plugin/tui` |
+| `src/tui-v2.ts` | v2 TUI companion entrypoint | `tui-action-labels.ts`, `tui-components.ts`, `tui-dashboard-route.tsx`, `tui-disk-state.ts`, `tui-state.ts`, `tui-v2-command-output.ts`, `tui-v2-events.ts`, `tui-v2-receipt-dialog.tsx`, `tui-v2-state-root.ts`, `tui-views.ts` |
 | `src/tui-v2-command-output.ts` | Passive native command receipts and notices | `plugin-v2-command-output.ts`, `tui-components.ts` |
 | `src/tui-v2-receipt-dialog.tsx` | Scrollable native command receipt viewer | `tui-dashboard-route.tsx`, `tui-components.ts`, host Solid/OpenTUI modules |
-| `src/tui-v2-events.ts` | v2 event-driven truth channels: disk-refresh loop, curated toasts, briefing, tool-metadata subscription | `state-machine.ts`, `tui-action-labels.ts`, `tui-companion-refresh.ts`, `tui-components.ts`, `tui-sound.ts`, `tui-state.ts`, `tui-toast-policy.ts` |
+| `src/tui-v2-events.ts` | v2 event-driven truth channels: disk-refresh loop, curated toasts, briefing, tool-metadata subscription | `state-machine.ts`, `tui-action-labels.ts`, `tui-companion-refresh.ts`, `tui-components.ts`, `tui-sound.ts`, `tui-state.ts`, `tui-toast-policy.ts`, `tui-v2-state-root.ts`, `state-root-rpc.ts` |
+| `src/tui-v2-state-root.ts` | Resolves the 2.x state root, asking the server plugin over RPC | `state-root-rpc.ts`, `tui-disk-state.ts` |
 
 The bundle script (`scripts/bundle.ts`) applies the OpenTUI Solid compiler to
 JSX before bundling. This preserves reactive theme colors, dashboard state, and
 receipt layout on resize; plain JSX compilation does not provide those updates.
-Solid and OpenTUI remain external modules supplied by the 2.x host.
+Solid and OpenTUI remain external modules supplied by the host. Both hosts
+substitute their own copies only for exact specifiers such as `solid-js` and
+`@opentui/solid`, including for JavaScript under `node_modules`, so a bundled
+copy or an unbridged subpath would leave the dashboard painted once and frozen.
+`test/tui-dual-entry.test.ts` pins the emitted specifiers.
 
 ## Host API Requirements
 
 Here "host" means the OpenCode process the plugin runs inside, whichever version it is.
 
 - **OpenCode** >= 1.17.18
-- **v1 server plugin:** `@opencode-ai/plugin` >= 1.17.18 < 2 (the 1.x peer SDK). The 2.x path does not import it; the published bundle's default export is the 2.x `{ id, setup }` plugin, which is why `package.json`'s `engines.opencode` range (`<2`) describes the 1.x peer dependency only.
+- **v1 server plugin:** `@opencode-ai/plugin` >= 1.17.18 < 2 (the 1.x SDK), an optional peer used for types only. `engines.opencode` covers both generations (`>=1.17.18 <3`), and the 1.x host enforces it for npm installs.
 - **v1 companion:** `@opencode-ai/plugin/tui` from the same 1.x SDK range.
-- **2.x companion (`./tui-v2`):** host-supplied modules; no package dependency.
+- **2.x companion:** host-supplied modules; no package dependency. `./tui-v2` remains as a deprecated alias.
 - The OpenCode client should expose `ui.toast` / `ui.dialog`. Absent those, the
   companion still tracks state and the dashboard, it just cannot show anything.
-- **Released 2.x builds (measured on installed v2.2.7, the binary this repo's e2e harness runs; earlier releases through v2.2.5 behaved worse):** the server rejects a configured plugin **file** target with `configured plugin path must be a directory` on every 2.x release, and on v2.2.7 the TUI loads `cli.json` plugins (including `file://` URLs) and registers their palette entries. Releases through v2.2.5 never registered CLI-plugin palette entries; those fixes exist in 2.x source from commits `0dfcb30d71` and `359c501ceb`. To stay safe across builds, install from npm or use an adapter directory, and keep `file://` entries for v2.2.7+ only.
+- **2.x plugin targets:** the server rejects a configured plugin **file** (`configured plugin path must be a directory`) on every 2.x release, so use the package name or a directory. Releases through v2.2.5 never registered palette entries for `cli.json` plugins; later releases do.
 - **The v2 companion must declare its keymap layer `mode: "global"`.** OpenCode 2.x filters command reachability by the active input mode, and the command palette pushes its own mode — a base-mode layer's entries vanish from the palette the moment it opens. Releases through v2.2.5 default plugin layers to base mode (upstream's global-mode default, commit `359c501ceb`, shipped in later releases such as v2.2.7), so the companion sets the mode itself (`src/tui-v2.ts`); a regression test pins it.
 - **`tui.publish` is not a data transport and never was** — see
   [On OpenCode 1.x there is no event transport](#on-opencode-1x-there-is-no-event-transport).

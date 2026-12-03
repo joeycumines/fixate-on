@@ -33,6 +33,10 @@ import {
   wireGoalCommandOutput,
 } from './tui-v2-command-output.ts';
 import {showGoalCommandReceipt} from './tui-v2-receipt-dialog.tsx';
+import {
+  createStateRootResolver,
+  type StateRootRpcClient,
+} from './tui-v2-state-root.ts';
 
 // Minimal Context interface consumed by the plugin until @opencode-ai/plugin/tui
 // is officially published. Unknown-shaped fields are typed as `unknown` and narrowed at use sites.
@@ -58,7 +62,7 @@ interface V2Context {
    */
   readonly location?: {directory: string; workspaceID?: string};
   readonly client: {
-    rpc?: GoalOutputTuiContext['client']['rpc'];
+    rpc?: GoalOutputTuiContext['client']['rpc'] & StateRootRpcClient['rpc'];
     session: {
       synthetic(params: {
         sessionID: string;
@@ -220,7 +224,7 @@ export const GoalTuiPluginV2 = {
 
     const opts = {
       logLevel: (context.options?.logLevel as string) ?? 'info',
-      // State root directory shared between the server plugin and this companion.
+      // Overrides the state root the server plugin reports over RPC.
       stateRoot: context.options?.stateRoot as string | undefined,
       // When running from source (e.g., `bun run dev`), the host process cwd points
       // to the source checkout rather than the workspace opened by the user.
@@ -397,16 +401,33 @@ export const GoalTuiPluginV2 = {
     // Eagerly hydrate from disk to prevent initial views from displaying empty state.
     const eagerHydrateDir =
       opts.workspaceDirectory ?? context.location?.directory;
+    const stateRoots = createStateRootResolver({
+      explicit: opts.stateRoot,
+      client: context.client,
+    });
+
+    /**
+     * Hydrates the store from the directory's current state root. The read is
+     * staged so that a root superseded mid-read contributes nothing.
+     */
+    const hydrateFrom = async (directory: string): Promise<void> => {
+      const root = await stateRoots.resolve(directory);
+      const staged = createTuiStateStore();
+      await hydrateStoreFromDisk(staged, directory, undefined, root);
+      if ((await stateRoots.resolve(directory)) !== root) return;
+      for (const snapshot of staged.getAllSnapshots()) {
+        store.applyEvent({
+          kind: 'create',
+          sessionID: snapshot.sessionID,
+          goalId: snapshot.goalId,
+          snapshot,
+          timestamp: Date.now(),
+        });
+      }
+    };
+
     const initialHydration: Promise<void> | null = eagerHydrateDir
-      ? hydrateStoreFromDisk(
-          store,
-          eagerHydrateDir,
-          undefined,
-          opts.stateRoot,
-        ).then(
-          () => {},
-          () => {},
-        )
+      ? hydrateFrom(eagerHydrateDir).catch(() => {})
       : null;
 
     const lastHydration: {dir?: string; count: number; evidence?: string} = {
@@ -480,12 +501,7 @@ export const GoalTuiPluginV2 = {
         const dir = await resolveWorkspaceDir();
         lastDir = dir;
         if (dir) {
-          await hydrateStoreFromDisk(
-            store,
-            dir,
-            undefined,
-            opts.stateRoot,
-          ).catch(() => {});
+          await hydrateFrom(dir).catch(() => {});
           lastCount = store.getAllSnapshots().length;
           if (lastCount > 0) {
             lastHydration.dir = dir;
@@ -511,8 +527,8 @@ export const GoalTuiPluginV2 = {
       if (!sessionID) return;
 
       try {
-        // In opencode v2, direct TUI-to-plugin RPC is unavailable and there is no before-execute hook.
-        // Commands are driven deterministically by synthesizing an agent steer that instructs
+        // The plugin exposes no command RPC, and opencode v2 has no before-execute
+        // hook. Commands are driven by synthesizing an agent steer that instructs
         // the agent to call the registered `goal-command` tool with the subcommand.
         const directive =
           `[${PRODUCT_DISPLAY_NAME}] Execute the following goal command by calling the ` +
@@ -1138,7 +1154,7 @@ export const GoalTuiPluginV2 = {
     const events = wireV2Events({
       context: context as unknown as V2EventContext,
       store,
-      stateRoot: opts.stateRoot,
+      stateRoots,
       resolveWorkspaceDir,
       ensureHydrated,
       disarmWatchdogs,

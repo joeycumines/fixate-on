@@ -9,10 +9,17 @@ import {PRODUCT_DISPLAY_NAME} from './tui-components.ts';
 export interface GoalOutputTuiContext {
   client: {
     rpc?: (definition: typeof GOAL_OUTPUT_RPC) => {
-      latest?: (input: {sessionID: string}) => Promise<unknown>;
+      latest?: (
+        input: {sessionID: string},
+        options?: {location: {directory: string}},
+      ) => Promise<unknown>;
     };
   };
+  location?: {directory: string};
   data: {
+    session?: {
+      get(id: string): {location?: {directory?: string}} | undefined;
+    };
     on(type: string, handler: (event: unknown) => void): () => void;
   };
   ui: {
@@ -84,13 +91,21 @@ export function wireGoalCommandOutput(
       if (route.type !== 'session' || !route.sessionID) return;
       const channel = context.client.rpc(GOAL_OUTPUT_RPC);
       if (typeof channel?.latest !== 'function') return;
+      // Without a location the host answers for the server process's own
+      // directory, whose plugin instance never saw this session.
+      const directory =
+        context.data.session?.get(route.sessionID)?.location?.directory ??
+        context.location?.directory;
       request = {
         sessionID: route.sessionID,
         displayedAt: Number.NEGATIVE_INFINITY,
       };
       recovery = request;
       const output = parseGoalCommandOutput(
-        await channel.latest({sessionID: route.sessionID}),
+        await channel.latest(
+          {sessionID: route.sessionID},
+          directory ? {location: {directory}} : undefined,
+        ),
       );
       // Only an equally recent or newer displayed receipt for this session can
       // supersede the result. An old SSE frame may arrive while a newer RPC

@@ -9,9 +9,10 @@ import {createGoalState} from '../src/state-machine.ts';
 import {hydrateStoreFromDisk} from '../src/tui-disk-state.ts';
 import {createTuiStateStore} from '../src/tui-state.ts';
 import {waitFor} from './wait-for.ts';
-import type {
-  GoalCommandOutput,
-  GoalOutputRpcDomain,
+import {
+  GOAL_OUTPUT_RPC,
+  type GoalCommandOutput,
+  type GoalOutputRpcDomain,
 } from '../src/plugin-v2-command-output.ts';
 
 interface AddCommandEntry {
@@ -56,10 +57,11 @@ function createV2CommandTestCtx(opts: {
   const syntheticCalls: Array<Record<string, unknown>> = [];
   const commandOutputs: GoalCommandOutput[] = [];
   const rpc: GoalOutputRpcDomain = {
-    register: async () => ({
+    register: async (definition: {id: string}) => ({
       events: {
         emit: async (_name, output) => {
-          commandOutputs.push(output);
+          // A host carries several RPCs; only this one holds receipts.
+          if (definition.id === GOAL_OUTPUT_RPC.id) commandOutputs.push(output);
         },
       },
       dispose: async () => {},

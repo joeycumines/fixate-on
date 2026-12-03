@@ -14,7 +14,7 @@ const CI = new URL('../.github/workflows/ci.yml', import.meta.url).pathname;
 test('CI builds the bundles before running tests that inspect export targets', () => {
   const workflow = readFileSync(CI, 'utf8');
   const bundleAt = workflow.indexOf('run: bun run bundle');
-  const testsAt = workflow.indexOf('run: bun test test/*.test.ts');
+  const testsAt = workflow.indexOf('run: bun test ./test/*.test.ts');
   expect(bundleAt).toBeGreaterThan(-1);
   expect(testsAt).toBeGreaterThan(-1);
   expect(bundleAt).toBeLessThan(testsAt);

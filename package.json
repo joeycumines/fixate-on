@@ -1,6 +1,6 @@
 {
   "name": "fixate-on",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A goal-tracking plugin for OpenCode: holds an objective in context, auto-continues idle sessions, and checks completion claims before settling them.",
   "license": "MIT",
   "author": {
@@ -58,14 +58,14 @@
   ],
   "sideEffects": false,
   "scripts": {
-    "test": "bun test test/*.test.ts",
+    "test": "bun test ./test/*.test.ts",
     "type:check": "bunx tsc --noEmit",
     "lint": "gts lint && eslint \"*.cjs\"",
     "fix": "gts fix",
     "bundle": "bun run scripts/bundle.ts",
     "clean:bundle": "rm -rf plugin/fixate-on",
-    "check": "bunx tsc --noEmit && bun test test/*.test.ts && bun run lint",
-    "test:coverage": "bun test --coverage test/*.test.ts",
+    "check": "bunx tsc --noEmit && bun test ./test/*.test.ts && bun run lint",
+    "test:coverage": "bun test --coverage ./test/*.test.ts",
     "release:check": "bun run bundle && bun run check && bun run audit",
     "audit": "bun audit",
     "prepack": "bun run bundle",
@@ -73,7 +73,7 @@
   },
   "engines": {
     "bun": ">=1.0.0",
-    "opencode": ">=1.17.18 <2"
+    "opencode": ">=1.17.18 <3"
   },
   "publishConfig": {
     "access": "public",
@@ -82,7 +82,7 @@
   "packageManager": "bun@1.4.2",
   "peerDependencies": {
     "@opencode-ai/plugin": ">=1.17.18 <2",
-    "@opentui/solid": ">=0.5.4",
+    "@opentui/solid": ">=0.4.3",
     "solid-js": ">=1.9"
   },
   "dependencies": {

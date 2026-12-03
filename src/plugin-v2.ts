@@ -48,6 +48,7 @@ import {
   type SessionClientCapabilities,
 } from './session-api.ts';
 import {createGoalOutputPublisher} from './plugin-v2-command-output.ts';
+import {registerStateRootRpc} from './state-root-rpc.ts';
 import {
   type RecentKickoffTextTracker,
   createRecentKickoffTextTracker,
@@ -552,6 +553,9 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
 
   async function registerBridges(): Promise<void> {
     await goalOutput.register(ctx.rpc);
+    disposers.push(
+      await registerStateRootRpc(ctx.rpc, hooks.runtime?.stateRoot),
+    );
     // Register before the message-buffer bridge: cancelled host input must not
     // enter either a model/compaction request or the plugin's observed history.
     const kickoffAdmission = await registerV2KickoffAdmission({

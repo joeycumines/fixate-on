@@ -2,6 +2,9 @@
  * Type declarations for the OpenCode v2 TUI companion entrypoint
  * (`fixate-on/tui-v2`).
  *
+ * @deprecated Use `fixate-on/tui`, which serves both hosts. This alias remains
+ * for local adapters that re-export it.
+ *
  * The v2 host supplies its Context implementation. The plugin deliberately
  * accepts an opaque context here so this package remains compatible with host
  * SDK releases whose v2 context types are not yet published.

@@ -284,7 +284,10 @@ if [ "${FOCUSED_NOW:0:8}" != "${BETA_ID:0:8}" ]; then
 fi
 
 # Resume beta so it is active (not already paused) before the palette pause.
-# This makes the state diff meaningful: beta active→paused, alpha paused→paused.
+# This makes the state diff meaningful: beta active→paused, alpha unchanged.
+# Alpha is normally paused by P1, but MEASURED 2026-12-02 the campaign's model
+# called goal-command resume on it unprompted (host database, 22:17:52Z), so the
+# assertion compares alpha with its own state before the pause.
 send "/goal resume $BETA_ID"
 wait_for_pane_text "Goal resumed" 12 || true
 sleep 1
@@ -315,10 +318,10 @@ cap p40-02-after-palette-pause
 ALPHA_AFTER=$(state_goal_status "$ALPHA_ID")
 BETA_AFTER=$(state_goal_status "$BETA_ID")
 echo "     after palette pause:  alpha=$ALPHA_AFTER beta=$BETA_AFTER"
-if [ "$BETA_AFTER" = "paused" ] && [ "$ALPHA_AFTER" = "paused" ]; then
+if [ "$BETA_AFTER" = "paused" ] && [ -n "$ALPHA_BEFORE" ] && [ "$ALPHA_AFTER" = "$ALPHA_BEFORE" ]; then
   echo "PASS[P2-scoped]: palette Pause paused the focused goal (beta), alpha unchanged"
 else
-  echo "FAIL[P2-scoped]: beta='$BETA_AFTER' alpha='$ALPHA_AFTER' after palette Pause — expected both paused"
+  echo "FAIL[P2-scoped]: beta='$BETA_AFTER' alpha='$ALPHA_AFTER' after palette Pause — expected beta paused and alpha still '$ALPHA_BEFORE'"
   FAIL=1
 fi
 

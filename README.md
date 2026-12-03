@@ -16,19 +16,25 @@ On OpenCode 1.x (`opencode`), register `fixate-on` in `opencode.json`:
 }
 ```
 
-That single entry is all stock OpenCode 1.x needs. The plugin registers the `/goal` command, the `goal` agent, and the read-only `goal-verify` subagent automatically. On OpenCode 2.x (`opencode2`), use the `plugins` key in `opencode.json` (or the directory adapter below when loading the 2.x TUI companion or a local checkout).
+On OpenCode 2.x (`opencode2`), run:
+
+```sh
+opencode2 plugin add fixate-on
+```
+
+That writes `"plugins": ["fixate-on"]` to your global `opencode.json`, and also loads the TUI companion. Either way, the plugin registers the `/goal` command, the `goal` agent, and the read-only `goal-verify` subagent automatically. On 1.x the [TUI companion](#tui-companion) is one further, optional entry.
 
 ### OpenCode 1.x vs 2.x
 
-One checkout of `fixate-on` supports both OpenCode 1.x (`opencode`) and OpenCode 2.x (`opencode2`), with these config differences:
+One `fixate-on` package supports both OpenCode 1.x (`opencode`) and OpenCode 2.x (`opencode2`), with these config differences:
 
 | Setting | OpenCode 1.x (`opencode`) | OpenCode 2.x (`opencode2`) |
 |:---|:---|:---|
 | Server plugin key | `plugin` (string or `[spec, options]`) | `plugins` (string or `{ "package", "options" }`) |
-| Local checkout target | File path works (`.../plugin/fixate-on/plugin.js`) | Directory required (file paths fail with `configured plugin path must be a directory`) |
+| Local checkout target | File path to the built bundle (`.../plugin/fixate-on/plugin.js`) | The repository directory (file paths fail with `configured plugin path must be a directory`) |
 | `/goal` command | Auto-registered and intercepted via `command.execute.before` | Registered via `command.transform` (overrides built-in `opencode.goal`); explicit `command.goal` is the fallback for older builds |
 | Agents (`goal`, `goal-verify`) | Registered by the `config` hook | Registered by `agent.transform` |
-| TUI companion | `tui.json` `plugin` array (`fixate-on/tui`) | `cli.json` `plugins` array via directory adapter |
+| TUI companion | `tui.json` `plugin` array (`fixate-on`) | Loaded automatically with the server plugin |
 | Permission key (shared config) | `permission` (map) | `permissions` (also accepts 1.x `permission`) |
 
 If you share one `opencode.json` across both versions, keep the 1.x singular keys (`plugin` and `permission`). OpenCode 2.x accepts and migrates them, whereas checked 1.18.x releases silently drop `plugins` and `permissions`.
@@ -59,25 +65,35 @@ On 2.x, reporting commands and lifecycle receipts use the host's passive event c
 
 The optional TUI companion adds an interactive dashboard, command palette actions (`ctrl+p` → `fixate:`), keyboard shortcuts, and lifecycle toasts.
 
-On OpenCode 1.x, load `fixate-on/tui` in `tui.json` (`~/.config/opencode/tui.json` or `$OPENCODE_TUI_CONFIG`), separate from `opencode.json`:
+On OpenCode 2.x the companion loads automatically with the server plugin; nothing else needs configuring. The host does not pass the server entry's options to the companion, so the companion asks the server plugin which state directory it uses. Add an entry to `cli.json` (`~/.config/opencode/cli.json`) in two cases only: to set companion options such as `logLevel`, or when the TUI connects to a server on another machine or with a different package cache. The host does not install a server's plugins for the TUI in that second case:
 
 ```json
 {
-  "plugin": [
-    ["fixate-on/tui", { "logLevel": "info" }]
+  "plugins": [
+    { "package": "fixate-on", "options": { "logLevel": "info" } }
   ]
 }
 ```
 
-On OpenCode 2.x, load the companion in `cli.json` using the directory adapter below. A bare `fixate-on/tui-v2` npm spec is parsed as a GitHub shorthand on 2.x, the package's `./tui` export is the 1.x companion, and the 2.x TUI loader skips direct `file://` paths to `tui-v2.js`.
+On OpenCode 1.x, add the same package name to `tui.json` (`~/.config/opencode/tui.json` or `$OPENCODE_TUI_CONFIG`), separate from `opencode.json`:
 
-If you change the persisted state directory, align `stateRoot` or `FIXATE_ON_STATE_ROOT` between the server plugin and the companion (see [Persistence and state root](#persistence-and-state-root)). See [`docs/tui-integration.md`](docs/tui-integration.md) for dashboard usage and keyboard shortcuts.
+```json
+{
+  "plugin": [
+    ["fixate-on", { "logLevel": "info" }]
+  ]
+}
+```
 
-### Local source and OpenCode 2.x directory adapter
+Use the bare package name in both files. Both hosts parse a subpath such as `fixate-on/tui` as GitHub shorthand and try to clone a repository.
+
+If you change the persisted state directory, see [Persistence and state root](#persistence-and-state-root). See [`docs/tui-integration.md`](docs/tui-integration.md) for dashboard usage and keyboard shortcuts.
+
+### Local source
 
 Build the bundles first with `bun run bundle` (`plugin/fixate-on/` is generated, gitignored output; keep test files out of OpenCode's auto-loaded plugin directory).
 
-On OpenCode 1.x, point `plugin` in `opencode.json` directly at the built file:
+On OpenCode 1.x, point `plugin` in `opencode.json` at the built server bundle, and `plugin` in `tui.json` at `tui.js` beside it:
 
 ```json
 {
@@ -85,44 +101,20 @@ On OpenCode 1.x, point `plugin` in `opencode.json` directly at the built file:
 }
 ```
 
-On OpenCode 2.x, configured local plugins must be directories, and the package root cannot be used directly because `./tui` exports the 1.x companion. Create a small wrapper directory that re-exports the server and 2.x TUI bundles:
-
-`plugin-wrappers/fixate-on/package.json`:
-
-```json
-{
-  "name": "fixate-on-local",
-  "private": true,
-  "type": "module",
-  "main": "./server.js",
-  "exports": { ".": "./server.js", "./tui": "./tui.js" }
-}
-```
-
-`plugin-wrappers/fixate-on/server.js`:
-
-```js
-export { default } from "file:///absolute/path/to/fixate-on/plugin/fixate-on/plugin.js"
-```
-
-`plugin-wrappers/fixate-on/tui.js`:
-
-```js
-export { default } from "file:///absolute/path/to/fixate-on/plugin/fixate-on/tui-v2.js"
-```
-
-Reference that directory in `opencode.json` (server) and `cli.json` (TUI companion):
+On OpenCode 2.x (2.2.0 and later), point `plugins` in `opencode.json` at the repository directory. The host resolves the server and companion through `package.json`, as it does for an npm install:
 
 ```json
 {
   "plugins": [
     {
-      "package": "file:///absolute/path/to/plugin-wrappers/fixate-on",
+      "package": "file:///absolute/path/to/fixate-on",
       "options": {}
     }
   ]
 }
 ```
+
+Earlier 2.x builds ignore `exports` in a local directory. There, use a directory with a `server.js` that re-exports `plugin/fixate-on/plugin.js` and a `tui.js` that re-exports `plugin/fixate-on/tui.js`.
 
 ## Examples
 
@@ -288,7 +280,7 @@ State root resolution follows this precedence order:
 2. `FIXATE_ON_STATE_ROOT` environment variable
 3. `<cwd>/.opencode/goals`
 
-The server plugin and the TUI companion resolve the state root independently. If you override the default path, either set `FIXATE_ON_STATE_ROOT` (read by both) or pass the identical `stateRoot` option to both entries. On OpenCode 2.x, automatic server-to-TUI discovery may pass a bare plugin target without options, so configure `stateRoot` on both server and CLI entries or use `FIXATE_ON_STATE_ROOT`.
+On OpenCode 2.x the companion asks the server plugin for its resolved state root, so `stateRoot` needs setting only on the server entry in `opencode.json`. A `stateRoot` on the companion's own `cli.json` entry overrides that answer. If the server plugin does not answer, the companion falls back to `FIXATE_ON_STATE_ROOT`, then the default. On OpenCode 1.x the two entries resolve the root independently: pass the identical `stateRoot` to both, or set `FIXATE_ON_STATE_ROOT`.
 
 Active goals loaded from disk after a restart open in a `paused` state with a recovery note so unattended continuations do not resume automatically.
 
@@ -361,8 +353,8 @@ When `maxTurns` or `maxTokens` is `0`, the limit is disabled and renders as `unl
 
 | Area | Details |
 |:---|:---|
-| Runtime and OS | Bun `>=1.0.0`, OpenCode 1.x (`>=1.17.18`), and OpenCode 2.x. Tested on Linux, macOS, and Windows. |
-| Package exports | `.` and `./server` load the server plugin (1.x and 2.x); `./tui` is the 1.x companion (`tui.json`); `./tui-v2` is the 2.x companion (`cli.json` via directory adapter). |
+| Runtime and OS | Bun `>=1.0.0`, OpenCode 1.x (`>=1.17.18`), and OpenCode 2.x. Tested on Linux, macOS, and Windows. The npm install of 0.2.0 was exercised on OpenCode 1.19.6 and 2.4.3; earlier versions in range were compared with host source only (plugin loaders and OpenTUI imports). |
+| Package exports | `.` and `./server` load the server plugin and `./tui` loads the companion, each on both 1.x and 2.x. `./tui-v2` is a deprecated alias for the 2.x companion. |
 | Experimental hooks | Relies on `experimental.chat.system.transform` and related lifecycle hooks. Re-test against your exact OpenCode build and provider stack before unattended runs. |
 | Read-only built-in judge | The built-in `goal-verify` subagent only uses `read`, `glob`, and `grep`. It cannot run shell commands and relies on workspace inspection plus evidence cited by the working agent. |
 
@@ -382,13 +374,15 @@ Start by inspecting the current state, stop reason, brake usage, recorded claims
 
 | Symptom | Cause | Fix |
 |:---|:---|:---|
-| `configured plugin path must be a directory` | OpenCode 2.x was given a plugin file path | Point `plugins[].package` at a directory adapter (see [Local source and OpenCode 2.x directory adapter](#local-source-and-opencode-2x-directory-adapter)). |
+| `configured plugin path must be a directory` | OpenCode 2.x was given a plugin file path | Point `plugins[].package` at the repository directory (see [Local source](#local-source)). |
 | OpenCode 1.x loads no plugins (no error) | `plugins` (plural) was used in a config read by 1.x | Use `plugin` (singular); OpenCode 2.x accepts it too. |
 | OpenCode 1.x ignores permissions | `permissions` (plural) was used in a shared config | Use `permission` (singular); OpenCode 2.x accepts it too. |
 | OpenCode 2.x sends `/goal ...` as plain chat | Host does not expose `command.transform` and no `command.goal` bridge is configured | Add the `command.goal` template from [`/goal` on OpenCode 2.x](#goal-on-opencode-2x). |
-| OpenCode 2.x TUI companion fails to load | Direct `file://` path to `tui-v2.js` or bare `fixate-on/tui-v2` spec | Load the companion through the directory adapter in `cli.json` (see [TUI companion](#tui-companion)). |
-| OpenCode 1.x TUI companion does not appear | `fixate-on/tui` was placed in `opencode.json` instead of `tui.json` | Move the companion entry to `tui.json` (see [TUI companion](#tui-companion)). |
-| Dashboard state differs from `/goal status` | Server plugin and TUI companion resolved different state directories | Set the same `stateRoot` on both entries or set `FIXATE_ON_STATE_ROOT` (see [Persistence and state root](#persistence-and-state-root)). |
+| OpenCode 2.x reports `Invalid V2 TUI plugin module: fixate-on` | `fixate-on` 0.1.0 is installed; its `./tui` was 1.x only | Run `opencode2 plugin update` to move to 0.2.0 or later. |
+| `NpmInstallFailedError`, or an SSH passphrase prompt, at startup | A subpath such as `fixate-on/tui` or `fixate-on/tui-v2` was configured | Use the bare name `fixate-on` (see [TUI companion](#tui-companion)). |
+| OpenCode 2.x has no `Fixate:` palette entries when connected to a remote server | The TUI's own package cache does not hold the plugin | Add `fixate-on` to `cli.json` on the TUI's machine (see [TUI companion](#tui-companion)). |
+| OpenCode 1.x TUI companion does not appear | `fixate-on` is in `opencode.json` only | Add it to `tui.json` as well (see [TUI companion](#tui-companion)). |
+| Dashboard state differs from `/goal status` | Server plugin and TUI companion resolved different state directories | On 1.x, set the same `stateRoot` on both entries or set `FIXATE_ON_STATE_ROOT`. On 2.x, remove any `stateRoot` from the `cli.json` entry so the companion follows the server (see [Persistence and state root](#persistence-and-state-root)). |
 
 ### When a goal does not continue
 

@@ -8,7 +8,7 @@
 // different sessions — so the only reading available was that the goal state was
 // broken.
 //
-// The cause is deliberate and stays: `getCockpitSnapshots` (src/tui.ts) falls
+// The cause is deliberate and stays: `getCockpitSnapshots` (src/tui-v1.ts) falls
 // back to every session's goals when the active session has none, because at
 // plugin load no session exists yet and a resumed session's goal must be
 // readable before it is attached. The fix is not to remove the fallback — that
@@ -473,7 +473,7 @@ describe("the surfaces that show a goal's status also show whose session it is",
     // detail card that drops it shows a foreign goal's objective, checkpoint and
     // history as though they were the reader's own.
     const source = await readFile(
-      join(import.meta.dir, '..', 'src', 'tui.ts'),
+      join(import.meta.dir, '..', 'src', 'tui-v1.ts'),
       'utf8',
     );
     expect(

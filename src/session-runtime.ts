@@ -98,6 +98,8 @@ export interface SlashCommandResult {
 }
 
 export interface RuntimeState {
+  /** Absolute state root resolved at plugin init; unset before then. */
+  stateRoot?: string;
   /** Active and backgrounded goals indexed by session ID. */
   sessionGoals: Map<string, GoalStateMachine[]>;
   /** Currently focused goal ID for each session. */

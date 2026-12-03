@@ -21,6 +21,8 @@ import {
 import {soundForEvent} from './tui-sound.ts';
 import {createDegradedModeDetector} from './tui-action-labels.ts';
 import {PRODUCT_DISPLAY_NAME} from './tui-components.ts';
+import type {StateRootResolver} from './tui-v2-state-root.ts';
+import {GOAL_STATE_ROOT_CHANGED} from './state-root-rpc.ts';
 
 /** Minimal host surface the event wiring consumes. */
 export interface V2EventContext {
@@ -51,7 +53,7 @@ export interface V2EventWiring {
 export function wireV2Events(args: {
   context: V2EventContext;
   store: TuiStateStore;
-  stateRoot: string | undefined;
+  stateRoots: StateRootResolver;
   resolveWorkspaceDir: () => Promise<string | undefined>;
   ensureHydrated: () => Promise<void>;
   disarmWatchdogs: (sessionID: string) => void;
@@ -62,7 +64,7 @@ export function wireV2Events(args: {
   const {
     context,
     store,
-    stateRoot,
+    stateRoots,
     resolveWorkspaceDir,
     ensureHydrated,
     disarmWatchdogs,
@@ -132,28 +134,71 @@ export function wireV2Events(args: {
     coalescer.brief(BRIEFING_SESSION_KEY, briefing);
   };
 
+  let bound: {directory: string; root: string} | null = null;
+  let rebindRequested = false;
+  let rebindGeneration = 0;
+
+  /** Polls one state root, replacing any loop that polled another. */
+  const bindLoop = (directory: string, root: string): void => {
+    diskLoop?.stop();
+    bound = {directory, root};
+    diskLoop = createDiskRefreshLoop({
+      directory,
+      stateRoot: root,
+      store,
+      intervalMs: 1000,
+      onEvent: event => {
+        if (disposed) return;
+        // Audio cue matches the toast notification to maintain parity across hosts.
+        playSound(event.kind, event.snapshot?.status);
+        coalescer.accept(event, event.sessionID);
+      },
+    });
+    diskLoop.start();
+    log('info', `disk-refresh loop started (dir=${directory}, root=${root})`);
+  };
+
+  /**
+   * Re-asks the server plugin for its root after a reconnect or a plugin
+   * (re)registration. Goals read from a superseded root are dropped silently:
+   * they left this view, they were not cleared. Goals known only from live
+   * events belong to no root and stay.
+   */
+  const refreshStateRoot = async (): Promise<void> => {
+    if (disposed) return;
+    if (!bound) {
+      rebindRequested = true;
+      return;
+    }
+    const {directory} = bound;
+    const generation = ++rebindGeneration;
+    stateRoots.invalidate();
+    const root = await stateRoots.resolve(directory);
+    if (disposed || generation !== rebindGeneration || root === bound.root)
+      return;
+    bindLoop(directory, root);
+    for (const stale of store.getAllSnapshots()) {
+      if (stale.origin !== 'disk') continue;
+      store.applyEvent({
+        kind: 'remove',
+        sessionID: stale.sessionID,
+        goalId: stale.goalId,
+        timestamp: Date.now(),
+      });
+    }
+    await ensureHydrated();
+  };
+
   const startDiskLoop = async (): Promise<void> => {
     if (diskLoop || disposed) return;
     for (let attempt = 0; attempt < 12; attempt++) {
       if (disposed) return;
       const dir = await resolveWorkspaceDir();
       if (dir) {
-        diskLoop = createDiskRefreshLoop({
-          directory: dir,
-          // Use the configured stateRoot so polling matches the directory where the
-          // plugin persists state, preventing the dashboard from going stale after boot.
-          stateRoot,
-          store,
-          intervalMs: 1000,
-          onEvent: event => {
-            if (disposed) return;
-            // Audio cue matches the toast notification to maintain parity across hosts.
-            playSound(event.kind, event.snapshot?.status);
-            coalescer.accept(event, event.sessionID);
-          },
-        });
-        diskLoop.start();
-        log('info', `disk-refresh loop started (dir=${dir})`);
+        const root = await stateRoots.resolve(dir);
+        if (disposed) return;
+        bindLoop(dir, root);
+        if (rebindRequested) await refreshStateRoot();
         // The disk loop's first tick establishes a silent baseline. Running an explicit
         // hydration ensures the store has valid data before the initial briefing runs.
         await ensureHydrated();
@@ -174,6 +219,18 @@ export function wireV2Events(args: {
   // and apply events directly to the store.
   const degraded = createDegradedModeDetector();
   let unsub: (() => void) | null = null;
+  const rootUnsubs: Array<() => void> = [];
+  for (const type of [
+    'server.connected',
+    'plugin.updated',
+    GOAL_STATE_ROOT_CHANGED,
+  ]) {
+    try {
+      rootUnsubs.push(context.data.on(type, () => void refreshStateRoot()));
+    } catch {
+      // Hosts without this event keep the root resolved at startup.
+    }
+  }
   try {
     unsub = context.data.on('session.tool.success', (event: unknown) => {
       try {
@@ -219,6 +276,13 @@ export function wireV2Events(args: {
   return {
     dispose: () => {
       disposed = true;
+      for (const unsubscribe of rootUnsubs) {
+        try {
+          unsubscribe();
+        } catch {
+          // Best-effort unsubscription
+        }
+      }
       if (unsub) {
         try {
           unsub();

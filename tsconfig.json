@@ -42,6 +42,7 @@
     "hack/verify-child-session.ts",
     "hack/verify-child-permissions.ts",
     "hack/verify-verifier-context.ts",
+    "hack/verify-npm-direct.ts",
     "*.d.ts"
   ],
   "exclude": [

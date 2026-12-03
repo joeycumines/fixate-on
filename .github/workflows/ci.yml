@@ -43,7 +43,7 @@ jobs:
       - name: Generate the bundle
         run: bun run bundle
       - name: Run the test suite
-        run: bun test test/*.test.ts
+        run: bun test ./test/*.test.ts
       - name: Lint
         run: bun run lint
       - name: Audit the dependency tree

@@ -81,6 +81,7 @@ export function createDiskRefreshLoop(
 
   let timer: ReturnType<typeof setInterval> | null = null;
   let ticking = false;
+  let stopped = false;
   let baselined = false;
   let previous = new Map<string, GoalTuiSnapshot>();
 
@@ -147,6 +148,8 @@ export function createDiskRefreshLoop(
         options.explicitPath,
         options.stateRoot,
       );
+      // Stopped while reading: the reader may already follow another state root.
+      if (stopped) return;
       if (!baselined) {
         // Baseline only on a readable workspace or when the state directory is absent.
         // A transiently unreadable file must not be treated as empty, which would cause
@@ -193,6 +196,7 @@ export function createDiskRefreshLoop(
     },
     start() {
       if (timer) return;
+      stopped = false;
       if (!baselined) void tick();
       timer = setInterval(() => void tick(), intervalMs);
       // Do not keep the host event loop alive solely for background polling.
@@ -201,6 +205,7 @@ export function createDiskRefreshLoop(
       }
     },
     stop() {
+      stopped = true;
       if (timer) {
         clearInterval(timer);
         timer = null;
