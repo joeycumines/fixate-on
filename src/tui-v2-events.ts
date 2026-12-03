@@ -168,6 +168,7 @@ export function wireV2Events(args: {
     if (disposed) return;
     if (!bound) {
       rebindRequested = true;
+      stateRoots.invalidate();
       return;
     }
     const {directory} = bound;
@@ -176,7 +177,8 @@ export function wireV2Events(args: {
     const root = await stateRoots.resolve(directory);
     if (disposed || generation !== rebindGeneration || root === bound.root)
       return;
-    bindLoop(directory, root);
+    diskLoop?.stop();
+    diskLoop = null;
     for (const stale of store.getAllSnapshots()) {
       if (stale.origin !== 'disk') continue;
       store.applyEvent({
@@ -186,6 +188,7 @@ export function wireV2Events(args: {
         timestamp: Date.now(),
       });
     }
+    bindLoop(directory, root);
     await ensureHydrated();
   };
 
@@ -195,10 +198,18 @@ export function wireV2Events(args: {
       if (disposed) return;
       const dir = await resolveWorkspaceDir();
       if (dir) {
-        const root = await stateRoots.resolve(dir);
+        if (rebindRequested) {
+          rebindRequested = false;
+          stateRoots.invalidate();
+        }
+        let root = await stateRoots.resolve(dir);
+        while (!disposed && rebindRequested) {
+          rebindRequested = false;
+          stateRoots.invalidate();
+          root = await stateRoots.resolve(dir);
+        }
         if (disposed) return;
         bindLoop(dir, root);
-        if (rebindRequested) await refreshStateRoot();
         // The disk loop's first tick establishes a silent baseline. Running an explicit
         // hydration ensures the store has valid data before the initial briefing runs.
         await ensureHydrated();
@@ -276,6 +287,7 @@ export function wireV2Events(args: {
   return {
     dispose: () => {
       disposed = true;
+      stateRoots.dispose();
       for (const unsubscribe of rootUnsubs) {
         try {
           unsubscribe();

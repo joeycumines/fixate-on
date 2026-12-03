@@ -10,12 +10,14 @@ import {mkdtempSync, readFileSync, rmSync, symlinkSync} from 'node:fs';
 import {builtinModules} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {buildPluginBundles, RUNTIME_EXTERNALS} from '../scripts/bundle.ts';
 
 const ROOT = join(import.meta.dir, '..');
 const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 const dist = mkdtempSync(join(tmpdir(), 'fixate-dual-entry-'));
 const BUNDLES = ['plugin.js', 'tui.js', 'tui-v2.js'];
+const SERVER_EXTERNALS = ['zod'] as const;
 
 beforeAll(async () => {
   const built = await buildPluginBundles(dist);
@@ -50,7 +52,7 @@ async function defaultExportShape(
       process.execPath,
       '--conditions=browser',
       '-e',
-      `const {default: d} = await import(${JSON.stringify(join(dist, bundle))});
+      `const {default: d} = await import(${JSON.stringify(pathToFileURL(join(dist, bundle)).href)});
        console.log(JSON.stringify(Object.fromEntries(Object.entries(d).map(([k, v]) => [k, typeof v === 'function' ? '[fn]' : v]))));
        process.exit(0);`,
     ],
@@ -90,10 +92,12 @@ describe('the built entries', () => {
         .scanImports(await Bun.file(join(dist, bundle)).text())
         .map(i => i.path);
       expect(imports.length).toBeGreaterThan(0);
+      const externals =
+        bundle === 'plugin.js' ? SERVER_EXTERNALS : RUNTIME_EXTERNALS;
       const allowed = new Set<string>([
         ...builtinModules,
         ...builtinModules.map(m => `node:${m}`),
-        ...RUNTIME_EXTERNALS,
+        ...externals,
       ]);
       // The exact specifier matters: the hosts bridge `solid-js` and
       // `@opentui/solid`, and an unbridged subpath would load a shadow copy.
@@ -102,11 +106,14 @@ describe('the built entries', () => {
     },
   );
 
-  test('tui.js bundles no copy of a host singleton', async () => {
-    const text = await Bun.file(join(dist, 'tui.js')).text();
-    for (const marker of ['node_modules/solid-js', 'node_modules/@opentui'])
-      expect(text).not.toContain(marker);
-  });
+  test.each(['tui.js', 'tui-v2.js'])(
+    '%s bundles no copy of a host singleton',
+    async bundle => {
+      const text = await Bun.file(join(dist, bundle)).text();
+      for (const marker of ['node_modules/solid-js', 'node_modules/@opentui'])
+        expect(text).not.toContain(marker);
+    },
+  );
 });
 
 describe('the package manifest', () => {

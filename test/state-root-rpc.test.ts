@@ -38,11 +38,11 @@ afterEach(() => {
     rmSync(dir, {recursive: true, force: true});
 });
 
-type RootCall = {directory: string | undefined};
+type RootCall = {directory: string | undefined; signal?: AbortSignal};
 
 /** A host RPC client that answers `root` from a replaceable function. */
 function rpcClient(answer: (call: RootCall) => Promise<unknown>) {
-  const calls: RootCall[] = [];
+  const calls: Array<{directory: string | undefined}> = [];
   return {
     calls,
     client: {
@@ -51,10 +51,16 @@ function rpcClient(answer: (call: RootCall) => Promise<unknown>) {
           ? {
               root: async (
                 _input: unknown,
-                options?: {location?: {directory: string}},
+                options?: {
+                  location?: {directory: string};
+                  signal?: AbortSignal;
+                },
               ) => {
-                const call = {directory: options?.location?.directory};
-                calls.push(call);
+                const call: RootCall = {
+                  directory: options?.location?.directory,
+                  signal: options?.signal,
+                };
+                calls.push({directory: call.directory});
                 return answer(call);
               },
             }
@@ -102,7 +108,11 @@ describe('state root resolver', () => {
 
   test('a host without RPC, an older plugin and a malformed reply all fall back', async () => {
     const bounds = {attempts: 2, retryMs: 0};
-    const replies = [unavailable, async () => ({stateRoot: 7})];
+    const replies = [
+      unavailable,
+      async () => ({stateRoot: 7}),
+      async () => ({stateRoot: '   '}),
+    ];
     for (const reply of replies) {
       const {client, calls} = rpcClient(reply);
       const resolver = createStateRootResolver({
@@ -142,6 +152,89 @@ describe('state root resolver', () => {
     up = false;
     resolver.invalidate();
     expect(await resolver.resolve('/w')).toBe(resolve('/srv/root'));
+  });
+
+  test('empty or whitespace explicit options still query RPC', async () => {
+    for (const explicit of ['', '   ', null as unknown as string]) {
+      const {client, calls} = rpcClient(async () => ({
+        stateRoot: '/srv/root',
+      }));
+      const resolver = createStateRootResolver({explicit, client});
+      expect(await resolver.resolve('/w')).toBe(resolve('/srv/root'));
+      expect(calls).toEqual([{directory: '/w'}]);
+    }
+  });
+
+  test('timeout aborting a rejecting request settles cleanly', async () => {
+    let aborted = false;
+    const {client} = rpcClient(
+      ({signal}) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            aborted = true;
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        }),
+    );
+    const resolver = createStateRootResolver({
+      explicit: undefined,
+      client,
+      attempts: 1,
+      requestTimeoutMs: 1,
+    });
+    expect(await resolver.resolve('/w')).toBe(resolveStateRoot('/w'));
+    expect(aborted).toBe(true);
+  });
+
+  test('invalidate prevents a slow superseded query from overwriting lastReported', async () => {
+    let releaseStale!: (value: unknown) => void;
+    let callCount = 0;
+    const {client} = rpcClient(() => {
+      callCount++;
+      if (callCount === 1) {
+        // Deliberately ignore signal to also exercise the generation guard.
+        return new Promise(done => {
+          releaseStale = done;
+        });
+      }
+      if (callCount === 2) return Promise.resolve({stateRoot: '/new-root'});
+      return unavailable();
+    });
+    const resolver = createStateRootResolver({
+      explicit: undefined,
+      client,
+      attempts: 1,
+      requestTimeoutMs: 5_000,
+    });
+    const stale = resolver.resolve('/w');
+    resolver.invalidate();
+    expect(await resolver.resolve('/w')).toBe(resolve('/new-root'));
+    releaseStale({stateRoot: '/old-root'});
+    await stale;
+    // Outage after supersede must retain /new-root, never regress to /old-root.
+    resolver.invalidate();
+    expect(await resolver.resolve('/w')).toBe(resolve('/new-root'));
+  });
+
+  test('dispose cancels in-flight retries and blocks further RPC lookups', async () => {
+    let attemptsSeen = 0;
+    const {client} = rpcClient(async () => {
+      attemptsSeen++;
+      return unavailable();
+    });
+    const resolver = createStateRootResolver({
+      explicit: undefined,
+      client,
+      attempts: 5,
+      retryMs: 60_000,
+    });
+    const pending = resolver.resolve('/w');
+    await waitFor(() => attemptsSeen === 1, 'first RPC attempt');
+    resolver.dispose();
+    expect(await pending).toBe(resolveStateRoot('/w'));
+    expect(resolver.isDisposed()).toBe(true);
+    expect(await resolver.resolve('/w')).toBe(resolveStateRoot('/w'));
+    expect(attemptsSeen).toBe(1);
   });
 });
 
@@ -211,6 +304,70 @@ describe('server registration', () => {
     }
     // Both the receipt channel and this one release their registration.
     expect(disposed).toBe(2);
+  });
+
+  test('an emit failure never loses the disposer for a live registration', async () => {
+    for (const emit of [
+      () => {
+        throw new Error('sync emit boom');
+      },
+      () => undefined,
+      async () => {
+        throw new Error('async emit boom');
+      },
+    ]) {
+      let disposed = 0;
+      const dispose = await registerStateRootRpc(
+        {
+          register: async () => ({
+            events: {emit},
+            dispose: async () => {
+              disposed++;
+            },
+          }),
+        },
+        '/srv/root',
+      );
+      await dispose();
+      expect(disposed).toBe(1);
+    }
+  });
+
+  test('a late setup failure never registers or announces the state root RPC', async () => {
+    const dir = workspace();
+    const registered: string[] = [];
+    const emitted: unknown[] = [];
+    const registration = async () => ({dispose: async () => {}});
+    const ctx = {
+      app: {name: 'opencode', version: '2.4.3'},
+      location: {directory: dir},
+      options: {stateRoot: 'custom/goals'},
+      rpc: {
+        register: async (definition: {id: string}) => {
+          registered.push(definition.id);
+          return {
+            events: {
+              emit: async (name: string, data: unknown) => {
+                emitted.push([definition.id, name, data]);
+              },
+            },
+            dispose: async () => {},
+          };
+        },
+      },
+      session: {hook: registration, context: async () => []},
+      event: {subscribe: async function* () {}},
+      tool: {transform: registration},
+      command: {transform: registration},
+      agent: {
+        transform: async () => {
+          throw new Error('agent collision');
+        },
+      },
+    } as unknown as Parameters<typeof setupServer>[0];
+    await expect(setupServer(ctx)).rejects.toThrow('agent collision');
+    expect(registered).not.toContain(GOAL_STATE_ROOT_RPC.id);
+    expect(emitted).toEqual([]);
   });
 });
 
@@ -444,6 +601,11 @@ describe('receipt recovery location', () => {
   test.each([
     ['the session location', {directory: '/session'}, '/session'],
     ['the workspace when the session is unknown', undefined, '/workspace'],
+    [
+      'the workspace when the session directory is blank',
+      {directory: '   '},
+      '/workspace',
+    ],
   ])('uses %s', async (_l, location, expected) => {
     const asked: unknown[] = [];
     const dispose = wireGoalCommandOutput(

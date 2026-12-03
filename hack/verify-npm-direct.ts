@@ -40,7 +40,7 @@ let failures = 0;
 async function exec(
   cmd: string[],
   options: {env?: Record<string, string>; cwd?: string} = {},
-): Promise<{out: string; code: number}> {
+): Promise<{stdout: string; stderr: string; out: string; code: number}> {
   const child = Bun.spawn(cmd, {
     env: options.env ?? (process.env as Record<string, string>),
     cwd: options.cwd,
@@ -48,12 +48,12 @@ async function exec(
     stdout: 'pipe',
     stderr: 'pipe',
   });
-  const [out, err, code] = await Promise.all([
+  const [stdout, stderr, code] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
     child.exited,
   ]);
-  return {out: out + err, code};
+  return {stdout, stderr, out: stdout + stderr, code};
 }
 
 function check(label: string, ok: boolean, detail = ''): void {
@@ -76,8 +76,11 @@ async function serveRegistry(tarball: string): Promise<{
   stop(): void;
 }> {
   const bytes = new Uint8Array(await Bun.file(tarball).arrayBuffer());
-  const {out} = await exec(['tar', '-xzOf', tarball, 'package/package.json']);
-  const manifest = JSON.parse(out) as {name: string; version: string};
+  const tar = await exec(['tar', '-xzOf', tarball, 'package/package.json']);
+  if (tar.code !== 0) {
+    throw new Error(`failed to read package.json from ${tarball}: ${tar.out}`);
+  }
+  const manifest = JSON.parse(tar.stdout) as {name: string; version: string};
   const hash = (algorithm: string, encoding: 'base64' | 'hex') =>
     createHash(algorithm).update(bytes).digest(encoding);
   const server = Bun.serve({
@@ -85,13 +88,19 @@ async function serveRegistry(tarball: string): Promise<{
     hostname: '127.0.0.1',
     async fetch(request): Promise<Response> {
       const {pathname, search} = new URL(request.url);
-      if (pathname === `/${manifest.name}`) {
+      if (
+        pathname === `/${manifest.name}` ||
+        pathname === `/${manifest.name}/${manifest.version}`
+      ) {
         const {name, version} = manifest;
         const dist = {
           integrity: `sha512-${hash('sha512', 'base64')}`,
           shasum: hash('sha1', 'hex'),
           tarball: `${new URL(request.url).origin}/-/package.tgz`,
         };
+        if (pathname === `/${manifest.name}/${version}`) {
+          return Response.json({...manifest, dist});
+        }
         return Response.json({
           name,
           'dist-tags': {latest: version},
@@ -329,11 +338,15 @@ async function startServer(box: Sandbox): Promise<{
   url: string;
   env: Record<string, string>;
   list(): Promise<ListedPlugin | undefined>;
-  stop(): void;
+  stop(): Promise<void>;
 }> {
   const elsewhere = join(box.work, '..', 'elsewhere');
   mkdirSync(elsewhere, {recursive: true});
-  const probe = Bun.serve({port: 0, fetch: () => new Response()});
+  const probe = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: () => new Response(),
+  });
   const port = String(probe.port);
   await probe.stop(true);
   const password = crypto.randomUUID();
@@ -366,7 +379,24 @@ async function startServer(box: Sandbox): Promise<{
         await Bun.sleep(500);
       }
     },
-    stop: () => child.kill(),
+    async stop() {
+      child.kill();
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          child.exited,
+          new Promise<void>(resolve => {
+            killTimer = setTimeout(() => {
+              child.kill('SIGKILL');
+              resolve();
+            }, 5000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(killTimer);
+      }
+      await child.exited;
+    },
   };
 }
 
@@ -417,7 +447,7 @@ async function exerciseV2(
     await exerciseReceipt(label);
   } finally {
     await tmux('kill-session', '-t', SESSION);
-    server.stop();
+    await server.stop();
   }
 }
 
@@ -434,6 +464,7 @@ const scenarios: Record<string, (registry: string) => Promise<void>> = {
       add.code === 0,
       add.out,
     );
+    if (add.code !== 0) return;
     const written = readFileSync(file, 'utf8');
     check(
       'v2 npm: plugin add writes one opencode.json entry',
@@ -470,11 +501,14 @@ const scenarios: Record<string, (registry: string) => Promise<void>> = {
     try {
       await startTui(box, [V1, box.work]);
       await exerciseDashboard('v1 npm', stateRoot);
+      const debugConfig = await exec([V1, 'debug', 'config'], {
+        env: box.env,
+        cwd: box.work,
+      });
       check(
         'v1 npm: the server entry loaded from the same package',
-        (
-          await exec([V1, 'debug', 'config'], {env: box.env, cwd: box.work})
-        ).out.includes('goal-verify'),
+        debugConfig.out.includes('goal-verify'),
+        debugConfig.out,
       );
     } finally {
       await tmux('kill-session', '-t', SESSION);
@@ -483,18 +517,24 @@ const scenarios: Record<string, (registry: string) => Promise<void>> = {
 };
 
 const selected = process.argv.slice(2);
-const registry = await serveRegistry(await pack());
+const runList = selected.length ? selected : Object.keys(scenarios);
+let registry: Awaited<ReturnType<typeof serveRegistry>> | undefined;
 try {
-  for (const bin of [V1, V2])
+  for (const name of runList) {
+    if (!scenarios[name]) throw new Error(`Unknown scenario: ${name}`);
+  }
+  registry = await serveRegistry(await pack());
+  const bins: string[] = [];
+  if (runList.includes('v1')) bins.push(V1);
+  if (runList.includes('v2') || runList.includes('local')) bins.push(V2);
+  for (const bin of bins)
     console.log(`host  ${bin} ${(await exec([bin, '--version'])).out.trim()}`);
-  for (const name of selected.length ? selected : Object.keys(scenarios)) {
-    const scenario = scenarios[name];
-    if (!scenario) throw new Error(`Unknown scenario: ${name}`);
-    await scenario(registry.url);
+  for (const name of runList) {
+    await scenarios[name]!(registry.url);
   }
 } finally {
   await tmux('kill-server');
-  registry.stop();
+  registry?.stop();
   rmSync(base, {recursive: true, force: true});
 }
 check('no model request was made', modelRequests === 0, `${modelRequests}`);

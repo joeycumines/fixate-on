@@ -412,9 +412,12 @@ export const GoalTuiPluginV2 = {
      */
     const hydrateFrom = async (directory: string): Promise<void> => {
       const root = await stateRoots.resolve(directory);
+      if (stateRoots.isDisposed()) return;
       const staged = createTuiStateStore();
       await hydrateStoreFromDisk(staged, directory, undefined, root);
+      if (stateRoots.isDisposed()) return;
       if ((await stateRoots.resolve(directory)) !== root) return;
+      if (stateRoots.isDisposed()) return;
       for (const snapshot of staged.getAllSnapshots()) {
         store.applyEvent({
           kind: 'create',

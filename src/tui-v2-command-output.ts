@@ -93,9 +93,11 @@ export function wireGoalCommandOutput(
       if (typeof channel?.latest !== 'function') return;
       // Without a location the host answers for the server process's own
       // directory, whose plugin instance never saw this session.
-      const directory =
-        context.data.session?.get(route.sessionID)?.location?.directory ??
-        context.location?.directory;
+      const sessionDirectory = context.data.session
+        ?.get(route.sessionID)
+        ?.location?.directory?.trim();
+      const workspaceDirectory = context.location?.directory?.trim();
+      const directory = sessionDirectory || workspaceDirectory || undefined;
       request = {
         sessionID: route.sessionID,
         displayedAt: Number.NEGATIVE_INFINITY,

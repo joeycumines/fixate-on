@@ -51,7 +51,7 @@ export interface GoalStateRootRpcDomain {
     handlers: {root(input: unknown): Promise<GoalStateRootReply>},
   ): Promise<{
     events?: {
-      emit(name: 'changed', data: GoalStateRootReply): Promise<void>;
+      emit(name: 'changed', data: GoalStateRootReply): Promise<void> | void;
     };
     dispose(): Promise<void> | void;
   }>;
@@ -67,27 +67,34 @@ export async function registerStateRootRpc(
   rpc: GoalStateRootRpcDomain | undefined,
   stateRoot: string | undefined,
 ): Promise<() => Promise<void>> {
-  if (!rpc || !stateRoot) return async () => {};
+  if (!rpc || !stateRoot || stateRoot.trim().length === 0) {
+    return async () => {};
+  }
+  let registration: Awaited<ReturnType<GoalStateRootRpcDomain['register']>>;
   try {
-    const registration = await rpc.register(GOAL_STATE_ROOT_RPC, {
+    registration = await rpc.register(GOAL_STATE_ROOT_RPC, {
       root: async () => ({stateRoot}),
     });
-    // Best effort: a missed announcement leaves the companion on its last answer
-    // until it reconnects.
-    await registration.events?.emit('changed', {stateRoot}).catch(() => {});
-    return async () => {
-      await registration.dispose();
-    };
   } catch {
     return async () => {};
   }
+  // Best effort: a missed announcement leaves the companion on its last answer
+  // until it reconnects, and must never lose the disposer for a live registration.
+  try {
+    await registration.events?.emit('changed', {stateRoot});
+  } catch {
+    // Ignore synchronous throws or rejected promises from emit.
+  }
+  return async () => {
+    await registration.dispose();
+  };
 }
 
 /** Extracts a usable root from an RPC reply; anything else is no answer. */
 export function parseStateRootReply(value: unknown): string | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const {stateRoot} = value as Partial<GoalStateRootReply>;
-  return typeof stateRoot === 'string' && stateRoot.length > 0
+  return typeof stateRoot === 'string' && stateRoot.trim().length > 0
     ? stateRoot
     : undefined;
 }

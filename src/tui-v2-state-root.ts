@@ -29,8 +29,12 @@ export interface StateRootResolver {
    * absent server plugin costs one wait.
    */
   resolve(directory: string): Promise<string>;
-  /** Drops cached answers, for a reconnect or a re-registered server plugin. */
+  /** Drops cached answers and cancels in-flight queries. */
   invalidate(): void;
+  /** Cancels in-flight queries and prevents further RPC lookups. */
+  dispose(): void;
+  /** Whether `dispose()` has been called. */
+  isDisposed(): boolean;
 }
 
 export interface StateRootResolverOptions {
@@ -47,10 +51,36 @@ const DEFAULT_ATTEMPTS = 6;
 const DEFAULT_RETRY_MS = 500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 2000;
 
+function unrefTimer(timer: ReturnType<typeof setTimeout> | undefined): void {
+  if (timer && typeof (timer as {unref?: () => void}).unref === 'function') {
+    (timer as {unref: () => void}).unref();
+  }
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise(done => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      done();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      done();
+    }, ms);
+    unrefTimer(timer);
+    signal.addEventListener('abort', onAbort, {once: true});
+  });
+}
+
 export function createStateRootResolver(
   options: StateRootResolverOptions,
 ): StateRootResolver {
-  const {explicit, client} = options;
+  const explicitRoot =
+    typeof options.explicit === 'string' && options.explicit.trim().length > 0
+      ? options.explicit
+      : undefined;
+  const {client} = options;
   const attempts = options.attempts ?? DEFAULT_ATTEMPTS;
   const retryMs = options.retryMs ?? DEFAULT_RETRY_MS;
   const requestTimeoutMs =
@@ -58,10 +88,18 @@ export function createStateRootResolver(
   const cache = new Map<string, Promise<string>>();
   // Survives invalidation: a server that stops answering has not moved its root.
   const lastReported = new Map<string, string>();
+  let generation = 0;
+  let disposed = false;
+  let activeController = new AbortController();
 
-  const ask = async (directory: string): Promise<string | undefined> => {
+  const ask = async (
+    directory: string,
+    signal: AbortSignal,
+  ): Promise<string | undefined> => {
+    if (signal.aborted) return undefined;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     try {
       const channel = client.rpc?.(GOAL_STATE_ROOT_RPC);
       if (typeof channel?.root !== 'function') return undefined;
@@ -71,26 +109,43 @@ export function createStateRootResolver(
         {},
         {location: {directory}, signal: controller.signal},
       );
-      const timeout = new Promise<undefined>(done => {
-        timer = setTimeout(() => {
+      const cancelled = new Promise<undefined>(done => {
+        onAbort = () => {
           controller.abort();
           done(undefined);
-        }, requestTimeoutMs);
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, {once: true});
+        timer = setTimeout(onAbort, requestTimeoutMs);
+        unrefTimer(timer);
       });
-      return parseStateRootReply(await Promise.race([reply, timeout]));
+      return parseStateRootReply(await Promise.race([reply, cancelled]));
     } catch {
       // The plugin is not active at this location yet, or predates this RPC.
       return undefined;
     } finally {
       clearTimeout(timer);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
     }
   };
 
-  const query = async (directory: string): Promise<string | undefined> => {
+  const query = async (
+    directory: string,
+    gen: number,
+    signal: AbortSignal,
+  ): Promise<string | undefined> => {
     if (typeof client.rpc !== 'function') return undefined;
     for (let attempt = 0; attempt < attempts; attempt++) {
-      if (attempt > 0) await new Promise(done => setTimeout(done, retryMs));
-      const root = await ask(directory);
+      if (signal.aborted || gen !== generation) return undefined;
+      if (attempt > 0) {
+        await abortableSleep(retryMs, signal);
+        if (signal.aborted || gen !== generation) return undefined;
+      }
+      const root = await ask(directory, signal);
+      if (signal.aborted || gen !== generation) return undefined;
       if (root !== undefined) {
         lastReported.set(directory, root);
         return root;
@@ -101,18 +156,37 @@ export function createStateRootResolver(
 
   return {
     resolve(directory: string): Promise<string> {
-      if (explicit !== undefined)
-        return Promise.resolve(resolveStateRoot(directory, explicit));
+      if (explicitRoot !== undefined)
+        return Promise.resolve(resolveStateRoot(directory, explicitRoot));
+      if (disposed)
+        return Promise.resolve(
+          resolveStateRoot(directory, lastReported.get(directory)),
+        );
       const cached = cache.get(directory);
       if (cached) return cached;
-      const pending = query(directory).then(reported =>
-        resolveStateRoot(directory, reported),
+      const gen = generation;
+      const signal = activeController.signal;
+      const pending = query(directory, gen, signal).then(reported =>
+        resolveStateRoot(directory, reported ?? lastReported.get(directory)),
       );
       cache.set(directory, pending);
       return pending;
     },
     invalidate(): void {
+      generation++;
       cache.clear();
+      activeController.abort();
+      if (!disposed) activeController = new AbortController();
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      generation++;
+      cache.clear();
+      activeController.abort();
+    },
+    isDisposed(): boolean {
+      return disposed;
     },
   };
 }

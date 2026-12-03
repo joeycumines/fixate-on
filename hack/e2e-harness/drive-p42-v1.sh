@@ -463,8 +463,9 @@ print('missing')" 2>/dev/null)"$'\n'
 done
 echo "     after human message: $(printf '%s' "$SAMPLES" | sort | uniq -c | tr '\n' ';')"
 
-if printf '%s' "$SAMPLES" | head -1 | grep -q "^active" \
-  && ! printf '%s' "$SAMPLES" | grep -qE "user intervention|^paused|^cleared|^missing"; then
+ACTIVE_SAMPLES=$(printf '%s' "$SAMPLES" | grep -c '^active' || true)
+if [ "$ACTIVE_SAMPLES" -eq 10 ] \
+  && ! printf '%s' "$SAMPLES" | grep -q "user intervention"; then
   echo "PASS[E-stays-active]: human message left the goal active"
 else
   echo "FAIL[E-stays-active]: the goal did not stay active after a human message"

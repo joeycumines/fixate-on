@@ -222,9 +222,11 @@ describe('identity constants are single-sourced, not re-typed', () => {
     expect(manifest.name).toBe('fixate-on');
 
     const pluginV2 = await code('plugin-v2.ts');
+    const tuiEntry = await code('tui.ts');
     const tui = await code('tui-v1.ts');
     const tuiV2 = await code('tui-v2.ts');
     expect(pluginV2).toMatch(/id:\s*'fixate-on'/);
+    expect(tuiEntry).toMatch(/id:\s*'fixate-on-tui'/);
     expect(tui).toMatch(/id:\s*'fixate-on-tui'/);
     expect(tuiV2).toMatch(/id:\s*'fixate-on-tui'/);
 
