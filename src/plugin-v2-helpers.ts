@@ -8,6 +8,7 @@
 import {appendFileSync, realpathSync} from 'node:fs';
 import {basename, dirname, join, resolve} from 'node:path';
 import type {GoalOutputRpcDomain} from './plugin-v2-command-output.ts';
+import type {GoalStateRootRpcDomain} from './state-root-rpc.ts';
 
 /** Minimal type surface consumed from the OpenCode v2 plugin promise Context. */
 export type V2SessionOp = (input: Record<string, unknown>) => Promise<unknown>;
@@ -141,7 +142,7 @@ export interface V2AgentDraft {
 }
 
 export interface V2Context {
-  readonly rpc?: GoalOutputRpcDomain;
+  readonly rpc?: GoalOutputRpcDomain & GoalStateRootRpcDomain;
   readonly app: {
     readonly name?: string;
     readonly version?: string;

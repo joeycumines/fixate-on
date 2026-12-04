@@ -36,7 +36,7 @@ describe('identity constants are single-sourced, not re-typed', () => {
   test('no module re-types the metadata marker as a string literal', async () => {
     // Every module under src/, for the same reason the brand check is: a
     // hand-listed set of files is a guard a refactor can silently disable, and
-    // src/tui.ts is close enough to the ~900-line split threshold that
+    // src/tui-v1.ts is close enough to the ~900-line split threshold that
     // extracting a module is the expected next move. A review put a metadata
     // marker in a brand-new `src/tui-palette.ts` and the three-file version
     // passed.
@@ -114,11 +114,11 @@ describe('identity constants are single-sourced, not re-typed', () => {
   });
 
   test('no companion renders a toast titled with the wire event title', async () => {
-    // src/tui.ts and src/tui-v2.ts each log via a helper that used to title its
+    // src/tui-v1.ts and src/tui-v2.ts each log via a helper that used to title its
     // error toast with GOAL_TUI_EVENT_TITLE — so a v2 user hitting a broken
     // event stream saw `fixate-on` where every other toast read `Fixate`. The
     // log prefix is the legitimate use, and the only one.
-    for (const file of ['tui.ts', 'tui-v2.ts']) {
+    for (const file of ['tui-v1.ts', 'tui-v2.ts']) {
       const text = await code(file);
       const offenders = text
         .split('\n')
@@ -147,7 +147,7 @@ describe('identity constants are single-sourced, not re-typed', () => {
     // "Fixate" in CODE (not a comment) must come from the constant, EVERYWHERE
     // under src/ — not in a hand-listed set of files. A review demonstrated the
     // failure: a hard-coded brand in a brand-new `src/tui-palette.ts` passed,
-    // because the check only looked at seven names, and src/tui.ts is close
+    // because the check only looked at seven names, and src/tui-v1.ts is close
     // enough to the ~900-line split threshold that extracting a palette module
     // is the expected next move. A guard that a refactor can silently disable
     // is not a guard.
@@ -222,9 +222,11 @@ describe('identity constants are single-sourced, not re-typed', () => {
     expect(manifest.name).toBe('fixate-on');
 
     const pluginV2 = await code('plugin-v2.ts');
-    const tui = await code('tui.ts');
+    const tuiEntry = await code('tui.ts');
+    const tui = await code('tui-v1.ts');
     const tuiV2 = await code('tui-v2.ts');
     expect(pluginV2).toMatch(/id:\s*'fixate-on'/);
+    expect(tuiEntry).toMatch(/id:\s*'fixate-on-tui'/);
     expect(tui).toMatch(/id:\s*'fixate-on-tui'/);
     expect(tuiV2).toMatch(/id:\s*'fixate-on-tui'/);
 

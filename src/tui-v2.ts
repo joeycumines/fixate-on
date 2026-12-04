@@ -1,10 +1,9 @@
 /**
  * v2 TUI companion entrypoint.
  *
- * Exports the plugin object initialized by the opencode2 host: hydrate,
- * wire the keymap, register the route, subscribe, and dispose — in that order.
- * Subscribing before hydrating would cause pre-existing disk goals to be
- * falsely announced as newly added goals.
+ * Exports the plugin object initialized by the opencode2 host. A shared disk
+ * reader hydrates silently and handles refreshes while live metadata supplies
+ * tool results. The route and keymap consume that one store.
  */
 
 import {
@@ -13,7 +12,6 @@ import {
   type GoalTuiSnapshot,
 } from './tui-state.ts';
 import {PRODUCT_DISPLAY_NAME} from './tui-components.ts';
-import {hydrateStoreFromDisk} from './tui-disk-state.ts';
 import {
   dashboardFooterText,
   dashboardGoalActions,
@@ -33,6 +31,10 @@ import {
   wireGoalCommandOutput,
 } from './tui-v2-command-output.ts';
 import {showGoalCommandReceipt} from './tui-v2-receipt-dialog.tsx';
+import {
+  createStateRootResolver,
+  type StateRootRpcClient,
+} from './tui-v2-state-root.ts';
 
 // Minimal Context interface consumed by the plugin until @opencode-ai/plugin/tui
 // is officially published. Unknown-shaped fields are typed as `unknown` and narrowed at use sites.
@@ -58,7 +60,7 @@ interface V2Context {
    */
   readonly location?: {directory: string; workspaceID?: string};
   readonly client: {
-    rpc?: GoalOutputTuiContext['client']['rpc'];
+    rpc?: GoalOutputTuiContext['client']['rpc'] & StateRootRpcClient['rpc'];
     session: {
       synthetic(params: {
         sessionID: string;
@@ -220,7 +222,7 @@ export const GoalTuiPluginV2 = {
 
     const opts = {
       logLevel: (context.options?.logLevel as string) ?? 'info',
-      // State root directory shared between the server plugin and this companion.
+      // Overrides the state root the server plugin reports over RPC.
       stateRoot: context.options?.stateRoot as string | undefined,
       // When running from source (e.g., `bun run dev`), the host process cwd points
       // to the source checkout rather than the workspace opened by the user.
@@ -394,20 +396,10 @@ export const GoalTuiPluginV2 = {
       }
     };
 
-    // Eagerly hydrate from disk to prevent initial views from displaying empty state.
-    const eagerHydrateDir =
-      opts.workspaceDirectory ?? context.location?.directory;
-    const initialHydration: Promise<void> | null = eagerHydrateDir
-      ? hydrateStoreFromDisk(
-          store,
-          eagerHydrateDir,
-          undefined,
-          opts.stateRoot,
-        ).then(
-          () => {},
-          () => {},
-        )
-      : null;
+    const stateRoots = createStateRootResolver({
+      explicit: opts.stateRoot,
+      client: context.client,
+    });
 
     const lastHydration: {dir?: string; count: number; evidence?: string} = {
       count: 0,
@@ -477,15 +469,10 @@ export const GoalTuiPluginV2 = {
       let lastDir: string | undefined;
       let lastCount = -1;
       for (let attempt = 0; attempt < 8; attempt++) {
-        const dir = await resolveWorkspaceDir();
+        if (stateRoots.isDisposed()) return;
+        const dir = await events.refresh();
         lastDir = dir;
         if (dir) {
-          await hydrateStoreFromDisk(
-            store,
-            dir,
-            undefined,
-            opts.stateRoot,
-          ).catch(() => {});
           lastCount = store.getAllSnapshots().length;
           if (lastCount > 0) {
             lastHydration.dir = dir;
@@ -511,8 +498,8 @@ export const GoalTuiPluginV2 = {
       if (!sessionID) return;
 
       try {
-        // In opencode v2, direct TUI-to-plugin RPC is unavailable and there is no before-execute hook.
-        // Commands are driven deterministically by synthesizing an agent steer that instructs
+        // The plugin exposes no command RPC, and opencode v2 has no before-execute
+        // hook. Commands are driven by synthesizing an agent steer that instructs
         // the agent to call the registered `goal-command` tool with the subcommand.
         const directive =
           `[${PRODUCT_DISPLAY_NAME}] Execute the following goal command by calling the ` +
@@ -844,8 +831,8 @@ export const GoalTuiPluginV2 = {
         return;
       }
       let goalId = resolveFocusedGoalId(store, sid);
-      if (goalId === null && initialHydration) {
-        await initialHydration;
+      if (goalId === null) {
+        await events.refresh();
         goalId = resolveFocusedGoalId(store, sid);
       }
       if (goalId === null) return;
@@ -863,8 +850,8 @@ export const GoalTuiPluginV2 = {
     ): Promise<void> => {
       const sid = dashboardSession();
       let goalId = sid === null ? null : resolveFocusedGoalId(store, sid);
-      if (sid !== null && goalId === null && initialHydration) {
-        await initialHydration;
+      if (sid !== null && goalId === null) {
+        await events.refresh();
         goalId = resolveFocusedGoalId(store, sid);
       }
       if (sid !== null && goalId === null) return;
@@ -1134,18 +1121,17 @@ export const GoalTuiPluginV2 = {
 
     log('info', 'TUI companion initialized (v2) — subscribing to goal events.');
 
-    // Wire up event listeners, disk watchers, and status sync handlers.
+    // Begin polling only after registration succeeds. Keymap callbacks run
+    // after setup and share this reader when they need an up-to-date target.
     const events = wireV2Events({
       context: context as unknown as V2EventContext,
       store,
-      stateRoot: opts.stateRoot,
+      stateRoots,
       resolveWorkspaceDir,
-      ensureHydrated,
       disarmWatchdogs,
-      dashboardRouteDispose,
-      activeWatchdogs,
       log,
     });
+
     let disposeReceipt: (() => void) | undefined;
     const disposeOutput = wireGoalCommandOutput(context, text => {
       disposeReceipt = showGoalCommandReceipt(context, text);
@@ -1155,6 +1141,15 @@ export const GoalTuiPluginV2 = {
       disposeOutput();
       disposeReceipt?.();
       events.dispose();
+      for (const w of activeWatchdogs.values()) clearTimeout(w.timer);
+      activeWatchdogs.clear();
+      if (dashboardRouteDispose) {
+        try {
+          dashboardRouteDispose();
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
     };
   },
 };

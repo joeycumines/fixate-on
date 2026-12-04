@@ -59,7 +59,8 @@ reports. If a release ever *does* depend on it, promote it then.
 ## Prepare
 
 1. Work on a branch based on `main`. `main` is what CI runs on.
-2. Update the version in `package.json`. Nothing else carries a version —
+2. Update the version in `package.json`. Nothing else the build reads carries a
+   version —
    `bun.lock` records the package *name*, not its version, and
    `packageManager` records the bun version.
 3. Record any change to the compatibility floor or the public tool surface
@@ -119,6 +120,19 @@ reports. If a release ever *does* depend on it, promote it then.
 
     Do not record a size. `bun pm pack --destination <dir>` prints
     `Packed size`; any number written down here is wrong the moment a dependency or a document changes.
+
+6. Install the artifact on real hosts. A local directory does not exercise the
+   hosts' npm cache, entrypoint resolution or module bridge, so a package can
+   work from a checkout and fail for every user:
+
+   ```sh
+   bun hack/verify-npm-direct.ts
+   ```
+
+   It packs the tarball, serves it from a throwaway registry, and drives the
+   installed `opencode` and `opencode2` through a private tmux server: npm
+   install on both hosts and the local checkout on 2.x. It needs `tmux` and
+   network access to npmjs.org, and makes no model request.
 
    This is the last point at which a bad artifact is cheap to catch — the
    workflow publishes the bytes the gate produced, unchanged.

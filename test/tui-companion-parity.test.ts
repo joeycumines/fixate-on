@@ -154,7 +154,7 @@ describe('shared watchdog semantics (effective-or-visibly-failed)', () => {
 });
 
 describe('source-level parity grep-locks', () => {
-  const v1 = readFileSync(new URL('../src/tui.ts', import.meta.url), 'utf8');
+  const v1 = readFileSync(new URL('../src/tui-v1.ts', import.meta.url), 'utf8');
   const v2 = readFileSync(new URL('../src/tui-v2.ts', import.meta.url), 'utf8');
 
   test('no pre-emptive success-flavored action toasts survive in either companion', () => {

@@ -1,0 +1,4 @@
+[test]
+# A bare `bun test` must not discover copies of this suite under local-only
+# directories. The package scripts pass ./test/ paths explicitly as well.
+root = "test"

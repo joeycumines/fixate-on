@@ -48,6 +48,7 @@ import {
   type SessionClientCapabilities,
 } from './session-api.ts';
 import {createGoalOutputPublisher} from './plugin-v2-command-output.ts';
+import {registerStateRootRpc} from './state-root-rpc.ts';
 import {
   type RecentKickoffTextTracker,
   createRecentKickoffTextTracker,
@@ -817,6 +818,12 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
       );
       disposers.push(() => agentReg.dispose());
     }
+
+    // Announce the resolved state root only after all fallible transforms
+    // succeed so a rolled-back setup never advertises a dead instance.
+    disposers.push(
+      await registerStateRootRpc(ctx.rpc, hooks.runtime?.stateRoot),
+    );
   }
 
   // Teardown is registered above (disposeAll) and returned after successful setup.

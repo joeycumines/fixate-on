@@ -196,7 +196,7 @@ describe('the TUI module map is derived, not remembered', () => {
     // Everything above iterates over REAL imports and asks whether the row names
     // them; nothing asked whether everything the row names is a real import. So a
     // PHANTOM entry is invisible — and `docs/tui-integration.md`'s row for
-    // `src/tui.ts` had exactly that, naming `brake-format.ts` and
+    // `src/tui-v1.ts` had exactly that, naming `brake-format.ts` and
     // `status-label.ts` after the list row moved into `goalListRow` and neither
     // became a direct import again. Verified by inserting a fabricated dependency
     // into that row and watching this file stay green.

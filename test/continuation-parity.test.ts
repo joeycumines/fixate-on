@@ -883,7 +883,7 @@ describe('stable-state add (user2026-08-25): kickoff ignores PRE-DISPATCH assist
 describe('palette modal close (user2026-08-25)', () => {
   test('v1 Add/Edit/Checkpoint/Sequence/Focus handlers call dialog.clear() before dispatch', async () => {
     const src = await fs.promises.readFile(
-      new URL('../src/tui.ts', import.meta.url),
+      new URL('../src/tui-v1.ts', import.meta.url),
       'utf8',
     );
     // Every DialogPrompt onConfirm / DialogSelect onSelect that dispatches a

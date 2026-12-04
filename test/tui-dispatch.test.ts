@@ -20,7 +20,7 @@ import {describe, expect, test} from 'bun:test';
 import {mkdtemp} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import GoalTuiPluginDefault from '../src/tui.ts';
+import GoalTuiPluginDefault from '../src/tui-v1.ts';
 import {PRODUCT_DISPLAY_NAME} from '../src/tui-components.ts';
 
 // The TuiPlugin type requires 3 args (api, options, meta). Cast to a simpler

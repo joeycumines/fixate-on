@@ -12,6 +12,15 @@ function assert(cond: unknown, message: string): asserts cond {
   }
 }
 
+/**
+ * Whether a turn delivers a subagent's result to its parent. The envelope is
+ * `<subagent sessionID=` through 2.3.x and, measured on 2.4.3,
+ * `<background-result kind="subagent" sessionID=`.
+ */
+function isSubagentResult(lastUser: string): boolean {
+  return /<subagent sessionID=|<background-result kind="subagent" sessionID=/.test(lastUser);
+}
+
 function resolveOpencode2Bin(): string {
   const configured = process.env.E2E_OPENCODE2_BIN?.trim() || 'opencode2';
   const resolved = configured.includes('/') ? configured : Bun.which(configured);
@@ -427,7 +436,7 @@ async function runCase1SlashGoalAndSettlement(opencode2Bin: string): Promise<voi
     // not a turn caused by /goal status. Only a status-triggered turn fails.
     const statusTurns = logs
       .slice(reqCountBeforeStatus)
-      .filter(l => !l.lastUser.includes('<subagent sessionID='));
+      .filter(l => !isSubagentResult(l.lastUser));
     assert(statusTurns.length === 0, `/goal status must not trigger an LLM turn (found ${statusTurns.length})`);
 
     const ctxRes = await fetch(`${srv.baseUrl}/api/session/${sid}/context`, {headers: srv.headers});
@@ -444,8 +453,7 @@ async function runCase1SlashGoalAndSettlement(opencode2Bin: string): Promise<voi
     for (const l of agentLogs) {
       // A subagent result delivered back to the parent after settlement is a
       // legitimate turn without goal context: the goal is already terminal.
-      const isPostSettlementSubagentResult = l.lastUser.includes('<subagent sessionID=');
-      if (isPostSettlementSubagentResult) continue;
+      if (isSubagentResult(l.lastUser)) continue;
       assert(l.sysText.includes('<fixate_on'), `agent req#${l.seq} missing <fixate_on system prompt`);
     }
     assert(judgeLogs.length >= 1, `expected child-session judge request, got ${judgeLogs.length}`);
