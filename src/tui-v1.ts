@@ -28,7 +28,6 @@ import {
   type GoalTuiSnapshot,
 } from './tui-state.ts';
 import {PRODUCT_DISPLAY_NAME} from './tui-components.ts';
-import {readDiskGoalSnapshots} from './tui-disk-state.ts';
 import {createDiskRefreshLoop} from './tui-companion-refresh.ts';
 import {
   createDegradedModeDetector,
@@ -866,9 +865,7 @@ export const GoalTuiPlugin: TuiPlugin = async (
     },
   });
 
-  // A single authoritative read seeds both the store and the refresh loop's baseline.
-  // Awaiting this read prevents race conditions where pre-existing goals would be
-  // reported as newly created during startup.
+  // The refresh loop's first read seeds the store and its baseline together.
   //
   // The silent baseline suppresses transitional notifications, but active goals awaiting
   // user intervention are still summarized via a one-time initial briefing.
@@ -891,50 +888,18 @@ export const GoalTuiPlugin: TuiPlugin = async (
     log('info', 'TUI companion disposed.');
   });
 
-  try {
-    const read = await readDiskGoalSnapshots(
-      opts.directory,
-      undefined,
-      opts.stateRoot,
-    );
-    if (!disposed) {
-      for (const snap of read.snapshots) {
-        store.applyEvent({
-          kind: 'create',
-          sessionID: snap.sessionID,
-          goalId: snap.goalId,
-          snapshot: {...snap, origin: 'disk'},
-          timestamp: Date.now(),
-        });
-      }
-      log(
-        'info',
-        `Hydrated ${read.snapshots.length} goal(s) from persisted state.`,
-      );
-      // Only seed baseline if files were successfully read or the directory is missing;
-      // seeding from an unreadable state would cause false "create" events on the next tick.
-      if (read.filesRead > 0 || read.stateDirMissing) {
-        refreshLoop.seedBaseline(read.snapshots);
-      } else {
-        log(
-          'info',
-          'state file was unreadable at boot; deferring the baseline rather than assuming an empty workspace',
-        );
-      }
-      refreshLoop.start();
+  await refreshLoop.tick();
+  if (!disposed) {
+    const snapshots = refreshLoop.getSnapshots();
+    log('info', `Hydrated ${snapshots.length} goal(s) from persisted state.`);
+    // An unreadable initial scan leaves the baseline unset; polling retries it.
+    refreshLoop.start();
 
-      // Emit a one-time briefing for goals waiting on user action.
-      if (read.filesRead > 0) {
-        const briefing = summarizeGoalsNeedingYou(read.snapshots);
-        if (briefing) {
-          log('info', `Briefing: ${briefing.message}`);
-          coalescer.brief(BRIEFING_SESSION_KEY, briefing);
-        }
-      }
+    const briefing = summarizeGoalsNeedingYou(snapshots);
+    if (briefing) {
+      log('info', `Briefing: ${briefing.message}`);
+      coalescer.brief(BRIEFING_SESSION_KEY, briefing);
     }
-  } catch {
-    // Start loop even on initial read failure; subsequent polling will establish baseline.
-    if (!disposed) refreshLoop.start();
   }
 };
 

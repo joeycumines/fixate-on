@@ -136,7 +136,9 @@ registers the `fixate-on-state` RPC, whose `root` method returns
 location at startup, after `server.connected` and `plugin.updated`, and when the
 plugin announces a new registration with the RPC's `changed` event, which is how
 an edited `stateRoot` option arrives. A different answer moves the dashboard to
-the new root. The companion's own
+the new root. The old root's disk reader records which goals it supplied, so
+those goals leave the view even if a later live event updated their snapshots.
+Goals known only from live events remain. The companion's own
 `stateRoot` option overrides the answer. Without an answer the companion uses
 `FIXATE_ON_STATE_ROOT`, then the default. The path is the server's: a TUI on
 another machine cannot read it, and shows no persisted goals. Confirm the
@@ -333,15 +335,19 @@ windows is reported twice — once for each thing that actually happened.
 
 ### On load
 
-Hydration is silent about moments. A goal recovered from disk does not announce
-itself as newly started, because you did not start it — and the refresh loop
-refuses to take a baseline from a read that could see neither a state file nor a
-state directory, so a state file caught mid-write cannot turn every running goal
-into a fresh "Goal started". It is not silent about facts: after the companion's
-first authoritative read it emits at most one summary naming how many goals in
-the workspace are stopped and waiting on you, grouped by reason. Goals that
-resume on their own — `recovery`, `queued` — are excluded, because the boundary
-announcement already covers them.
+Both companions use one serialized disk reader for initial hydration and
+polling; the 2.x companion also uses it for on-demand refreshes. Concurrent
+refreshes await the same read. Its first readable pass populates the store and
+the comparison baseline together, without announcing recovered goals as newly
+created. A missing state directory establishes an empty baseline. When the
+directory exists but no state file can be read, the reader defers its baseline
+and retries, so a transient read failure cannot turn existing goals into fresh
+"Goal started" notifications.
+
+After initial hydration, the companion emits at most one summary naming how
+many goals in the workspace are stopped and waiting on you, grouped by reason.
+Goals that resume on their own — `recovery`, `queued` — are excluded, because
+the boundary announcement already covers them.
 
 A legacy `user intervention` pause (from an older plugin version whose message
 handling paused goals) is NOT self-resolving: nothing re-arms it any more, so it
@@ -365,8 +371,12 @@ is briefed like any other stop and requires `/goal resume`.
 - **Late subscribers hydrate** from the store's current state (no event
   replay needed), and on 1.x from the state file on disk.
 - **Snapshots are frozen** — the TUI render layer cannot mutate shared state.
-- **A disk refresh that races a write** is a read of a partially written file,
-  not a crash: the next tick re-reads.
+- **Concurrent store updates take precedence** — a disk read does not replay a
+  goal whose store entry changed or was removed while that read was in flight.
+- **Unreadable session files retain their previous snapshots** — a missing,
+  malformed or truncated file does not imply that its goals were cleared. The
+  next tick retries the read; a successfully read empty session removes its
+  goals.
 
 ### Display lag and the staleness floor
 
@@ -421,10 +431,10 @@ requires the lag documented with numbers rather than left implicit.
 | `src/tui-analytics.ts` | Cost per turn, burn rate, ETA projection (pure) | `accounting.ts`, `tui-components.ts`, `tui-state.ts` |
 | `src/tui-sound.ts` | Lifecycle event to attention-sound name (pure) | `state-machine.ts`, `tui-state.ts` |
 | `src/tui-disk-state.ts` | Enumerates and reads every session's persisted goal state | `fs-portable.ts` (the bounded, symlink-refusing read), `session-paths.ts` (the layout), `state-machine.ts`, `tui-state.ts` |
-| `src/tui-companion-refresh.ts` | Disk refresh loop shared by both companions | `tui-disk-state.ts`, `tui-state.ts` |
+| `src/tui-companion-refresh.ts` | Serialized hydration and polling, with disk snapshots retained for root ownership | `tui-disk-state.ts`, `tui-state.ts` |
 | `src/tui.ts` | Companion bundle entry for both hosts (`{id, tui, setup}`) | `tui-state.ts`, `tui-v1.ts`, `tui-v2.ts` |
-| `src/tui-v1.ts` | v1 TUI companion entrypoint | `tui-action-labels.ts`, `tui-companion-refresh.ts`, `tui-components.ts`, `tui-disk-state.ts`, `tui-sound.ts`, `tui-state.ts`, `tui-toast-policy.ts`, `tui-views.ts`, plus `@opencode-ai/plugin` and `@opencode-ai/plugin/tui` |
-| `src/tui-v2.ts` | v2 TUI companion entrypoint | `tui-action-labels.ts`, `tui-components.ts`, `tui-dashboard-route.tsx`, `tui-disk-state.ts`, `tui-state.ts`, `tui-v2-command-output.ts`, `tui-v2-events.ts`, `tui-v2-receipt-dialog.tsx`, `tui-v2-state-root.ts`, `tui-views.ts` |
+| `src/tui-v1.ts` | v1 TUI companion entrypoint | `tui-action-labels.ts`, `tui-companion-refresh.ts`, `tui-components.ts`, `tui-sound.ts`, `tui-state.ts`, `tui-toast-policy.ts`, `tui-views.ts`, plus `@opencode-ai/plugin` and `@opencode-ai/plugin/tui` |
+| `src/tui-v2.ts` | v2 TUI companion entrypoint | `tui-action-labels.ts`, `tui-components.ts`, `tui-dashboard-route.tsx`, `tui-state.ts`, `tui-v2-command-output.ts`, `tui-v2-events.ts`, `tui-v2-receipt-dialog.tsx`, `tui-v2-state-root.ts`, `tui-views.ts` |
 | `src/tui-v2-command-output.ts` | Passive native command receipts and notices | `plugin-v2-command-output.ts`, `tui-components.ts` |
 | `src/tui-v2-receipt-dialog.tsx` | Scrollable native command receipt viewer | `tui-dashboard-route.tsx`, `tui-components.ts`, host Solid/OpenTUI modules |
 | `src/tui-v2-events.ts` | v2 event-driven truth channels: disk-refresh loop, curated toasts, briefing, tool-metadata subscription | `state-machine.ts`, `tui-action-labels.ts`, `tui-companion-refresh.ts`, `tui-components.ts`, `tui-sound.ts`, `tui-state.ts`, `tui-toast-policy.ts`, `tui-v2-state-root.ts`, `state-root-rpc.ts` |

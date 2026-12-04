@@ -47,6 +47,8 @@ export interface V2EventContext {
 }
 
 export interface V2EventWiring {
+  /** Refreshes the current root and returns the workspace that was read. */
+  refresh: () => Promise<string | undefined>;
   dispose: () => void;
 }
 
@@ -55,10 +57,7 @@ export function wireV2Events(args: {
   store: TuiStateStore;
   stateRoots: StateRootResolver;
   resolveWorkspaceDir: () => Promise<string | undefined>;
-  ensureHydrated: () => Promise<void>;
   disarmWatchdogs: (sessionID: string) => void;
-  dashboardRouteDispose: (() => void) | null;
-  activeWatchdogs: Map<string, {timer: ReturnType<typeof setTimeout>}>;
   log: (level: string, message: string) => void;
 }): V2EventWiring {
   const {
@@ -66,10 +65,7 @@ export function wireV2Events(args: {
     store,
     stateRoots,
     resolveWorkspaceDir,
-    ensureHydrated,
     disarmWatchdogs,
-    dashboardRouteDispose,
-    activeWatchdogs,
     log,
   } = args;
 
@@ -99,7 +95,6 @@ export function wireV2Events(args: {
   //
   // We defer starting the disk loop until `resolveWorkspaceDir` succeeds because the workspace
   // path is synced asynchronously by the host; falling back to cwd risks reading foreign goals.
-  let diskLoop: ReturnType<typeof createDiskRefreshLoop> | null = null;
   let disposed = false;
 
   // Toast notifications alert the user to goal lifecycle transitions without requiring
@@ -134,85 +129,100 @@ export function wireV2Events(args: {
     coalescer.brief(BRIEFING_SESSION_KEY, briefing);
   };
 
-  let bound: {directory: string; root: string} | null = null;
-  let rebindRequested = false;
-  let rebindGeneration = 0;
+  type Binding = {
+    directory: string;
+    root: string;
+    loop: ReturnType<typeof createDiskRefreshLoop>;
+  };
+  let bound: Binding | undefined;
+  let binding: Promise<Binding | undefined> | null = null;
+  let generation = 0;
 
-  /** Polls one state root, replacing any loop that polled another. */
-  const bindLoop = (directory: string, root: string): void => {
-    diskLoop?.stop();
-    bound = {directory, root};
-    diskLoop = createDiskRefreshLoop({
-      directory,
-      stateRoot: root,
-      store,
-      intervalMs: 1000,
-      onEvent: event => {
+  /** Root discovery is shared by startup, palette refreshes, and host events. */
+  const resolveBinding = (): Promise<Binding | undefined> => {
+    if (binding) return binding;
+    const pending = (async (): Promise<Binding | undefined> => {
+      while (!disposed) {
+        const requested = generation;
+        const directory = await resolveWorkspaceDir();
         if (disposed) return;
-        // Audio cue matches the toast notification to maintain parity across hosts.
-        playSound(event.kind, event.snapshot?.status);
-        coalescer.accept(event, event.sessionID);
-      },
+        if (requested !== generation) continue;
+        if (!directory) return;
+        const root = await stateRoots.resolve(directory);
+        if (disposed) return;
+        // Invalidation cancels old resolver queries. Their fallback answers must
+        // never bind over the root requested by a newer host event.
+        if (requested !== generation) continue;
+        if (bound?.directory === directory && bound.root === root) return bound;
+
+        if (bound) {
+          bound.loop.stop();
+          // Root membership belongs to the reader, not snapshot.origin: live
+          // metadata replaces that field. Unrelated live-only goals stay.
+          for (const stale of bound.loop.getSnapshots()) {
+            store.applyEvent({
+              kind: 'remove',
+              sessionID: stale.sessionID,
+              goalId: stale.goalId,
+              timestamp: Date.now(),
+            });
+          }
+        }
+        const loop = createDiskRefreshLoop({
+          directory,
+          stateRoot: root,
+          store,
+          intervalMs: 1000,
+          onEvent: event => {
+            if (disposed) return;
+            playSound(event.kind, event.snapshot?.status);
+            coalescer.accept(event, event.sessionID);
+          },
+        });
+        bound = {directory, root, loop};
+        loop.start();
+        log(
+          'info',
+          `disk-refresh loop started (dir=${directory}, root=${root})`,
+        );
+        return bound;
+      }
+      return undefined;
+    })().finally(() => {
+      if (binding === pending) binding = null;
     });
-    diskLoop.start();
-    log('info', `disk-refresh loop started (dir=${directory}, root=${root})`);
+    binding = pending;
+    return pending;
   };
 
-  /**
-   * Re-asks the server plugin for its root after a reconnect or a plugin
-   * (re)registration. Goals read from a superseded root are dropped silently:
-   * they left this view, they were not cleared. Goals known only from live
-   * events belong to no root and stay.
-   */
+  const refresh = async (): Promise<string | undefined> => {
+    while (!disposed) {
+      const requested = generation;
+      const current = await resolveBinding();
+      if (disposed) return;
+      if (requested !== generation) continue;
+      if (!current) return;
+      await current.loop.tick();
+      if (disposed) return;
+      // A palette action waiting for hydration must follow a root changed while
+      // its disk read was pending, just as an event-triggered refresh does.
+      if (requested !== generation || current !== bound) continue;
+      return current.directory;
+    }
+    return undefined;
+  };
+
   const refreshStateRoot = async (): Promise<void> => {
     if (disposed) return;
-    if (!bound) {
-      rebindRequested = true;
-      stateRoots.invalidate();
-      return;
-    }
-    const {directory} = bound;
-    const generation = ++rebindGeneration;
+    generation++;
     stateRoots.invalidate();
-    const root = await stateRoots.resolve(directory);
-    if (disposed || generation !== rebindGeneration || root === bound.root)
-      return;
-    diskLoop?.stop();
-    diskLoop = null;
-    for (const stale of store.getAllSnapshots()) {
-      if (stale.origin !== 'disk') continue;
-      store.applyEvent({
-        kind: 'remove',
-        sessionID: stale.sessionID,
-        goalId: stale.goalId,
-        timestamp: Date.now(),
-      });
-    }
-    bindLoop(directory, root);
-    await ensureHydrated();
+    await refresh();
   };
 
   const startDiskLoop = async (): Promise<void> => {
-    if (diskLoop || disposed) return;
     for (let attempt = 0; attempt < 12; attempt++) {
       if (disposed) return;
-      const dir = await resolveWorkspaceDir();
-      if (dir) {
-        if (rebindRequested) {
-          rebindRequested = false;
-          stateRoots.invalidate();
-        }
-        let root = await stateRoots.resolve(dir);
-        while (!disposed && rebindRequested) {
-          rebindRequested = false;
-          stateRoots.invalidate();
-          root = await stateRoots.resolve(dir);
-        }
-        if (disposed) return;
-        bindLoop(dir, root);
-        // The disk loop's first tick establishes a silent baseline. Running an explicit
-        // hydration ensures the store has valid data before the initial briefing runs.
-        await ensureHydrated();
+      if (await refresh()) {
         briefIfNeeded();
         return;
       }
@@ -285,6 +295,7 @@ export function wireV2Events(args: {
   }
 
   return {
+    refresh,
     dispose: () => {
       disposed = true;
       stateRoots.dispose();
@@ -302,19 +313,8 @@ export function wireV2Events(args: {
           // Best-effort unsubscription
         }
       }
-      if (diskLoop) diskLoop.stop();
+      bound?.loop.stop();
       coalescer.stopAutoFlush();
-      for (const w of activeWatchdogs.values()) {
-        clearTimeout(w.timer);
-      }
-      activeWatchdogs.clear();
-      if (dashboardRouteDispose) {
-        try {
-          dashboardRouteDispose();
-        } catch {
-          // Best-effort cleanup
-        }
-      }
     },
   };
 }

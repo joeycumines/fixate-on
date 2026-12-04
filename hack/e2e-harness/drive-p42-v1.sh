@@ -402,63 +402,69 @@ echo "== E: sub-req 5 — a human message does not pause an active goal =="
 # Create a second goal, then send a human message while it's active. Since
 # d89a2e4 (#6) an ordinary message holds continuations with a wait decision and
 # never pauses the goal; only an explicit pause or a brake does.
-send "/goal hold steady for the pause-rearm measurement"
+HOLD_MARKER="p42-human-$(date +%s)-$$"
+HOLD_OBJECTIVE="hold steady for the human-message measurement [$HOLD_MARKER]"
+send "/goal $HOLD_OBJECTIVE"
+HOLD_TARGET=""
 for i in $(seq 1 20); do
   sleep 1
-  # All-sessions scan (see the E-stays-active note below): the newest state file can
-  # belong to a concurrent campaign, so match the distinctive objective.
-  python3 -c "
+  # The newest state file can belong to a concurrent campaign. Find this run's
+  # exact objective across all sessions, then retain its goal and owner IDs.
+  HOLD_TARGET=$(python3 - "$WORK/.opencode/goals" "$HOLD_OBJECTIVE" <<'PY'
 import json,glob,sys
-for f in glob.glob('$WORK/.opencode/goals/sessions/*/state.json'):
+for f in glob.glob(sys.argv[1] + '/sessions/*/state.json'):
     d=json.load(open(f))
-    if any('hold steady for the pause-rearm' in g.get('condition','') for g in d.get('goals',[])): sys.exit(0)
-sys.exit(1)" 2>/dev/null && break
+    for g in d.get('goals', []):
+        if g.get('condition') == sys.argv[2]:
+            print(g['goalId'], g['sessionID']); raise SystemExit
+PY
+)
+  [ -n "$HOLD_TARGET" ] && break
 done
+read -r HOLD_GOAL_ID HOLD_SESSION_ID <<< "$HOLD_TARGET"
+if [ -z "$HOLD_GOAL_ID" ] || [ -z "$HOLD_SESSION_ID" ]; then
+  echo "FAIL[E-target]: this run's hold-steady goal was not found"
+  exit 1
+fi
+echo "     hold-steady goal: $HOLD_GOAL_ID in $HOLD_SESSION_ID"
 
-HOLD_GOAL_ID=$(python3 -c "
-import json,glob
-for f in glob.glob('$WORK/.opencode/goals/sessions/*/state.json'):
-    d=json.load(open(f))
-    for g in d.get('goals',[]):
-        if 'hold steady for the pause-rearm' in g.get('condition',''):
-            print(g['goalId']); raise SystemExit
-" 2>/dev/null)
-echo "     hold-steady goal: ${HOLD_GOAL_ID:-(unknown)}"
+hold_goal_status() {
+  python3 - "$WORK/.opencode/goals/sessions/$HOLD_SESSION_ID/state.json" "$HOLD_GOAL_ID" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))
+for g in d.get('goals', []):
+    if g.get('goalId') == sys.argv[2]:
+        print(g.get('status', '?'), g.get('stopReason', '')); raise SystemExit
+for r in d.get('results', []):
+    if r.get('goalId') == sys.argv[2]:
+        print(r.get('state', '?'), r.get('reason', '')); raise SystemExit
+print('missing')
+PY
+}
 
-# Pause it first so we can measure re-arm from a known state.
-send "/goal pause"
+# Pause and resume the selected goal to start from a known active state.
+send "/goal pause $HOLD_GOAL_ID"
 wait_for_pane_text "Goal paused" 12 || true
 sleep 1
 cap p42-03-paused
 
 # Now resume it so it's active when we send the human message.
-send "/goal resume"
+send "/goal resume $HOLD_GOAL_ID"
 wait_for_pane_text "Goal resumed" 12 || true
 sleep 1
 
 # Send a human message — the goal must stay active.
-PAUSE_BEFORE_SECS=$(date +%s)
-send "hello, this is a human message for latency measurement"
+MESSAGE_BEFORE_SECS=$(date +%s)
+HUMAN_MESSAGE="hello, this is a human message for latency measurement [$HOLD_MARKER]"
+send "$HUMAN_MESSAGE"
 sleep 2
 cap p42-04-after-human-message
 
-# Sample the goal while the agent answers, across EVERY session's state file:
-# measured 2026-11-02 (run 06:53:36Z-f737492c) the p42 campaign's own session
-# file sat at a lower mtime than a concurrent campaign's, so the newest file is
-# not necessarily this one. One frame could land between two states, so sample.
+# Sample the selected goal while the agent answers. Its owning session was
+# resolved above, so another campaign's state cannot satisfy this assertion.
 SAMPLES=""
 for i in $(seq 1 10); do
-  SAMPLES+="$(python3 -c "
-import json,glob
-for f in glob.glob('$WORK/.opencode/goals/sessions/*/state.json'):
-    d=json.load(open(f))
-    for g in d.get('goals',[]):
-        if 'hold steady for the pause-rearm' in g.get('condition',''):
-            print(g.get('status','?'), g.get('stopReason','')); raise SystemExit
-    for r in d.get('results',[]):
-        if 'hold steady for the pause-rearm' in r.get('condition','') and r.get('state')=='cleared':
-            print('cleared', r.get('reason','')); raise SystemExit
-print('missing')" 2>/dev/null)"$'\n'
+  SAMPLES+="$(hold_goal_status)"$'\n'
   sleep 1
 done
 echo "     after human message: $(printf '%s' "$SAMPLES" | sort | uniq -c | tr '\n' ';')"
@@ -474,39 +480,38 @@ fi
 
 # The goal must also be active after the agent's answer. The window covers a
 # free-tier turn: MEASURED 2026-10-27 (run 04:09:38Z) one ran a whole 120s, so
-# 240s is the turn plus margin, and it still fails loudly.
-REARM_FOUND=""
+# 240s is the turn plus margin, and it still fails loudly. An active goal alone
+# says nothing about whether that answer has finished: correlate the unique
+# human message with a completed assistant reply in the host's own database.
+HOST_DB="$HERE/.isolated-v1-home/.local/share/opencode/opencode.db"
+REPLY_STATUS=1
+REPLY=""
 for i in $(seq 1 240); do
   sleep 1
-  # Same all-sessions read as E-stays-active above (run 06:53:36Z-f737492c): the
-  # newest-mtime file can belong to another concurrent campaign.
-  REARM_STATUS=$(python3 -c "
-import json,glob
-for f in glob.glob('$WORK/.opencode/goals/sessions/*/state.json'):
-    d=json.load(open(f))
-    for g in d.get('goals',[]):
-        if 'hold steady for the pause-rearm' in g.get('condition',''):
-            print(g.get('status','?'), g.get('stopReason','')); raise SystemExit
-    for r in d.get('results',[]):
-        if 'hold steady for the pause-rearm' in r.get('condition','') and r.get('state')=='cleared':
-            print('cleared', r.get('reason','')); raise SystemExit
-print('missing')" 2>/dev/null)
-  if echo "$REARM_STATUS" | grep -q "^active"; then
-    REARM_FOUND="$i"
-    break
-  fi
+  REPLY=$(bun "$HERE/read-v1-human-reply.ts" "$HOST_DB" "$HOLD_SESSION_ID" "$HUMAN_MESSAGE")
+  REPLY_STATUS=$?
+  [ "$REPLY_STATUS" -ne 1 ] && break
 done
 
-PAUSE_AFTER_SECS=$(date +%s)
-if [ -n "$REARM_FOUND" ]; then
-  LATENCY_SECS=$(( PAUSE_AFTER_SECS - PAUSE_BEFORE_SECS ))
-  echo "PASS[E-rearm]: goal re-armed after ${REARM_FOUND}s (~${LATENCY_SECS}s wall clock total including message send)"
+if [ "$REPLY_STATUS" -eq 0 ]; then
+  AFTER_REPLY_STATUS=$(hold_goal_status)
+  LATENCY_SECS=$(( $(date +%s) - MESSAGE_BEFORE_SECS ))
+  echo "     completed human reply: $REPLY (~${LATENCY_SECS}s since message send)"
+  if [[ "$AFTER_REPLY_STATUS" == active* ]]; then
+    echo "PASS[E-after-answer]: goal is active after the matching human reply completed"
+  else
+    echo "FAIL[E-after-answer]: goal status after the completed reply: $AFTER_REPLY_STATUS"
+    FAIL=1
+  fi
+elif [ "$REPLY_STATUS" -eq 1 ]; then
+  echo "FAIL[E-after-answer]: no completed reply to the human message within 240s"
+  FAIL=1
 else
-  echo "FAIL[E-rearm]: goal did not re-arm within 240s (status: $REARM_STATUS)"
+  echo "FAIL[E-after-answer]: could not read the host's reply evidence (exit $REPLY_STATUS)"
   FAIL=1
 fi
 
-cap p42-05-after-rearm
+cap p42-05-after-answer
 
 # Check multi-goal stall explanation on screen.
 # With two goals in session, the briefing should say "N goals need you" when
@@ -575,7 +580,7 @@ freeze_render p42-01-goal-created v1-p42-01-goal-created
 freeze_render p42-02-after-settlement v1-p42-02-after-settlement
 freeze_render p42-03-paused v1-p42-03-paused
 freeze_render p42-04-after-human-message v1-p42-04-after-human-message
-freeze_render p42-05-after-rearm v1-p42-05-after-rearm
+freeze_render p42-05-after-answer v1-p42-05-after-answer
 
 if [ "$FAIL" -eq 0 ]; then
   echo "P42 LIVE EVIDENCE: ALL CHECKS PASS"

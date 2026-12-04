@@ -434,6 +434,7 @@ function companionHost(directory: string, client: object, options = {}) {
         context as unknown as Parameters<typeof GoalTuiPluginV2.setup>[0],
       ),
     goals: async () => {
+      listed = [];
       await commands.find(c => c.id === 'fixate-on.focus')!.run();
       return listed;
     },
@@ -472,6 +473,72 @@ describe('2.x companion', () => {
     try {
       expect(await host.goals()).toEqual(['mine']);
       expect(calls).toEqual([]);
+    } finally {
+      dispose();
+    }
+  });
+
+  test('a root move removes disk-owned goals after live updates but keeps live-only goals', async () => {
+    const dir = workspace();
+    const before = createGoalState(SESSION, 'before');
+    const after = createGoalState(SESSION, 'after');
+    await writeSessionState(dir, SESSION, {version: 1, goals: [before]}, 'a');
+    await writeSessionState(dir, SESSION, {version: 1, goals: [after]}, 'b');
+    let root = 'a';
+    const {client} = rpcClient(async () => ({stateRoot: join(dir, root)}));
+    const host = companionHost(dir, client);
+    const dispose = await host.setup();
+    try {
+      expect(await host.goals()).toEqual(['before']);
+      const updated = {
+        ...before,
+        condition: 'updated on disk',
+        revision: before.revision + 1,
+      };
+      await writeSessionState(
+        dir,
+        SESSION,
+        {version: 1, goals: [updated]},
+        'a',
+      );
+      await waitFor(
+        async () => (await host.goals()).includes(updated.condition),
+        'the persisted update to reach the companion',
+      );
+      host.emit('session.tool.success', {
+        data: {
+          sessionID: SESSION,
+          tool: 'goal-command',
+          metadata: encodeGoalToolMetadata([
+            {
+              kind: 'transition',
+              sessionID: SESSION,
+              timestamp: Date.now(),
+              snapshot: serializeGoalForTui(updated),
+              transition: {
+                source: 'slash-command',
+                from: 'active',
+                to: 'active',
+                detail: 'edit',
+              },
+            },
+            {
+              kind: 'create',
+              sessionID: SESSION,
+              timestamp: Date.now(),
+              snapshot: liveSnapshot('live-only'),
+            },
+          ]),
+        },
+      });
+      expect(await host.goals()).toEqual(['updated on disk', 'live-only']);
+      root = 'b';
+      host.emit(GOAL_STATE_ROOT_CHANGED);
+      await waitFor(
+        async () => (await host.goals()).includes('after'),
+        'the replacement root to be hydrated',
+      );
+      expect((await host.goals()).sort()).toEqual(['after', 'live-only']);
     } finally {
       dispose();
     }
@@ -594,7 +661,7 @@ test('a loop stopped mid-read applies nothing from the root it left', async () =
   loop.stop();
   await inFlight;
   expect(events).toEqual([]);
-  expect(store.getAllSnapshots()).toEqual([]);
+  expect(store.getAllSnapshots().map(s => s.condition)).toEqual(['first']);
 });
 
 describe('receipt recovery location', () => {

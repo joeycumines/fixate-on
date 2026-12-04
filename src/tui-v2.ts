@@ -1,10 +1,9 @@
 /**
  * v2 TUI companion entrypoint.
  *
- * Exports the plugin object initialized by the opencode2 host: hydrate,
- * wire the keymap, register the route, subscribe, and dispose — in that order.
- * Subscribing before hydrating would cause pre-existing disk goals to be
- * falsely announced as newly added goals.
+ * Exports the plugin object initialized by the opencode2 host. A shared disk
+ * reader hydrates silently and handles refreshes while live metadata supplies
+ * tool results. The route and keymap consume that one store.
  */
 
 import {
@@ -13,7 +12,6 @@ import {
   type GoalTuiSnapshot,
 } from './tui-state.ts';
 import {PRODUCT_DISPLAY_NAME} from './tui-components.ts';
-import {hydrateStoreFromDisk} from './tui-disk-state.ts';
 import {
   dashboardFooterText,
   dashboardGoalActions,
@@ -398,40 +396,10 @@ export const GoalTuiPluginV2 = {
       }
     };
 
-    // Eagerly hydrate from disk to prevent initial views from displaying empty state.
-    const eagerHydrateDir =
-      opts.workspaceDirectory ?? context.location?.directory;
     const stateRoots = createStateRootResolver({
       explicit: opts.stateRoot,
       client: context.client,
     });
-
-    /**
-     * Hydrates the store from the directory's current state root. The read is
-     * staged so that a root superseded mid-read contributes nothing.
-     */
-    const hydrateFrom = async (directory: string): Promise<void> => {
-      const root = await stateRoots.resolve(directory);
-      if (stateRoots.isDisposed()) return;
-      const staged = createTuiStateStore();
-      await hydrateStoreFromDisk(staged, directory, undefined, root);
-      if (stateRoots.isDisposed()) return;
-      if ((await stateRoots.resolve(directory)) !== root) return;
-      if (stateRoots.isDisposed()) return;
-      for (const snapshot of staged.getAllSnapshots()) {
-        store.applyEvent({
-          kind: 'create',
-          sessionID: snapshot.sessionID,
-          goalId: snapshot.goalId,
-          snapshot,
-          timestamp: Date.now(),
-        });
-      }
-    };
-
-    const initialHydration: Promise<void> | null = eagerHydrateDir
-      ? hydrateFrom(eagerHydrateDir).catch(() => {})
-      : null;
 
     const lastHydration: {dir?: string; count: number; evidence?: string} = {
       count: 0,
@@ -501,10 +469,10 @@ export const GoalTuiPluginV2 = {
       let lastDir: string | undefined;
       let lastCount = -1;
       for (let attempt = 0; attempt < 8; attempt++) {
-        const dir = await resolveWorkspaceDir();
+        if (stateRoots.isDisposed()) return;
+        const dir = await events.refresh();
         lastDir = dir;
         if (dir) {
-          await hydrateFrom(dir).catch(() => {});
           lastCount = store.getAllSnapshots().length;
           if (lastCount > 0) {
             lastHydration.dir = dir;
@@ -863,8 +831,8 @@ export const GoalTuiPluginV2 = {
         return;
       }
       let goalId = resolveFocusedGoalId(store, sid);
-      if (goalId === null && initialHydration) {
-        await initialHydration;
+      if (goalId === null) {
+        await events.refresh();
         goalId = resolveFocusedGoalId(store, sid);
       }
       if (goalId === null) return;
@@ -882,8 +850,8 @@ export const GoalTuiPluginV2 = {
     ): Promise<void> => {
       const sid = dashboardSession();
       let goalId = sid === null ? null : resolveFocusedGoalId(store, sid);
-      if (sid !== null && goalId === null && initialHydration) {
-        await initialHydration;
+      if (sid !== null && goalId === null) {
+        await events.refresh();
         goalId = resolveFocusedGoalId(store, sid);
       }
       if (sid !== null && goalId === null) return;
@@ -1153,18 +1121,17 @@ export const GoalTuiPluginV2 = {
 
     log('info', 'TUI companion initialized (v2) — subscribing to goal events.');
 
-    // Wire up event listeners, disk watchers, and status sync handlers.
+    // Begin polling only after registration succeeds. Keymap callbacks run
+    // after setup and share this reader when they need an up-to-date target.
     const events = wireV2Events({
       context: context as unknown as V2EventContext,
       store,
       stateRoots,
       resolveWorkspaceDir,
-      ensureHydrated,
       disarmWatchdogs,
-      dashboardRouteDispose,
-      activeWatchdogs,
       log,
     });
+
     let disposeReceipt: (() => void) | undefined;
     const disposeOutput = wireGoalCommandOutput(context, text => {
       disposeReceipt = showGoalCommandReceipt(context, text);
@@ -1174,6 +1141,15 @@ export const GoalTuiPluginV2 = {
       disposeOutput();
       disposeReceipt?.();
       events.dispose();
+      for (const w of activeWatchdogs.values()) clearTimeout(w.timer);
+      activeWatchdogs.clear();
+      if (dashboardRouteDispose) {
+        try {
+          dashboardRouteDispose();
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
     };
   },
 };
