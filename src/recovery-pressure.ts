@@ -45,6 +45,32 @@ export interface RetractionNotice {
   timestamp?: number;
 }
 
+const MAX_PRESSURE_CLAIM_CHARS = 2000;
+const MAX_PRESSURE_LIST_ITEMS = 12;
+const MAX_PRESSURE_ITEM_CHARS = 800;
+
+function capPressureText(value: string, max: number): string {
+  if (value.length <= max) return value;
+  const suffix = '…';
+  let end = Math.max(0, max - suffix.length);
+  if (end > 0) {
+    const code = value.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return value.slice(0, end) + suffix;
+}
+
+function appendBoundedItems(lines: string[], items: string[]): void {
+  const shown = items.slice(0, MAX_PRESSURE_LIST_ITEMS);
+  for (const item of shown) {
+    lines.push(`  * ${capPressureText(item, MAX_PRESSURE_ITEM_CHARS)}`);
+  }
+  const omitted = items.length - shown.length;
+  if (omitted > 0) {
+    lines.push(`  * … (+${omitted} more item${omitted === 1 ? '' : 's'})`);
+  }
+}
+
 /**
  * Determines the pressure ladder rung based on the recovery turn progression.
  */
@@ -92,20 +118,18 @@ export function buildPressureMessage(opts: PressureMessageOptions): string {
   );
 
   lines.push('', '### Cited Evidence Record:');
-  if (hasClaim) {
-    lines.push(`- Asserted claim text: "${citation.claimText}"`);
+  if (hasClaim && citation.claimText) {
+    lines.push(
+      `- Asserted claim text: "${capPressureText(citation.claimText, MAX_PRESSURE_CLAIM_CHARS)}"`,
+    );
   }
   if (hasOutstanding) {
     lines.push('- Unsatisfied requirements / gates:');
-    for (const item of citation.outstanding) {
-      lines.push(`  * ${item}`);
-    }
+    appendBoundedItems(lines, citation.outstanding);
   }
   if (hasEvidence) {
     lines.push('- Verifier / check failure evidence:');
-    for (const item of citation.evidence) {
-      lines.push(`  * ${item}`);
-    }
+    appendBoundedItems(lines, citation.evidence);
   }
   if (hasStall) {
     lines.push(`- Stalled turns without progress: ${citation.stalledTurns}`);

@@ -358,6 +358,11 @@ export interface GoalState {
    */
   lastNoToolCallMessageID?: string;
   /**
+   * Assistant message ID already evaluated by warm-cache idle triage (or marked
+   * pre-resume on activation), preventing duplicate triage and post-resume loops.
+   */
+  lastTriagedAssistantMessageID?: string;
+  /**
    * Baseline snapshot captured when the workspace cwd was first identified,
    * used to isolate file modifications made specifically by this goal.
    */

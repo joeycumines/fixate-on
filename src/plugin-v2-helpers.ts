@@ -633,10 +633,18 @@ export function normalizeV2Messages(messages: unknown[]): unknown[] {
   return messages.map(normalizeV2Message);
 }
 
+const BLOCKING_BACKGROUND_KINDS = new Set([
+  'subagent',
+  'image',
+  'video',
+  'codemode',
+]);
+
 /**
- * Stable identities for the subagent/image jobs that block an idle turn. The
- * childSessionID (when present) distinguishes concurrent jobs; using these keys
- * lets a later idle establish that the same job set has cleared.
+ * Stable identities for background jobs (`subagent`, `image`, `video`,
+ * `codemode`) that block an idle turn. Per-job identifiers (`childSessionID`,
+ * `jobID`, `id`, `path`) distinguish concurrent jobs; using these keys lets a
+ * later idle establish that the same job set has cleared.
  */
 export function blockingBackgroundJobKeys(
   background: unknown,
@@ -651,22 +659,36 @@ export function blockingBackgroundJobKeys(
       sessionID?: unknown;
       status?: unknown;
       childSessionID?: unknown;
+      jobID?: unknown;
+      id?: unknown;
+      path?: unknown;
     };
-    if (item.kind !== 'subagent' && item.kind !== 'image') continue;
+    if (
+      typeof item.kind !== 'string' ||
+      !BLOCKING_BACKGROUND_KINDS.has(item.kind)
+    )
+      continue;
     if (item.sessionID !== undefined && item.sessionID !== sessionID) continue;
     if (item.status !== undefined && item.status !== 'running') continue;
     const identity =
       typeof item.childSessionID === 'string' && item.childSessionID.length > 0
         ? item.childSessionID
-        : sessionID;
-    keys.push(`${String(item.kind)}:${identity}`);
+        : typeof item.jobID === 'string' && item.jobID.length > 0
+          ? item.jobID
+          : typeof item.id === 'string' && item.id.length > 0
+            ? item.id
+            : typeof item.path === 'string' && item.path.length > 0
+              ? item.path
+              : sessionID;
+    keys.push(`${item.kind}:${identity}`);
   }
   return keys;
 }
 
 /**
- * Returns true if `experimental.idle` reports any running subagent or image
- * background job scoped to `sessionID`. Shell background jobs do not block idle.
+ * Returns true if `experimental.idle` reports any running non-shell background
+ * job (`subagent`, `image`, `video`, `codemode`) scoped to `sessionID`.
+ * Shell background jobs do not block idle.
  */
 export function hasBlockingBackgroundJobs(
   background: unknown,

@@ -24,7 +24,11 @@ export async function executeContinuation(
   session: SessionContext,
   machine: GoalStateMachine,
   deps: HookDeps,
-  opts: {repetitionWarning?: boolean; inheritedAgent?: string},
+  opts: {
+    repetitionWarning?: boolean;
+    inheritedAgent?: string;
+    triageNextStep?: string;
+  },
 ): Promise<void> {
   const goal = machine.snapshot();
   if (goal.status !== 'active' && !goal.finalizing) return;
@@ -117,6 +121,7 @@ export async function executeContinuation(
         g => {
           preparedField(g, 'turnCount', g.turnCount + 1);
           preparedField(g, 'lastContinueAt', Date.now());
+          preparedField(g, 'attestationRetryAt', 0);
           if (!g.blockedAssertedThisTurn) preparedField(g, 'blockedTurns', 0);
           preparedField(g, 'blockedAssertedThisTurn', false);
           if (!decision.budgetWrapup && !decision.budgetLimit)
@@ -157,6 +162,7 @@ export async function executeContinuation(
       budgetLimit: decision.budgetLimit,
       budgetWrapup: decision.budgetWrapup,
       repetitionWarning: opts.repetitionWarning,
+      triageNextStep: opts.triageNextStep,
       warnTurnsRemaining: deps.warnTurnsRemaining,
       warnDurationMsRemaining: deps.warnDurationMsRemaining,
       warnTokensRemaining: deps.warnTokensRemaining,

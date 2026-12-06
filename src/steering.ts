@@ -225,6 +225,7 @@ export function buildContinueMessage(
     warnTurnsRemaining?: number;
     warnDurationMsRemaining?: number;
     warnTokensRemaining?: number;
+    triageNextStep?: string;
     cwd?: string;
   } = {},
 ): string {
@@ -262,6 +263,10 @@ export function buildContinueMessage(
   }
   if (continuationSteering) {
     lines.push(continuationSteering, '');
+  }
+
+  if (opts.triageNextStep && !budgetLimit) {
+    lines.push(`Next step hint: ${escapeGoalText(opts.triageNextStep)}`, '');
   }
 
   // Repetition or zero-tool turn warning for smaller models
@@ -379,17 +384,8 @@ export function goalPromptCloseTag(): string {
 export function buildSystemBlock(
   goal: GoalState,
   commandName: string,
-  verifierAvailability: VerifierAvailability | boolean = 'configured',
+  verifierAvailability: VerifierAvailability = 'configured',
 ): string {
-  // Support boolean parameter for compatibility while enforcing explicit runtime states:
-  // true = "configured", false = "unavailable".
-  const availability: VerifierAvailability =
-    typeof verifierAvailability === 'boolean'
-      ? verifierAvailability
-        ? 'configured'
-        : 'unavailable'
-      : verifierAvailability;
-
   if (goal.finalizing) {
     return [
       goalPromptTag(goal.goalId),
@@ -413,7 +409,7 @@ export function buildSystemBlock(
   }
 
   const verifierLine =
-    availability === 'configured'
+    verifierAvailability === 'configured'
       ? 'A judge will independently check completion before the goal is archived — run your own checks (tests, builds, diffs) with your own tools and cite the evidence; the judge attests the claim. Focus on the work.'
       : 'No judge is currently available for this goal. Your own check is not an independent verification result; if you are uncertain, keep working rather than claiming complete.';
 

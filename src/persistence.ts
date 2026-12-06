@@ -157,6 +157,7 @@ export interface SerializedGoal {
   lastCountedProgressMessageID?: string;
   stalledTurnCounted?: boolean;
   lastNoToolCallMessageID?: string;
+  lastTriagedAssistantMessageID?: string;
   baseline?: RunBaseline | null;
   lastContinueAt: number;
   lastProgressAt: number;
@@ -538,6 +539,10 @@ export function deserializeGoal(raw: unknown): GoalState {
       source.lastNoToolCallMessageID,
       MAX_GOAL_META_LENGTH,
     ),
+    lastTriagedAssistantMessageID: capString(
+      source.lastTriagedAssistantMessageID,
+      MAX_GOAL_META_LENGTH,
+    ),
     baseline: normalizeBaseline(source.baseline),
     lastContinueAt: toNonNegativeInteger(source.lastContinueAt),
     lastProgressAt: toNonNegativeInteger(source.lastProgressAt),
@@ -865,7 +870,9 @@ export function normalizeClaimRecord(raw: unknown): ClaimRecord | null {
           : undefined,
       verdict: migrateCheckVerdict(check.verdict),
       evidence: Array.isArray(check.evidence)
-        ? check.evidence.map(e => capString(e, MAX_GOAL_OBJECTIVE_LENGTH))
+        ? check.evidence
+            .slice(0, 64)
+            .map(e => capString(e, MAX_GOAL_OBJECTIVE_LENGTH))
         : undefined,
       timestamp: toNonNegativeInteger(check.timestamp),
     },

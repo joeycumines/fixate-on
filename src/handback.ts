@@ -202,6 +202,16 @@ export function parseDiffStat(statText: string): {
   return {files, insertions, deletions};
 }
 
+/** Excludes fixate-on's persisted goal state files from workspace diffs. */
+function isInternalGoalStatePath(path: string): boolean {
+  const normalized = path.replace(/\\/g, '/').replace(/^\.\//, '');
+  return (
+    normalized === '.opencode/goals' ||
+    normalized.startsWith('.opencode/goals/') ||
+    normalized.includes('/.opencode/goals/')
+  );
+}
+
 /**
  * Capture the state of the workspace at the moment a goal starts.
  *
@@ -231,7 +241,7 @@ export async function captureRunBaseline(
       .trim()
       .split('\n')
       .map(l => l.trim())
-      .filter(Boolean)) {
+      .filter(p => Boolean(p) && !isInternalGoalStatePath(p))) {
       const hashed = await runGit(['hash-object', '--', path], cwd);
       if (hashed.ok) untracked.push({path, hash: hashed.stdout.trim()});
     }
@@ -263,7 +273,7 @@ async function scopeToRun(
   if (!statRes.ok && !patchRes.ok) return null;
 
   const parsed = parseDiffStat(statRes.stdout);
-  const files = [...parsed.files];
+  const files = parsed.files.filter(f => !isInternalGoalStatePath(f));
 
   // Filter untracked files: exclude pre-existing files whose content matches the baseline hash.
   const baselineHashes = new Map(
@@ -273,6 +283,7 @@ async function scopeToRun(
     ]),
   );
   for (const path of allFiles) {
+    if (isInternalGoalStatePath(path)) continue;
     if (baselineHashes.has(path)) {
       const hashed = await runGit(['hash-object', '--', path], cwd);
       if (hashed.ok && hashed.stdout.trim() === baselineHashes.get(path))
@@ -314,7 +325,11 @@ async function scopeToRun(
       cwd,
     );
     const body = rendered.stdout.trim();
-    if (body) keptPatch.push(body);
+    if (body) {
+      keptPatch.push(body);
+      const added = countAddedLines(body);
+      statLines.push(` ${path} | ${added} +`);
+    }
   }
 
   return {
@@ -346,7 +361,7 @@ export async function generateReviewableDiff(
           .trim()
           .split('\n')
           .map(f => f.trim())
-          .filter(f => f.length > 0)
+          .filter(f => f.length > 0 && !isInternalGoalStatePath(f))
       : [];
 
   // Attempt baseline-scoped diffing first; fall back to entire worktree diff if no baseline exists.
@@ -389,7 +404,7 @@ export async function generateReviewableDiff(
       .trim()
       .split('\n')
       .map(f => f.trim())
-      .filter(f => f.length > 0);
+      .filter(f => f.length > 0 && !isInternalGoalStatePath(f));
     for (const uFile of untrackedFiles) {
       if (!allFiles.includes(uFile)) {
         allFiles.push(uFile);

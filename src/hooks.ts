@@ -206,6 +206,7 @@ export function createHooks(deps: HookDeps): PluginHooks {
         // this process lifetime, preventing resumption of un-opened persisted sessions.
         if (!deps.runtime?.liveSessions.has(sessionID)) continue;
         if (deps.runtime?.promptInFlightSessions.has(sessionID)) continue;
+        if (deps.runtime?.activeContinues.has(sessionID)) continue;
         if (
           deps.runtime?.canDriveSession &&
           !deps.runtime.canDriveSession(sessionID)
@@ -247,12 +248,29 @@ export function createHooks(deps: HookDeps): PluginHooks {
           deps.runtime?.backgroundBlockedUntil.set(sessionID, nextRecheckAt);
           continue;
         }
-        const lastReal = lastAuthenticIdleAt.get(sessionID);
-        if (lastReal !== undefined && Date.now() - lastReal < IDLE_GRACE_MS)
-          continue;
         const session = getSessionContext(sessionID);
         if (!session) continue;
         const machines = sessionMachines(session);
+        const now = Date.now();
+        const retryTimes = machines
+          .map(m => m.snapshot())
+          .filter(
+            g =>
+              (g.status === 'active' || g.finalizing) &&
+              typeof g.attestationRetryAt === 'number' &&
+              g.attestationRetryAt > 0,
+          )
+          .map(g => g.attestationRetryAt!);
+        const retryDue = retryTimes.some(t => t <= now);
+        // Honor active attestation backoff instead of retrying early.
+        if (retryTimes.length > 0 && !retryDue) continue;
+        const lastReal = lastAuthenticIdleAt.get(sessionID);
+        if (
+          !retryDue &&
+          lastReal !== undefined &&
+          now - lastReal < IDLE_GRACE_MS
+        )
+          continue;
         const recoveryPendingHere =
           deps.runtime?.recoveryPendingSessions.has(sessionID) ?? false;
         const runnable = machines.some(m => {
@@ -305,8 +323,18 @@ export function createHooks(deps: HookDeps): PluginHooks {
         if (!Array.isArray(messages) || messages.length === 0) continue;
 
         // Host versions return session.messages() in differing orders (v2 is desc,
-        // older v1 is asc). Select by timestamp rather than array index.
-        const newest = findNewestMessage(messages) as {
+        // older v1 is asc), and v2 appends non-conversational lifecycle rows
+        // (such as `{role: "idle"}`) after the assistant turn. Filter to
+        // conversational turns before selecting the newest message so a trailing
+        // `idle` row never hides the settled assistant reply (while a trailing
+        // `user` message still holds polling until the assistant answers).
+        const conversational = messages.filter(m => {
+          const r =
+            (m as {info?: {role?: string}; role?: string} | null)?.info?.role ??
+            (m as {role?: string} | null)?.role;
+          return r === 'user' || r === 'assistant' || r === 'agent';
+        });
+        const newest = findNewestMessage(conversational) as {
           info?: {role?: string};
           role?: string;
         } | null;
@@ -316,16 +344,17 @@ export function createHooks(deps: HookDeps): PluginHooks {
 
         // Settled-turn gate: ensure the newest turn has completed before synthesizing
         // idle, provided the host supports completion metadata.
-        if (hostReportsCompletion(messages) && !messageIsSettled(newest))
+        if (hostReportsCompletion(conversational) && !messageIsSettled(newest))
           continue;
         const messageID = getMessageID(newest);
         if (!messageID) continue;
-        const key = `${messageID}:${outputTokensForMessage(newest) ?? 0}`;
-        const prev = quietSince.get(sessionID);
-        const now = Date.now();
-        const verdict = evaluateQuietWindow(prev, now, key, QUIET_MS);
-        quietSince.set(sessionID, verdict.next);
-        if (!verdict.fire) continue;
+        if (!retryDue) {
+          const key = `${messageID}:${outputTokensForMessage(newest) ?? 0}`;
+          const prev = quietSince.get(sessionID);
+          const verdict = evaluateQuietWindow(prev, Date.now(), key, QUIET_MS);
+          quietSince.set(sessionID, verdict.next);
+          if (!verdict.fire) continue;
+        }
 
         deps.runtime?.liveSessions.add(sessionID);
         await hooksObject.event!({

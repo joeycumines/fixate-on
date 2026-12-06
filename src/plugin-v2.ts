@@ -339,10 +339,44 @@ export function createV2ClientShim(
     return normalized.slice(start);
   };
   const messages: V2SessionOp = input => readMessages(input);
+  const generate: V2SessionOp | undefined =
+    typeof session.generate === 'function'
+      ? async input => {
+          const sessionID = extractV2SessionIDArg(input);
+          const body =
+            input.body &&
+            typeof input.body === 'object' &&
+            !Array.isArray(input.body)
+              ? (input.body as Record<string, unknown>)
+              : undefined;
+          const prompt = input.prompt ?? body?.prompt;
+          return session.generate({
+            ...(sessionID ? {sessionID} : {}),
+            ...(prompt !== undefined ? {prompt} : {}),
+          });
+        }
+      : undefined;
+
+  const agentHasExplicitModel = (model: unknown): boolean => {
+    if (!model) return false;
+    if (typeof model === 'string') return model.trim().length > 0;
+    if (typeof model === 'object' && !Array.isArray(model)) {
+      const m = model as {providerID?: unknown; id?: unknown};
+      return (
+        typeof m.providerID === 'string' &&
+        m.providerID.trim().length > 0 &&
+        typeof m.id === 'string' &&
+        m.id.trim().length > 0
+      );
+    }
+    return false;
+  };
+  const cachedAgentHasModel = new Map<string, boolean>();
 
   return {
     sessionCapabilities: {
       deleteSession: typeof session.remove === 'function',
+      detachedVerifierSession: typeof session.remove === 'function',
       promptAbortSignal: true,
       promptAdmissionHook: true,
       promptAsyncActiveGuard: true,
@@ -358,12 +392,32 @@ export function createV2ClientShim(
         const info = unwrapV2Data(await ctx.agent.get({agentID: agent})) as {
           id?: unknown;
           permissions?: unknown;
+          model?: unknown;
         } | null;
         if (info?.id !== agent || !Array.isArray(info.permissions))
           throw new Error(
             `Resolved permission policy for agent ${agent} is unavailable.`,
           );
+        cachedAgentHasModel.set(agent, agentHasExplicitModel(info.model));
         return info.permissions;
+      },
+      hasExplicitAgentModel: async agent => {
+        if (cachedAgentHasModel.has(agent)) {
+          return cachedAgentHasModel.get(agent)!;
+        }
+        if (typeof ctx.agent?.get !== 'function') return false;
+        try {
+          const info = unwrapV2Data(await ctx.agent.get({agentID: agent})) as {
+            id?: unknown;
+            model?: unknown;
+          } | null;
+          if (!info || info.id !== agent) return false;
+          const explicit = agentHasExplicitModel(info.model);
+          cachedAgentHasModel.set(agent, explicit);
+          return explicit;
+        } catch {
+          return false;
+        }
       },
     },
     session: {
@@ -375,6 +429,7 @@ export function createV2ClientShim(
       delete: remove,
       update,
       messages,
+      ...(generate ? {generate} : {}),
     },
   };
 }
@@ -563,6 +618,35 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
     });
     disposers.push(kickoffAdmission.dispose);
     // Bridge 1: session.hook("context") -> chat.params + system.transform
+    // Also mirror system.transform onto session.hook("generate") for
+    // history-bearing requests so warm-cache `session.generate` calls share
+    // an identical system prompt prefix with primary turns (preserving KV cache).
+    const applyGoalSystemTransform = async (
+      input: {sessionID?: string; system?: unknown[]},
+      sessionID: string,
+    ): Promise<void> => {
+      try {
+        const nativeSystem = Array.isArray(input.system)
+          ? input.system.slice()
+          : [];
+        const systemOutput = {
+          system: nativeSystem.map(extractSystemPartText),
+        };
+        await hooks['experimental.chat.system.transform']?.(
+          {sessionID},
+          systemOutput,
+        );
+        if (Array.isArray(systemOutput.system)) {
+          input.system = reconcileSystemParts(
+            nativeSystem,
+            systemOutput.system,
+          );
+        }
+      } catch {
+        /* best-effort system prompt injection */
+      }
+    };
+
     if (typeof ctx.session?.hook === 'function') {
       try {
         const reg = await ctx.session.hook('context', async input => {
@@ -587,31 +671,28 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
             /* best-effort diagnostics */
           }
 
-          // Apply system transformations through v1 hooks and reconcile back onto native SystemPart objects.
-          try {
-            const nativeSystem = Array.isArray(input.system)
-              ? input.system.slice()
-              : [];
-            const systemOutput = {
-              system: nativeSystem.map(extractSystemPartText),
-            };
-            await hooks['experimental.chat.system.transform']?.(
-              {sessionID},
-              systemOutput,
-            );
-            if (Array.isArray(systemOutput.system)) {
-              input.system = reconcileSystemParts(
-                nativeSystem,
-                systemOutput.system,
-              );
-            }
-          } catch {
-            /* best-effort system prompt injection */
-          }
+          await applyGoalSystemTransform(input, sessionID);
         });
         disposers.push(() => reg.dispose());
       } catch {
         /* context hook unavailable; fallback to event subscription */
+      }
+
+      // Bridge 1a: session.hook("generate") -> system.transform for warm-cache parity
+      try {
+        const reg = await ctx.session.hook('generate', async input => {
+          if (!input?.sessionID) return;
+          const messages = Array.isArray(input.messages) ? input.messages : [];
+          const nativeSystem = Array.isArray(input.system) ? input.system : [];
+          // Skip standalone `history: false` helper calls (single user message
+          // or empty base system) so only history-bearing session.generate calls
+          // mirror the primary turn's <fixate_on> system prompt prefix.
+          if (messages.length <= 1 || nativeSystem.length === 0) return;
+          await applyGoalSystemTransform(input, input.sessionID);
+        });
+        disposers.push(() => reg.dispose());
+      } catch {
+        /* generate hook unavailable on older hosts */
       }
 
       // Bridge 1b: session.hook("compaction") -> experimental.session.compacting

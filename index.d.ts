@@ -37,8 +37,7 @@ export interface UsageSnapshot {
 // a structural approximation of it does not work: a function parameter is
 // contravariant, so a hand-written approximation that omits a required field of
 // GoalTuiEvent makes the only correct implementation fail to compile. These
-// mirror src/tui-state.ts, which imports them from src/state-machine.ts; the
-// shapes are pinned by test/published-docs-accuracy.test.ts.
+// mirror src/tui-state.ts, which imports them from src/state-machine.ts.
 /** Goal lifecycle status, as the TUI sees it. */
 export type GoalStatus =
   'active' | 'paused' | 'blocked' | 'budgetLimited' | 'finalizing' | 'complete';
@@ -502,12 +501,12 @@ export interface GoalsPluginOptions {
    * reset by a resume or by a turn that is not blocked.
    * @default 3 */
   maxBlockedTurns?: number;
-  /** Enable advisory phrase triage for premature-exit language. When
-   * true, the agent's final message is scanned for unfinished-work,
-   * deferral, permission-seeking, and session-length signals. A match
-   * adds the triage reason to the recovery prompt but CANNOT block a
-   * verifier-OK COMPLETE. The triage is advisory and abstaining (:
-   * patterns.md:340-371, adoption step 9 of 9).
+  /** Enable advisory phrase triage for premature-exit language and warm-cache
+   * natural-stop triage on OpenCode 2.x. When true, the agent's final message
+   * is scanned for unfinished-work, deferral, permission-seeking, and
+   * session-length signals (adding the reason to recovery prompts without
+   * overriding a verifier `COMPLETE`), and on 2.x idle natural stops can route
+   * completion or blocker claims to the configured verifier.
    * @default true */
   languageTriage?: boolean;
   /** Supply a custom completion judge instead of the built-in

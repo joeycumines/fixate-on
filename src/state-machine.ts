@@ -28,15 +28,30 @@ import {
   type TransitionSource,
 } from './goal-types.ts';
 
-// History and notice caps are machine-internal bounds enforced by the class.
+// History, notice, and claim caps are machine-internal bounds enforced by the class.
 const MAX_HISTORY_ENTRIES = 100;
 const MAX_PENDING_NOTICES = 10;
 const MAX_MESSAGE_IDS = 1000;
+const MAX_CLAIMS_ENTRIES = 100;
+const MAX_CLAIM_EVIDENCE_ITEMS = 64;
+const MAX_CLAIM_TEXT_LENGTH = 4000;
+const MAX_CLAIM_TARGET_LENGTH = 2000;
 const USAGE_LIMITS = {
   history: MAX_HISTORY_ENTRIES,
   notices: MAX_PENDING_NOTICES,
   messages: MAX_MESSAGE_IDS,
 };
+
+function capBoundedText(value: string, max: number): string {
+  if (value.length <= max) return value;
+  const suffix = '…';
+  let end = Math.max(0, max - suffix.length);
+  if (end > 0) {
+    const code = value.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return value.slice(0, end) + suffix;
+}
 
 export {
   TERMINAL_STATUSES,
@@ -285,6 +300,13 @@ export class GoalStateMachine {
         this.goal.lastCountedProgressMessageID = '';
         this.goal.stalledTurnCounted = false;
         this.goal.lastNoToolCallMessageID = '';
+        // Mark any pre-resume assistant reply as already triaged so resuming
+        // after pause/blocked/restart never re-triages a stale reply until a
+        // new assistant turn arrives.
+        if (this.goal.lastAssistantMessageID) {
+          this.goal.lastTriagedAssistantMessageID =
+            this.goal.lastAssistantMessageID;
+        }
         this.goal.promptFailures = 0;
         this.goal.budgetWrapupSent = false;
         // A fresh resume starts a fresh recovery budget and blocked streak.
@@ -646,18 +668,30 @@ export class GoalStateMachine {
       timestamp: claim.timestamp ?? Date.now(),
       actor: claim.actor,
       claimedStatus: claim.claimedStatus,
-      claimText: claim.claimText,
+      claimText: capBoundedText(claim.claimText, MAX_CLAIM_TEXT_LENGTH),
       check: {
         ...claim.check,
-        evidence: claim.check.evidence ? [...claim.check.evidence] : undefined,
+        target:
+          claim.check.target !== undefined
+            ? capBoundedText(claim.check.target, MAX_CLAIM_TARGET_LENGTH)
+            : undefined,
+        evidence: claim.check.evidence
+          ? claim.check.evidence
+              .slice(0, MAX_CLAIM_EVIDENCE_ITEMS)
+              .map(e => capBoundedText(e, MAX_CLAIM_TEXT_LENGTH))
+          : undefined,
       },
       outcome: {
         ...claim.outcome,
+        detail: capBoundedText(claim.outcome.detail, MAX_CLAIM_TEXT_LENGTH),
       },
     };
     return this.mutate(
       g => {
         g.claims.push(record);
+        if (g.claims.length > MAX_CLAIMS_ENTRIES) {
+          g.claims.splice(0, g.claims.length - MAX_CLAIMS_ENTRIES);
+        }
         g.lastClaim = record;
       },
       // Prefix is load-bearing: isSignalHistoryEntry matches on it for UI rendering.

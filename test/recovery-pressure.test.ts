@@ -245,4 +245,25 @@ describe('recovery pressure ladder: evidence-cited rungs and retraction notices'
       'recovery exhausted (12/12): 3 unit tests still failing',
     );
   });
+
+  it('bounds oversized claimText, outstanding, and evidence citations so prompts stay tractable', () => {
+    const hugeItems = Array.from(
+      {length: 100},
+      (_, i) => `item-${i}-${'x'.repeat(5_000)}`,
+    );
+    const msg = buildPressureMessage({
+      goalId: 'goal-huge',
+      candidate: 'cand-1',
+      recoveryTurns: 1,
+      maxRecoveryTurns: 12,
+      citation: {
+        claimText: 'c'.repeat(10_000),
+        outstanding: hugeItems,
+        evidence: hugeItems,
+      },
+    });
+    expect(msg.length).toBeLessThan(40_000);
+    expect(msg).toContain('more item');
+    expect(msg).toContain('item-0-');
+  });
 });

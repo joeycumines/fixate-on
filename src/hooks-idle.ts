@@ -380,13 +380,34 @@ export async function processIdleEvent(
           messageID: human.id,
           explicitStop: false,
         });
+        let clearedRetry = false;
         for (const target of session.listMachines?.() ?? [machine]) {
-          if (target.snapshot().status === 'complete') continue;
+          const snap = target.snapshot();
+          if (snap.status === 'complete') continue;
           target.interruptWork();
-          if (session.getPendingIntent(target.snapshot().goalId))
+          if (session.getPendingIntent(snap.goalId))
             clearedPendingIntent = true;
-          session.setPendingIntent(target.snapshot().goalId, null);
+          session.setPendingIntent(snap.goalId, null);
+          if (
+            (snap.status === 'active' || snap.finalizing) &&
+            (snap.attestationRetryAt ?? 0) > 0
+          ) {
+            const res = await target.mutate(
+              g => {
+                g.attestationRetryAt = 0;
+              },
+              {
+                source: 'chat-message',
+                detail:
+                  'Cleared pending attestation retry on transcript-detected human steering',
+                skipRevision: true,
+                skipPersist: true,
+              },
+            );
+            if (res.ok) clearedRetry = true;
+          }
         }
+        if (clearedRetry) clearedPendingIntent = true;
         // This idle discovered the boundary synchronously. Keep ownership only
         // to record queued notices and wait; all older work remains invalid.
         controlEpoch = machine.currentControlEpoch;

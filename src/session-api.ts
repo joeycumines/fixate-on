@@ -56,6 +56,16 @@ export interface SessionClientCapabilities {
   ) => Promise<unknown[]>;
   /** Resolved agent rules, including the host's global and project config. */
   readAgentPermissions?: (agent: string) => Promise<unknown[]>;
+  /** True when the resolved verifier agent explicitly configures its own model. */
+  hasExplicitAgentModel?: (agent: string) => Promise<boolean>;
+  /**
+   * Create verifier/judge sessions without `parentID` (passing explicit
+   * `location` and narrowed `permissions` instead). On OpenCode v2, any
+   * child session with `parentID` automatically delivers a synthetic
+   * `<background-result kind="subagent">` message to the parent and wakes
+   * it for a redundant LLM turn when verification finishes.
+   */
+  detachedVerifierSession?: boolean;
 }
 
 export interface OpenCodeSessionApi {
@@ -70,6 +80,7 @@ export interface OpenCodeSessionApi {
     input: {parts?: unknown[]} & Record<string, unknown>,
     options?: PromptAsyncOptions,
   ) => Promise<unknown>;
+  createSession: (input?: Record<string, unknown>) => Promise<unknown>;
   createChild: (
     parentID: string,
     input?: Record<string, unknown>,
@@ -85,6 +96,14 @@ export interface OpenCodeSessionApi {
   get: (sessionID: string) => Promise<unknown>;
   delete: (sessionID: string) => Promise<unknown>;
   abort: (sessionID: string) => Promise<unknown>;
+  /**
+   * Non-mutating warm-cache completion against the session's existing
+   * conversation history (exposed by OpenCode v2's `session.generate`).
+   */
+  generate?: (
+    sessionID: string,
+    input: {prompt: string},
+  ) => Promise<{text: string}>;
 }
 
 interface SessionClient {
@@ -317,6 +336,10 @@ export function createOpenCodeSessionApi(
         promptAsyncOptions,
       );
     },
+    createSession(input: Record<string, unknown> = {}): Promise<unknown> {
+      const body = {...input};
+      return invoke('create', body, {body});
+    },
     createChild(
       parentID: string,
       input: Record<string, unknown> = {},
@@ -353,5 +376,33 @@ export function createOpenCodeSessionApi(
     abort(sessionID: string): Promise<unknown> {
       return invoke('abort', {sessionID}, {path: {id: sessionID}});
     },
+    ...(typeof sessionObj.generate === 'function'
+      ? {
+          async generate(
+            sessionID: string,
+            input: {prompt: string},
+          ): Promise<{text: string}> {
+            const raw = await invoke(
+              'generate',
+              {sessionID, prompt: input.prompt},
+              {path: {id: sessionID}, body: {prompt: input.prompt}},
+            );
+            const unwrapped =
+              raw &&
+              typeof raw === 'object' &&
+              'data' in (raw as Record<string, unknown>)
+                ? (raw as {data?: unknown}).data
+                : raw;
+            const text =
+              typeof unwrapped === 'string'
+                ? unwrapped
+                : typeof (unwrapped as {text?: unknown} | null)?.text ===
+                    'string'
+                  ? (unwrapped as {text: string}).text
+                  : '';
+            return {text};
+          },
+        }
+      : {}),
   });
 }

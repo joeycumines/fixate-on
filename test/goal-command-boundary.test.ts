@@ -356,6 +356,7 @@ test('executeSlashCommand forwards explicit userCommandStartedAt to handleComman
     sessionApi: {
       messages: async () => [],
       promptAsync: async () => ({}),
+      createSession: async () => ({}),
       createChild: async () => ({}),
       prompt: async () => ({}),
       update: async () => ({}),

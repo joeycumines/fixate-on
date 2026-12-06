@@ -1101,3 +1101,40 @@ test('terminal states reject all 6 targets exhaustively', async () => {
     }
   }
 });
+
+test('recordClaim ring-caps stored claims and bounds oversized verdict fields', async () => {
+  const sm = makeSM({status: 'active'});
+  const hugeText = 'x'.repeat(20_000);
+  const manyEvidence = Array.from(
+    {length: 120},
+    (_, i) => `ev-${i}-${'e'.repeat(10_000)}`,
+  );
+  for (let i = 0; i < 110; i++) {
+    await sm.recordClaim({
+      actor: 'agent',
+      claimedStatus: 'complete',
+      claimText: i === 109 ? hugeText : `claim-${i}`,
+      check: {
+        path: 'judge',
+        target: i === 109 ? hugeText : 'judge',
+        verdict: 'WORKING',
+        evidence: i === 109 ? manyEvidence : ['ok'],
+        timestamp: 1000 + i,
+      },
+      outcome: {
+        status: 'claim-refuted',
+        detail: i === 109 ? hugeText : `detail-${i}`,
+        timestamp: 1000 + i,
+      },
+    });
+  }
+  const snap = sm.snapshot();
+  expect(snap.claims.length).toBeLessThanOrEqual(100);
+  expect(snap.lastClaim?.claimText.length).toBeLessThanOrEqual(4000);
+  expect(snap.lastClaim?.outcome.detail.length).toBeLessThanOrEqual(4000);
+  expect(snap.lastClaim?.check.target?.length ?? 0).toBeLessThanOrEqual(2000);
+  expect(snap.lastClaim?.check.evidence?.length ?? 0).toBeLessThanOrEqual(64);
+  for (const item of snap.lastClaim?.check.evidence ?? []) {
+    expect(item.length).toBeLessThanOrEqual(4000);
+  }
+});
