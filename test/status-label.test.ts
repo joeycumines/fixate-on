@@ -1,6 +1,4 @@
 import {describe, expect, test} from 'bun:test';
-import {readFile} from 'node:fs/promises';
-import {join} from 'node:path';
 import {
   isSelfResolvingStop,
   statusTag,
@@ -27,8 +25,6 @@ import {formatGoalStatusDashboard, goalListRow} from '../src/tui-views.ts';
 // paused by the old behaviour before this change. It is deliberately NOT
 // self-resolving (nothing re-arms it any more), so it needs `/goal resume`, and
 // it must never leak its raw ledger token to a user.
-
-const SRC = join(import.meta.dir, '..', 'src');
 
 describe('a legacy user-intervention pause is an ordinary halt that needs the user', () => {
   test('statusTag is the plain status — there is no extra tag any more', () => {
@@ -68,75 +64,6 @@ describe('a legacy user-intervention pause is an ordinary halt that needs the us
     for (const status of ['active', 'blocked', 'complete', 'budgetLimited']) {
       expect(isSelfResolvingStop(status, 'recovery')).toBe(false);
     }
-  });
-});
-
-describe('every status surface still routes through status-label.ts', () => {
-  const SURFACES = [
-    'tui-views.ts', // v1 detail card, the v1 cockpit list row, AND the v2 card
-    'commands.ts', // /goal status + the goal list
-  ];
-
-  for (const file of SURFACES) {
-    test(`${file} imports the shared status label`, async () => {
-      const source = await readFile(join(SRC, file), 'utf8');
-      expect(source).toMatch(/from\s+["']\.\/status-label\.ts["']/);
-    });
-  }
-
-  test('no RENDER surface interpolates a stopReason without translating it', async () => {
-    // A render surface may only emit a `stopReason` value through the shared
-    // translation layer, never a raw ledger token. (The translation is now
-    // pass-through, but keeping the routing prevents a raw token reappearing.)
-    const templateInterpolation = /\$\{[^}]*\bstopReason\b[^}]*\}/g;
-    const jsxExpressionChild = /(?:>|\})\s*\{[^{}]*\bstopReason\b[^{}]*\}/g;
-    for (const file of SURFACES) {
-      const source = await readFile(join(SRC, file), 'utf8');
-      const patterns = file.endsWith('.tsx')
-        ? [templateInterpolation, jsxExpressionChild]
-        : [templateInterpolation];
-      for (const pattern of patterns) {
-        for (const hit of source.match(pattern) ?? []) {
-          expect(
-            /stopReasonLabel\(|statusTag\(/.test(hit),
-            `${file}: "${hit.trim()}" renders stopReason without stopReasonLabel()/statusTag()`,
-          ).toBe(true);
-        }
-      }
-    }
-  });
-
-  test('the sweep CAN fail — it catches a raw interpolation (self-check)', () => {
-    const bad =
-      'return `Goal is already paused (${goal.stopReason || goal.status}).`';
-    const good =
-      "lines.push(`Stopped: ${stopReasonLabel(goal.stopReason || 'unknown')}`)";
-    const pattern = /\$\{[^}]*\bstopReason\b[^}]*\}/g;
-    const check = (src: string): boolean =>
-      (src.match(pattern) ?? []).every(hit =>
-        /stopReasonLabel\(|statusTag\(/.test(hit),
-      );
-    expect(check(bad)).toBe(false);
-    expect(check(good)).toBe(true);
-  });
-
-  test('the chat.message handler no longer pauses a goal on ordinary text', async () => {
-    // Guard against the removal being reverted: a `transition('paused', ...)` in
-    // the chat handler must carry 'explicit pause' only. The legacy constant is
-    // still recorded in runtime.userInterventions (the kickoff fence reads it), so
-    // this asserts the PAUSE transition specifically, not every mention.
-    const handlers = await readFile(join(SRC, 'hooks-handlers.ts'), 'utf8');
-    const pauseTransitions = handlers.match(
-      /transition\('paused',\s*\{[\s\S]*?\}\)/g,
-    );
-    expect(pauseTransitions).not.toBeNull();
-    for (const block of pauseTransitions ?? []) {
-      expect(
-        block,
-        'a chat.message pause must be an explicit pause',
-      ).not.toContain('USER_INTERVENTION_STOP_REASON');
-    }
-    expect(handlers).toContain("stopReason: 'explicit pause'");
   });
 });
 

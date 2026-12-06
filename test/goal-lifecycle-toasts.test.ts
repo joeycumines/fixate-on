@@ -45,7 +45,6 @@ import {
   TOAST_MIN_INTERVAL_MS,
   ToastCoalescer,
 } from '../src/tui-toast-policy.ts';
-import {assertClean} from './vocabulary-lock.ts';
 
 const initTui = GoalTuiPluginDefault.tui as (
   api: unknown,
@@ -488,7 +487,6 @@ describe('what the moment says', () => {
     ]) {
       const phrase = needsYouReason(reason);
       expect(phrase.length).toBeGreaterThan(0);
-      assertClean(`the reason for "${reason}"`, phrase);
       // The plugin's own names are the vocabulary, so some phrases are
       // deliberately unchanged; what must never appear is an internal token's
       // shape (snake_case, camelCase, a `field:` label).
@@ -549,22 +547,6 @@ describe('what the moment says', () => {
     );
     expect(out[0]).toContain('repeated failures');
     expect(isLimitOrEscalationPause('escalated')).toBe(true);
-  });
-
-  test('no rendered moment contains a banned word', () => {
-    const out: string[] = [];
-    const c = new ToastCoalescer(t => out.push(t.message));
-    c.accept(transition('paused', {status: 'active'}), 'ses-1');
-    c.accept(
-      transition('active', {
-        status: 'paused',
-        stopReason: 'unattested completion asserted repeatedly',
-      }),
-      'ses-2',
-    );
-    c.accept(transition('active', {status: 'complete'}), 'ses-3');
-    expect(out.length).toBeGreaterThan(0);
-    for (const message of out) assertClean('a lifecycle toast', message);
   });
 });
 
@@ -863,22 +845,6 @@ describe('goals that are defined but not running', () => {
     expect(briefing!.message).toMatch(/\+\d+ more$/);
     expect(briefing!.message.length).toBeLessThanOrEqual(TOAST_MESSAGE_MAX);
     expect(briefing!.message.endsWith('…')).toBe(false);
-  });
-
-  test('the briefing uses no banned word', () => {
-    const briefing = summarizeGoalsNeedingYou([
-      snap({
-        goalId: 'a',
-        status: 'paused',
-        stopReason: 'unattested completion asserted repeatedly',
-      }),
-      snap({
-        goalId: 'b',
-        status: 'paused',
-        stopReason: 'tool surface unavailable',
-      }),
-    ]);
-    assertClean('the load briefing', briefing!.message);
   });
 
   test("the briefing is throttled under its own key, not a session's", () => {

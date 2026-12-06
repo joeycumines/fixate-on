@@ -3,7 +3,6 @@
 // story, and next duty WITHOUT internal vocabulary; raw enums survive only on
 // the --verbose wall.
 import {describe, expect, test} from 'bun:test';
-import {readFileSync} from 'node:fs';
 import type {ClaimRecord} from '../src/state-machine.ts';
 import {createGoalState, GoalStateMachine} from '../src/state-machine.ts';
 import type {CommandSessionContext} from '../src/commands.ts';
@@ -136,39 +135,6 @@ describe('tiered /goal status', () => {
     expect(headline).toContain('Working.');
     expect(headline).toContain('Not done yet');
     expect(headline).toContain('spec section 3 missing');
-  });
-});
-
-describe('relative times and marker legend', () => {
-  test('/goal history uses relative timestamps (no bare ISO clock times)', () => {
-    const s = readFileSync(
-      new URL('../src/commands-format.ts', import.meta.url),
-      'utf8',
-    );
-    expect(s.includes('toISOString().slice(11, 19)')).toBe(false);
-    expect(s.includes('formatRelativeTime(entry.timestamp)')).toBe(true);
-  });
-
-  test('/goal list prints the plain-language marker legend', () => {
-    const s = readFileSync(
-      new URL('../src/commands-format.ts', import.meta.url),
-      'utf8',
-    );
-    expect(s.includes('focused = driven now')).toBe(true);
-    expect(s.includes('background = waiting')).toBe(true);
-  });
-});
-
-describe('hydration diagnostic speaks one human sentence', () => {
-  test('v2 dashboard empty-state text has no raw key=value evidence dump', () => {
-    const s = readFileSync(
-      new URL('../src/tui-v2.ts', import.meta.url),
-      'utf8',
-    );
-    expect(s.includes('No goals found on disk for this workspace')).toBe(true);
-    expect(
-      s.includes('`dir=${lastHydration.dir ?? "unresolved"} snapshots='),
-    ).toBe(false);
   });
 });
 

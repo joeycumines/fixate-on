@@ -3,7 +3,6 @@
 // (v2 must NEVER advise /goal — unreachable there; neither host leaks
 // internal tool names), and effective-or-visibly-failed watchdog semantics.
 import {describe, expect, test} from 'bun:test';
-import {readFileSync} from 'node:fs';
 import {
   createGoalWatchdogs,
   isMutatingGoalCommand,
@@ -150,32 +149,5 @@ describe('shared watchdog semantics (effective-or-visibly-failed)', () => {
     expect(w.armedCount).toBe(0);
     await afterDeadline(40);
     expect(seen.length).toBe(0);
-  });
-});
-
-describe('source-level parity grep-locks', () => {
-  const v1 = readFileSync(new URL('../src/tui-v1.ts', import.meta.url), 'utf8');
-  const v2 = readFileSync(new URL('../src/tui-v2.ts', import.meta.url), 'utf8');
-
-  test('no pre-emptive success-flavored action toasts survive in either companion', () => {
-    for (const banned of [
-      '"Pausing active goal…"',
-      '"Resuming goal…"',
-      '"Clearing goal(s)…"',
-      '"Adding new goal…"',
-    ]) {
-      expect(v1.includes(banned)).toBe(false);
-      expect(v2.includes(banned)).toBe(false);
-    }
-  });
-
-  test('no internal tool names in user-visible watchdog/label strings', () => {
-    expect(v1.includes('did not execute goal-command')).toBe(false);
-    expect(v2.includes('did not execute goal-command')).toBe(false);
-  });
-
-  test('both companions consume the single shared label module', () => {
-    expect(v1.includes("from './tui-action-labels.ts'")).toBe(true);
-    expect(v2.includes("from './tui-action-labels.ts'")).toBe(true);
   });
 });

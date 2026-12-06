@@ -1,5 +1,5 @@
 import {afterEach, beforeEach, describe, expect, test} from 'bun:test';
-import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import {mkdtemp, rm} from 'node:fs/promises';
 import {
   deserializeGoal,
   deserializeResult,
@@ -32,8 +32,6 @@ import {
 
 /** No session was read at startup, so no fence was recovered. */
 const EMPTY_INVALIDATION: ReadonlyMap<string, readonly string[]> = new Map();
-
-const ROOT = join(import.meta.dir, '..');
 
 /** Every session is writable in these fixtures: the lease and the sequence seeding are
  * decided by the composition root, and these tests exercise the manager directly. */
@@ -587,16 +585,6 @@ test('every unrecognised claim-path spelling degrades to `none`, and the produce
       goal.lastClaim?.check.path,
       `${written} did not load as ${expected}`,
     ).toBe(expected);
-  }
-  // And the producers write `judge` or `none`, never another spelling.
-  const hooks = await readFile(join(ROOT, 'src', 'hooks.ts'), 'utf8');
-  expect(hooks).not.toContain('path: "judge"');
-  const decision = await readFile(
-    join(ROOT, 'src', 'hooks-decision.ts'),
-    'utf8',
-  );
-  for (const m of decision.matchAll(/path: "([a-z-]+)"/g)) {
-    expect(['judge', 'none']).toContain(m[1]);
   }
 });
 

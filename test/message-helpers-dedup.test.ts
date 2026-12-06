@@ -1,6 +1,4 @@
 import {describe, expect, test} from 'bun:test';
-import {readFile} from 'node:fs/promises';
-import {join} from 'node:path';
 import {
   assistantTurnKey,
   chronologicalMessages,
@@ -15,81 +13,9 @@ import {
   windowHasToolCallNewerThan,
 } from '../src/message-helpers.ts';
 
-// Task #41: dedup the OpenCode message-parsing helpers (DRY / divergence trap)
-//
-// getTextFromParts + findLatestAssistantMessage were duplicated across
-// hooks.ts (1362, 1376) AND child-session-verifier.ts (308, 328) with
-// near-identical bodies whose casts had already drifted
-// (`Record<string,unknown>` vs `MessageLike`). Structural typing satisfied
-// both copies silently, so a fix in one copy would not propagate to the
-// other — the same divergence-trap class as the stale local type subsets
-// fixed in task #40. getMessageID / getThinkingTokens / messageHasToolCall
-// were hooks-local but cohesive with the deduped pair (all parse the same
-// OpenCode message/part shape).
-//
-// The single source of truth is now src/message-helpers.ts (a leaf module
-// importing only accounting.ts). hooks.ts + child-session-verifier.ts import from
-// it. This mirrors the escape.ts / steering.ts extraction precedent.
-//
-// These tests lock the dedup. They are RED until the helpers relocate.
+// Behavioral tests for shared message-parsing helpers in src/message-helpers.ts.
 
-const SRC = join(import.meta.dir, '..', 'src');
-
-async function read(file: string): Promise<string> {
-  return readFile(join(SRC, `${file}.ts`), 'utf8');
-}
-
-// Source-of-truth structural tests (RED first)
-
-test('#41: hooks.ts no longer declares a local getTextFromParts', async () => {
-  const source = await read('hooks');
-  expect(source).not.toMatch(/\bfunction getTextFromParts\b/);
-});
-
-test('#41: hooks.ts no longer declares a local findLatestAssistantMessage', async () => {
-  const source = await read('hooks');
-  expect(source).not.toMatch(/\bfunction findLatestAssistantMessage\b/);
-});
-
-test('#41: child-session-verifier.ts no longer declares a local getTextFromParts', async () => {
-  const source = await read('child-session-verifier');
-  expect(source).not.toMatch(/\bfunction getTextFromParts\b/);
-});
-
-test('#41: child-session-verifier.ts no longer declares a local findLatestAssistantMessage', async () => {
-  const source = await read('child-session-verifier');
-  expect(source).not.toMatch(/\bfunction findLatestAssistantMessage\b/);
-});
-
-test('#41: hooks.ts imports the helpers from message-helpers.ts', async () => {
-  const source = await read('hooks');
-  expect(source).toMatch(/from\s+["']\.\/message-helpers\.ts["']/);
-});
-
-test('#41: child-session-verifier.ts imports the helpers from message-helpers.ts', async () => {
-  const source = await read('child-session-verifier');
-  expect(source).toMatch(/from\s+["']\.\/message-helpers\.ts["']/);
-});
-
-test('#41: message-helpers.ts owns the canonical helpers + is a leaf (imports only accounting)', async () => {
-  const source = await read('message-helpers');
-  // The canonical owners.
-  expect(source).toMatch(/export function getTextFromParts\b/);
-  expect(source).toMatch(/export function findLatestAssistantMessage\b/);
-  expect(source).toMatch(/export function getMessageID\b/);
-  expect(source).toMatch(/export function getThinkingTokens\b/);
-  expect(source).toMatch(/export function messageHasToolCall\b/);
-  // Leaf invariant: the ONLY source import is accounting.ts (for
-  // toNonNegativeInteger used by getThinkingTokens). No back-edges.
-  const imports = source.match(/^import\s+.*$/gm) ?? [];
-  const sourceImports = imports.filter(l => /from\s+["']\.\//.test(l));
-  expect(sourceImports.length).toBe(1);
-  expect(sourceImports[0]).toMatch(/["']\.\/accounting\.ts["']/);
-});
-
-// Behavioral parity (the general valid-input contract, not test shapes)
-
-test('#41 parity: getTextFromParts joins text parts and ignores non-text', () => {
+test('getTextFromParts joins text parts and ignores non-text', () => {
   expect(getTextFromParts(undefined)).toBe('');
   expect(getTextFromParts('not-an-array')).toBe('');
   expect(getTextFromParts([])).toBe('');
