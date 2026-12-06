@@ -21,7 +21,7 @@
 // it was wrong. The partitioning tests below are the ones that fail if the key
 // is ignored again.
 
-import {describe, expect, test} from 'bun:test';
+import {afterEach, describe, expect, test} from 'bun:test';
 import {mkdir, mkdtemp, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -45,6 +45,11 @@ import {
   TOAST_MIN_INTERVAL_MS,
   ToastCoalescer,
 } from '../src/tui-toast-policy.ts';
+
+const disposers: Array<() => void> = [];
+afterEach(() => {
+  for (const dispose of disposers.splice(0).reverse()) dispose();
+});
 
 const initTui = GoalTuiPluginDefault.tui as (
   api: unknown,
@@ -1132,7 +1137,9 @@ function createMockApi(toasts: RecordedToast[]): unknown {
     },
     attention: {notify: () => ({ok: true})},
     lifecycle: {
-      onDispose: () => {},
+      onDispose: (fn: () => void) => {
+        disposers.push(fn);
+      },
     },
   };
 }

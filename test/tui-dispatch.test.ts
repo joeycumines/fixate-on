@@ -16,7 +16,7 @@
 // GoalTuiPlugin factory, simulating keymap command invocations, and
 // asserting the session.command call shape.
 
-import {describe, expect, test} from 'bun:test';
+import {afterEach, describe, expect, test} from 'bun:test';
 import {mkdtemp} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -52,6 +52,11 @@ async function noGoalsDirectory(): Promise<string> {
     isolatedDir = await mkdtemp(join(tmpdir(), 'tui-dispatch-'));
   return isolatedDir;
 }
+
+const disposers: Array<() => void> = [];
+afterEach(() => {
+  for (const dispose of disposers.splice(0).reverse()) dispose();
+});
 
 // Mock TuiPluginApi
 
@@ -178,6 +183,7 @@ function createMockApi(): any {
     lifecycle: {
       onDispose: (fn: () => void) => {
         api._dispose = fn;
+        disposers.push(fn);
       },
     },
     _layer: null as MockLayer | null,
