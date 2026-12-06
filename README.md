@@ -228,12 +228,12 @@ When a brake is reached, the plugin sends one final wrap-up prompt asking the as
 
 ### Completion verification
 
-The working agent runs workspace checks with its own tools. The plugin does not execute shell commands, Makefile targets, or test suites as verifiers. Every `update_goal {status: "complete"}` claim is evaluated by a judge.
+The working agent runs workspace checks with its own tools. The plugin does not execute shell commands, Makefile targets, or test suites as verifiers. Every `update_goal {status: "complete"}` claim is evaluated by a judge. On OpenCode 2.x, when an active session stops naturally without calling `update_goal`, warm-cache idle triage (`languageTriage`, enabled by default) checks whether the final reply claims completion or a blocker and hands those claims to the same judge rather than pausing or settling directly.
 
 The completion gate selects one verifier in this order:
 
 1. Custom `judge` callback: if configured (`async ({ goal, sessionID, latestText }) => ({ approved, reason })`), it takes precedence over the built-in judge.
-2. Built-in child-session judge (`childSessionJudge` enabled by default): spawns an isolated child session running the hidden `goal-verify` subagent bound to the workspace directory, restricted to `read`, `glob`, and `grep` (`bash`, `edit`, and `write` are denied).
+2. Built-in child-session judge (`childSessionJudge` enabled by default): spawns an isolated session running the hidden `goal-verify` subagent bound to the workspace directory, restricted to `read`, `glob`, and `grep` (`bash`, `edit`, and `write` are denied). On OpenCode 2.x, when session deletion is available, the verifier runs in a detached archived session that inherits the parent session's model (unless `goal-verify` configures its own), avoids `<background-result>` wakeups in the parent, and deletes itself on exit.
 3. No judge (`childSessionJudge: false` and no custom `judge`): after bounded attempts, the goal settles as unattested with stop reason `completed (no attestation could be obtained)` so queued sequence goals behind it can proceed.
 
 Verdicts and faults update goal state as follows:
@@ -353,8 +353,8 @@ When `maxTurns` or `maxTokens` is `0`, the limit is disabled and renders as `unl
 
 | Area | Details |
 |:---|:---|
-| Runtime and OS | Bun `>=1.0.0`, OpenCode 1.x (`>=1.17.18`), and OpenCode 2.x. Tested on Linux, macOS, and Windows. The npm install of 0.2.0 was exercised on OpenCode 1.19.6 and 2.4.3; earlier versions in range were compared with host source only (plugin loaders and OpenTUI imports). |
-| Package exports | `.` and `./server` load the server plugin and `./tui` loads the companion, each on both 1.x and 2.x. `./tui-v2` is a deprecated alias for the 2.x companion. |
+| Runtime and OS | Bun `>=1.0.0`, OpenCode 1.x (`>=1.17.18`), and OpenCode 2.x. Tested on Linux, macOS, and Windows. The npm install of 0.2.0 was exercised on OpenCode 1.19.6 and 2.4.5; earlier versions in range were compared with host source only (plugin loaders and OpenTUI imports). |
+| Package exports | `.` and `./server` load the server plugin and `./tui` loads the companion, each on both 1.x and 2.x. |
 | Experimental hooks | Relies on `experimental.chat.system.transform` and related lifecycle hooks. Re-test against your exact OpenCode build and provider stack before unattended runs. |
 | Read-only built-in judge | The built-in `goal-verify` subagent only uses `read`, `glob`, and `grep`. It cannot run shell commands and relies on workspace inspection plus evidence cited by the working agent. |
 
@@ -379,7 +379,7 @@ Start by inspecting the current state, stop reason, brake usage, recorded claims
 | OpenCode 1.x ignores permissions | `permissions` (plural) was used in a shared config | Use `permission` (singular); OpenCode 2.x accepts it too. |
 | OpenCode 2.x sends `/goal ...` as plain chat | Host does not expose `command.transform` and no `command.goal` bridge is configured | Add the `command.goal` template from [`/goal` on OpenCode 2.x](#goal-on-opencode-2x). |
 | OpenCode 2.x reports `Invalid V2 TUI plugin module: fixate-on` | `fixate-on` 0.1.0 is installed; its `./tui` was 1.x only | Run `opencode2 plugin update` to move to 0.2.0 or later. |
-| `NpmInstallFailedError`, or an SSH passphrase prompt, at startup | A subpath such as `fixate-on/tui` or `fixate-on/tui-v2` was configured | Use the bare name `fixate-on` (see [TUI companion](#tui-companion)). |
+| `NpmInstallFailedError`, or an SSH passphrase prompt, at startup | A subpath such as `fixate-on/tui` was configured | Use the bare name `fixate-on` (see [TUI companion](#tui-companion)). |
 | OpenCode 2.x has no `Fixate:` palette entries when connected to a remote server | The TUI's own package cache does not hold the plugin | Add `fixate-on` to `cli.json` on the TUI's machine (see [TUI companion](#tui-companion)). |
 | OpenCode 1.x TUI companion does not appear | `fixate-on` is in `opencode.json` only | Add it to `tui.json` as well (see [TUI companion](#tui-companion)). |
 | Dashboard state differs from `/goal status` | Server plugin and TUI companion resolved different state directories | On 1.x, set the same `stateRoot` on both entries or set `FIXATE_ON_STATE_ROOT`. On 2.x, remove any `stateRoot` from the `cli.json` entry so the companion follows the server (see [Persistence and state root](#persistence-and-state-root)). |
