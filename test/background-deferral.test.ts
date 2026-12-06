@@ -87,7 +87,7 @@ async function sleep(ms: number) {
 }
 
 describe('background job keys (authoritative identity)', () => {
-  test('uses childSessionID and excludes shell/finished jobs', () => {
+  test('uses per-job identifiers for subagent/image/video/codemode and excludes shell/finished jobs', () => {
     expect(
       blockingBackgroundJobKeys(
         [
@@ -95,10 +95,17 @@ describe('background job keys (authoritative identity)', () => {
           {kind: 'shell', sessionID: 's1'},
           {kind: 'subagent', sessionID: 's1', status: 'done'},
           {kind: 'image', childSessionID: 'img-2'},
+          {kind: 'video', sessionID: 's1', path: '/tmp/render.mp4'},
+          {kind: 'codemode', sessionID: 's1', jobID: 'cm-7'},
         ],
         's1',
       ),
-    ).toEqual(['subagent:child-1', 'image:img-2']);
+    ).toEqual([
+      'subagent:child-1',
+      'image:img-2',
+      'video:/tmp/render.mp4',
+      'codemode:cm-7',
+    ]);
   });
 });
 

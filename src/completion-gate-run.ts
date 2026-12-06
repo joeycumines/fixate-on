@@ -125,6 +125,8 @@ export interface GateRunArgs {
   triageReason: string | null;
   preRunAssistantID: string;
   sendRecoveryPrompt: SendRecoveryPrompt;
+  /** Whether the agent's claim asserts completion (default) or a blocker. */
+  claimedStatus?: 'complete' | 'blocked';
 }
 
 export async function runCompletionGate(args: GateRunArgs): Promise<void> {
@@ -141,14 +143,20 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
   const gate = deps.completionGate;
   let triageReason = args.triageReason;
 
+  const claimedStatus = args.claimedStatus ?? 'complete';
+
   const recordClaim = (
     check: Omit<ClaimCheck, 'timestamp'>,
     outcome: Omit<ClaimOutcome, 'timestamp'>,
   ) =>
     scope.recordClaim({
       actor: 'agent',
-      claimedStatus: 'complete',
-      claimText: goal.lastAssistantText || 'update_goal { status: complete }',
+      claimedStatus,
+      claimText:
+        goal.lastAssistantText ||
+        (claimedStatus === 'blocked'
+          ? 'natural-stop blocker claim'
+          : 'update_goal { status: complete }'),
       check: {...check, timestamp: Date.now()},
       outcome: {...outcome, timestamp: Date.now()},
     });
@@ -240,11 +248,12 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
     const superseded = accountSupersededClaim(
       postRunGoal,
       candidateIdentity,
-      isFreshnessUnknownFingerprint,
+      fp => !isFreshnessUnknownFingerprint(fp),
     );
     if (
       !(await scope.mutate(
         g => {
+          g.attestationRetryAt = 0;
           g.lastCandidate = candidateIdentity.candidate;
           g.lastFingerprint = candidateIdentity.fingerprint;
           g.unchangedResults = superseded.unchangedResults;
@@ -380,6 +389,7 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
           g.lastCandidate = candidateIdentity.candidate;
           g.lastFingerprint = candidateIdentity.fingerprint;
           g.unchangedResults = unchangedOnFault;
+          g.lastTriagedAssistantMessageID = '';
           g.stopReason = 'completion verification unavailable';
           g.lastStatus =
             `Attestation could not be obtained: ${result.reason}. ` +
@@ -404,6 +414,7 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
     if (
       !(await scope.mutate(
         g => {
+          g.attestationRetryAt = 0;
           g.lastStatus = `Completion verification unavailable: ${result.reason}`;
         },
         {
@@ -456,18 +467,34 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
       check.verdict = 'NONE';
       check.evidence = [];
       outcome = {status: 'unverifiable-claim', detail: result.reason};
-      target = 'complete';
-      transition = {
-        source: 'update_goal',
-        stopReason: 'completed (no attestation could be obtained)',
-        detail:
-          'The agent claimed completion and no attestation could be obtained after ' +
-          `${result.attempts} attempts (${result.reason}). Settled with this receipt rather than looping.`,
-      };
-      announcement =
-        `Goal settled without an attestation: ${result.reason}. ` +
-        'The completion is recorded as unattested — no verifier could confirm it.';
-      promote = true;
+      if (claimedStatus === 'blocked') {
+        target = 'paused';
+        transition = {
+          source: 'update_goal',
+          stopReason:
+            'paused (no attestation could be obtained for blocker claim)',
+          detail:
+            'The agent claimed a blocker and no attestation could be obtained after ' +
+            `${result.attempts} attempts (${result.reason}). Paused for review rather than looping or marking complete.`,
+        };
+        announcement =
+          `Goal paused without an attestation: ${result.reason}. ` +
+          'The blocker claim could not be independently checked.';
+        promote = false;
+      } else {
+        target = 'complete';
+        transition = {
+          source: 'update_goal',
+          stopReason: 'completed (no attestation could be obtained)',
+          detail:
+            'The agent claimed completion and no attestation could be obtained after ' +
+            `${result.attempts} attempts (${result.reason}). Settled with this receipt rather than looping.`,
+        };
+        announcement =
+          `Goal settled without an attestation: ${result.reason}. ` +
+          'The completion is recorded as unattested — no verifier could confirm it.';
+        promote = true;
+      }
       break;
     case 'settle-blocked': {
       const blockedReason = result.verdict.outstanding.join('; ');

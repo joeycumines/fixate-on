@@ -117,10 +117,8 @@ async function hydrateFromStateFile(
     if (!text.trim()) return 0;
     const parsed = parseStateJson(text);
     if (!parsed) return 0;
-    const snapshots = snapshotsFromParsed(
-      parsed,
-      sessionIDFromStatePath(filePath),
-    );
+    const pathSession = sessionIDFromStatePath(filePath);
+    const snapshots = snapshotsFromParsed(parsed, pathSession);
     for (const snapshot of snapshots) {
       store.applyEvent({
         kind: 'create',
@@ -129,6 +127,19 @@ async function hydrateFromStateFile(
         snapshot: {...snapshot, origin: 'disk'},
         timestamp: Date.now(),
       });
+    }
+    const focusedMap = focusedFromParsed(parsed, pathSession);
+    const sessionsSeen = new Set(snapshots.map(s => s.sessionID));
+    for (const sid of sessionsSeen) {
+      const persisted = focusedMap.get(sid);
+      if (persisted && store.getSnapshot(sid, persisted)) {
+        store.setFocused(sid, persisted);
+      } else if (store.getFocused(sid)?.status !== 'active') {
+        const firstActive = snapshots.find(
+          s => s.sessionID === sid && s.status === 'active',
+        );
+        if (firstActive) store.setFocused(sid, firstActive.goalId);
+      }
     }
     return snapshots.length;
   } catch {
@@ -265,6 +276,71 @@ function snapshotsFromParsed(
   return out;
 }
 
+export interface DiskArchivedResult {
+  readonly goalId: string;
+  readonly sessionID: string;
+  readonly condition: string;
+  readonly state: 'achieved' | 'blocked' | 'cleared';
+  readonly reason: string;
+  readonly blockedReason: string;
+  readonly lastClaim: Readonly<ClaimRecord> | null;
+}
+
+function resultsFromParsed(
+  parsed: unknown,
+  originSessionID?: string,
+): DiskArchivedResult[] {
+  const rawResults = Array.isArray((parsed as {results?: unknown[]})?.results)
+    ? (parsed as {results: unknown[]}).results
+    : [];
+  const out: DiskArchivedResult[] = [];
+  for (const item of rawResults) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    if (!r.goalId || !r.sessionID) continue;
+    const sid = String(r.sessionID);
+    if (originSessionID !== undefined && sid !== originSessionID) continue;
+    const state = String(r.state ?? '');
+    if (state !== 'achieved' && state !== 'blocked' && state !== 'cleared')
+      continue;
+    out.push({
+      goalId: String(r.goalId),
+      sessionID: sid,
+      condition: String(r.condition ?? ''),
+      state,
+      reason: String(r.reason ?? ''),
+      blockedReason: String(r.blockedReason ?? ''),
+      lastClaim: r.lastClaim
+        ? ({
+            ...(r.lastClaim as Record<string, unknown>),
+          } as unknown as Readonly<ClaimRecord>)
+        : null,
+    });
+  }
+  return out;
+}
+
+function focusedFromParsed(
+  parsed: unknown,
+  originSessionID?: string,
+): Map<string, string> {
+  const raw = Array.isArray(
+    (parsed as {focusedGoalIds?: unknown[]})?.focusedGoalIds,
+  )
+    ? (parsed as {focusedGoalIds: unknown[]}).focusedGoalIds
+    : [];
+  const out = new Map<string, string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    if (!r.sessionID || !r.goalId) continue;
+    const sid = String(r.sessionID);
+    if (originSessionID !== undefined && sid !== originSessionID) continue;
+    out.set(sid, String(r.goalId));
+  }
+  return out;
+}
+
 export interface DiskGoalRead {
   snapshots: GoalTuiSnapshot[];
   filesRead: number;
@@ -278,6 +354,15 @@ export interface DiskGoalRead {
    * Enables callers to track continuity and avoid treating transient read errors as deletions.
    */
   readableSessions: ReadonlySet<string>;
+  /**
+   * Archived goal outcomes read alongside live goals, keyed by `${sessionID}\0${goalId}`.
+   * Lets companions distinguish settled completions/blockers from user-initiated clears.
+   */
+  archivedResults?: ReadonlyMap<string, DiskArchivedResult>;
+  /**
+   * Persisted focused goal pointer per session ID (`sessionID -> goalId`).
+   */
+  focusedGoalIds?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -299,6 +384,8 @@ export async function readDiskGoalSnapshots(
 
   const out: GoalTuiSnapshot[] = [];
   const readableSessions = new Set<string>();
+  const archivedResults = new Map<string, DiskArchivedResult>();
+  const focusedGoalIds = new Map<string, string>();
   let filesRead = 0;
   for (const p of foundPaths) {
     try {
@@ -316,6 +403,16 @@ export async function readDiskGoalSnapshots(
       const snaps = snapshotsFromParsed(parsed, pathSession);
       for (const s of snaps) readableSessions.add(s.sessionID);
       out.push(...snaps);
+
+      for (const result of resultsFromParsed(parsed, pathSession)) {
+        archivedResults.set(
+          `${result.sessionID}\u0000${result.goalId}`,
+          result,
+        );
+      }
+      for (const [sid, goalId] of focusedFromParsed(parsed, pathSession)) {
+        focusedGoalIds.set(sid, goalId);
+      }
     } catch {
       // Skip unreadable files (permissions, transient writes, or symlinks)
     }
@@ -336,5 +433,12 @@ export async function readDiskGoalSnapshots(
   } catch {
     stateDirMissing = true;
   }
-  return {snapshots: out, filesRead, stateDirMissing, readableSessions};
+  return {
+    snapshots: out,
+    filesRead,
+    stateDirMissing,
+    readableSessions,
+    archivedResults,
+    focusedGoalIds,
+  };
 }

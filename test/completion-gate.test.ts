@@ -18,8 +18,9 @@ import {
   type RecoveryConfig,
   type RecoveryState,
   resolveVerifier,
+  type TerminalState,
 } from '../src/completion-gate.ts';
-import {mkdtemp, rm} from 'node:fs/promises';
+import {mkdtemp, readFile, rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 
@@ -144,24 +145,58 @@ describe('parseVerdict', () => {
     ).toThrow('terminal state contradicts its evidence');
   });
 
-  test('rejects unknown fields', () => {
-    expect(() =>
-      parseVerdict(
-        JSON.stringify({
-          schema_version: 1,
-          task_id: 'task-1',
-          state: 'COMPLETE',
-          candidate: 'abc123',
-          fingerprint: 'def456',
-          outstanding: [],
-          evidence: ['evidence'],
-          extra: 'not allowed',
-        }),
-      ),
-    ).toThrow('unsupported fields');
+  test('ignores harmless extra fields emitted by chatty verifier models', () => {
+    const v = parseVerdict(
+      JSON.stringify({
+        schema_version: 1,
+        task_id: 'task-1',
+        state: 'COMPLETE',
+        candidate: 'abc123',
+        fingerprint: 'def456',
+        outstanding: [],
+        evidence: ['evidence'],
+        notes: 'everything looks solid',
+      }),
+    );
+    expect(v.state).toBe('COMPLETE');
+    expect(v.evidence).toEqual(['evidence']);
   });
 
-  test('rejects schema_version !== 1', () => {
+  test('accepts omitted schema_version and omitted outstanding on COMPLETE', () => {
+    const v = parseVerdict(
+      JSON.stringify({
+        task_id: 'task-1',
+        state: 'COMPLETE',
+        evidence: ['checked'],
+      }),
+    );
+    expect(v.schema_version).toBe(1);
+    expect(v.outstanding).toEqual([]);
+  });
+
+  test('accepts omitted outstanding on CANCELLED and rejects it on WORKING/BLOCKED/NEEDS_INPUT', () => {
+    const cancelled = parseVerdict(
+      JSON.stringify({
+        task_id: 'task-1',
+        state: 'CANCELLED',
+        evidence: ['user cancelled'],
+      }),
+    );
+    expect(cancelled.outstanding).toEqual([]);
+    for (const state of ['WORKING', 'BLOCKED', 'NEEDS_INPUT'] as const) {
+      expect(() =>
+        parseVerdict(
+          JSON.stringify({
+            task_id: 'task-1',
+            state,
+            evidence: ['evidence'],
+          }),
+        ),
+      ).toThrow('invalid verdict array');
+    }
+  });
+
+  test('rejects explicit schema_version !== 1', () => {
     expect(() =>
       parseVerdict(
         JSON.stringify({
@@ -177,12 +212,9 @@ describe('parseVerdict', () => {
     ).toThrow('invalid verdict fields');
   });
 
-  test('evidence items are bounded by evidence_item, not outstanding_item', () => {
-    // Regression: boundedStrings previously hardcoded outstanding_item for
-    // both arrays. Evidence must accept strings up to VERDICT_FIELD_MAX's
-    // evidence_item limit. Both are 500 today, so this also guards that the
-    // per-array itemMax is wired (a 500-char evidence string is accepted).
-    const evidenceItem = 'x'.repeat(500);
+  test('preserves arbitrarily long evidence and outstanding strings verbatim', () => {
+    const longEvidence = 'e'.repeat(10_000);
+    const longOutstanding = 'o'.repeat(5_000);
     const v = parseVerdict(
       JSON.stringify({
         schema_version: 1,
@@ -190,27 +222,46 @@ describe('parseVerdict', () => {
         state: 'WORKING',
         candidate: 'abc123',
         fingerprint: 'def456',
-        outstanding: ['gate-1'],
-        evidence: [evidenceItem],
+        outstanding: [longOutstanding],
+        evidence: [longEvidence],
       }),
     );
-    expect(v.evidence[0]).toBe(evidenceItem);
+    expect(v.evidence[0]).toBe(longEvidence);
+    expect(v.outstanding[0]).toBe(longOutstanding);
   });
 
-  test('evidence item over the per-item limit is rejected', () => {
+  test('empty or whitespace-only verdict items are still rejected', () => {
     expect(() =>
       parseVerdict(
         JSON.stringify({
           schema_version: 1,
           task_id: 'task-1',
-          state: 'WORKING',
+          state: 'COMPLETE',
           candidate: 'abc123',
           fingerprint: 'def456',
-          outstanding: ['gate-1'],
-          evidence: ['x'.repeat(501)],
+          outstanding: [],
+          evidence: ['   '],
         }),
       ),
     ).toThrow('invalid verdict item');
+  });
+
+  test('verdict evidence and outstanding arrays have no arbitrary item-count cap', () => {
+    const manyEvidence = Array.from({length: 100}, (_, i) => `check-${i}`);
+    const manyOutstanding = Array.from({length: 50}, (_, i) => `todo-${i}`);
+    const v = parseVerdict(
+      JSON.stringify({
+        schema_version: 1,
+        task_id: 'task-1',
+        state: 'WORKING',
+        candidate: 'abc123',
+        fingerprint: 'def456',
+        outstanding: manyOutstanding,
+        evidence: manyEvidence,
+      }),
+    );
+    expect(v.evidence).toHaveLength(100);
+    expect(v.outstanding).toHaveLength(50);
   });
 });
 
@@ -1152,5 +1203,96 @@ describe('a superseded completion assertion is counted on BOTH axes', () => {
     expect(next.stoppedBecause).toBeNull();
     expect(next.unchangedResults).toBe(0);
     expect(next.recoveryTurns).toBe(1);
+  });
+});
+
+describe('completion-verdict.schema.json contract matches parseVerdict', async () => {
+  const schema = JSON.parse(
+    await readFile(
+      join(import.meta.dir, '..', 'completion-verdict.schema.json'),
+      'utf8',
+    ),
+  );
+
+  test('required fields in schema match what parseVerdict enforces', () => {
+    const valid = {
+      schema_version: 1 as const,
+      task_id: 'goal-1',
+      state: 'COMPLETE' as TerminalState,
+      candidate: 'abc1234',
+      fingerprint: 'deadbeef',
+      outstanding: [],
+      evidence: ['bun test: pass'],
+    };
+    expect(parseVerdict(JSON.stringify(valid)).state).toBe('COMPLETE');
+    expect(Object.keys(schema.properties).sort()).toEqual(
+      Object.keys(valid).sort(),
+    );
+    for (const field of Object.keys(valid)) {
+      const partial: Record<string, unknown> = {...valid};
+      delete partial[field];
+      let rejected = false;
+      try {
+        parseVerdict(JSON.stringify(partial));
+      } catch {
+        rejected = true;
+      }
+      expect(rejected, `field=${field}`).toBe(
+        (schema.required as string[]).includes(field),
+      );
+    }
+  });
+
+  test('conditional outstanding requirements in allOf match parseVerdict across all states', () => {
+    const branches = Array.isArray(schema.allOf) ? schema.allOf : [];
+    const states: TerminalState[] = [
+      'COMPLETE',
+      'CANCELLED',
+      'WORKING',
+      'BLOCKED',
+      'NEEDS_INPUT',
+    ];
+    for (const state of states) {
+      let parserRejectsOmitted = false;
+      try {
+        parseVerdict(
+          JSON.stringify({
+            schema_version: 1,
+            task_id: 'goal-1',
+            state,
+            evidence: ['checked'],
+          }),
+        );
+      } catch {
+        parserRejectsOmitted = true;
+      }
+      const schemaRequiresOmitted = branches.some(
+        (branch: {
+          if?: {properties?: {state?: {enum?: string[]}}};
+          then?: {required?: string[]};
+        }) =>
+          branch.if?.properties?.state?.enum?.includes(state) &&
+          Array.isArray(branch.then?.required) &&
+          branch.then.required.includes('outstanding'),
+      );
+      expect(schemaRequiresOmitted, `state=${state}`).toBe(
+        parserRejectsOmitted,
+      );
+    }
+  });
+
+  test('schema and parseVerdict both tolerate extra fields', () => {
+    expect(schema.additionalProperties).not.toBe(false);
+    const parsed = parseVerdict(
+      JSON.stringify({
+        schema_version: 1,
+        task_id: 'goal-1',
+        state: 'COMPLETE',
+        outstanding: [],
+        evidence: ['ok'],
+        somethingElse: true,
+      }),
+    );
+    expect(parsed.state).toBe('COMPLETE');
   });
 });

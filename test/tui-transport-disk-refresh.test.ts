@@ -144,12 +144,11 @@ describe('disk-refresh loop', () => {
       // it asynchronously, and an empty baseline would synthesize a spurious
       // "create" for pre-existing goals (the silent-baseline law).
       await writeFile(statePath, JSON.stringify({goals: [snapshot()]}));
-      // Seed the silent baseline and drive ticks EXPLICITLY. Starting the
-      // interval would race the async file read: a fixed sleep is not a
-      // synchronisation primitive.
-      loop.seedBaseline([snapshot()]);
+      // One read hydrates the store and establishes the silent baseline.
+      // Drive later ticks explicitly rather than racing an interval.
       await loop.tick();
       expect(events).toHaveLength(0);
+      expect(store.getAllSnapshots().map(s => s.goalId)).toEqual(['g1']);
 
       // New goal appears -> create.
       await writeFile(
@@ -216,7 +215,6 @@ describe('disk-refresh loop', () => {
       // State must exist BEFORE start: the immediate baseline tick reads
       // it asynchronously (an empty baseline would fabricate events).
       await writeFile(statePath, JSON.stringify({goals: [snapshot()]}));
-      loop.seedBaseline([snapshot()]);
       await loop.tick();
       for (let i = 0; i < 3; i++) {
         await writeFile(
@@ -249,7 +247,6 @@ describe('disk-refresh loop', () => {
       // State must exist BEFORE start: the immediate baseline tick reads
       // it asynchronously (an empty baseline would fabricate events).
       await writeFile(statePath, JSON.stringify({goals: [snapshot()]}));
-      loop.seedBaseline([snapshot()]);
       await loop.tick();
       expect(events).toHaveLength(0);
       await rm(statePath); // whole file gone — unreadable, NOT a legal clear
@@ -278,7 +275,6 @@ describe('disk-refresh loop', () => {
       // State must exist BEFORE start: the immediate baseline tick reads
       // it asynchronously (an empty baseline would fabricate events).
       await writeFile(statePath, JSON.stringify({goals: [snapshot()]}));
-      loop.seedBaseline([snapshot()]);
       await loop.tick();
       await writeFile(statePath, '{not valid json'); // transient torn write
       await loop.tick();
@@ -327,28 +323,15 @@ describe('disk-refresh loop', () => {
 
       const events: GoalTuiEvent[] = [];
       const store = createTuiStateStore();
-      // Hydrate the store the way the companion does at boot: seedBaseline is
-      // SILENT by design (it sets the diff baseline but never fires events), so
-      // the goals must be applied here for "the dashboard never empties" to be
-      // observable on the store.
-      for (const snap of [snapA, snapB]) {
-        store.applyEvent({
-          kind: 'create',
-          sessionID: snap.sessionID,
-          goalId: snap.goalId,
-          snapshot: {...snap, origin: 'disk'},
-          timestamp: Date.now(),
-        });
-      }
       const loop = createDiskRefreshLoop({
         directory: dir,
         store,
         intervalMs: 20,
         onEvent: e => events.push(e),
       });
-      loop.seedBaseline([snapA, snapB]);
       await loop.tick();
       expect(events).toHaveLength(0);
+      expect(store.getAllSnapshots().map(s => s.goalId)).toEqual(['gA', 'gB']);
 
       // Torn B, healthy A removes its goal.
       await writeFile(pathB, '{torn garbage');
@@ -400,7 +383,6 @@ describe('disk-refresh loop', () => {
       });
       const base = snapshot({revision: 5, totalTokens: 100});
       await writeFile(statePath, JSON.stringify({goals: [base]}));
-      loop.seedBaseline([base]);
       await loop.tick();
       expect(events).toHaveLength(0);
 

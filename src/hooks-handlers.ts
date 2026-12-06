@@ -220,7 +220,30 @@ export function createChatMessageHook(
       // The control boundary cancels stale work without changing goal status.
       // Pending terminal requests are persisted independently of revisions;
       // durably remove them so recovery cannot restore the superseded claim.
-      if (clearedPendingIntent) await session?.persist();
+      // Also clear any pending attestation retry so pollTick honors normal
+      // grace/quiet windows while the human turn executes.
+      let clearedRetry = false;
+      for (const machine of machines) {
+        const g = machine.snapshot();
+        if (
+          (g.status === 'active' || g.finalizing) &&
+          (g.attestationRetryAt ?? 0) > 0
+        ) {
+          const res = await machine.mutate(
+            goal => {
+              goal.attestationRetryAt = 0;
+            },
+            {
+              source: 'chat-message',
+              detail: 'Cleared pending attestation retry on human steering',
+              skipRevision: true,
+              skipPersist: true,
+            },
+          );
+          if (res.ok) clearedRetry = true;
+        }
+      }
+      if (clearedPendingIntent || clearedRetry) await session?.persist();
       return;
     }
 
@@ -301,13 +324,7 @@ export function createSystemTransformHook(
     const systemBlocks = Array.isArray(output.system) ? [...output.system] : [];
 
     // Preserve prompt prefix cache across turns by avoiding turn-volatile fields.
-    const availability =
-      deps.verifierAvailability ??
-      (deps.verifierConfigured === undefined
-        ? 'unavailable'
-        : deps.verifierConfigured
-          ? 'configured'
-          : 'unavailable');
+    const availability = deps.verifierAvailability ?? 'unavailable';
 
     // Deduplicate by goal ID rather than exact string equality in case the host
     // modifies injected prompt blocks.
@@ -565,6 +582,7 @@ export function createEventHook(
               g.lastCountedProgressMessageID = '';
               g.stalledTurnCounted = false;
               g.lastNoToolCallMessageID = '';
+              g.lastTriagedAssistantMessageID = '';
             },
             {
               source: 'system-transform',

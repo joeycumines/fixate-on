@@ -47,32 +47,16 @@ export interface CompletionVerdict {
   evidence: string[];
 }
 
-const VERDICT_FIELD_MAX = {
-  task_id: 256,
-  candidate: 256,
-  fingerprint: 256,
-  outstanding_items: 32,
-  outstanding_item: 500,
-  evidence_items: 64,
-  evidence_item: 500,
-} as const;
-
-function boundedString(value: unknown, max: number): value is string {
-  if (typeof value !== 'string') return false;
-  const length = Array.from(value).length;
-  return length >= 1 && length <= max;
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
-function boundedStrings(
-  value: unknown,
-  limit: number,
-  itemMax: number,
-): string[] {
-  if (!Array.isArray(value) || value.length > limit) {
+function parseStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) {
     throw new Error('invalid verdict array');
   }
   return value.map(item => {
-    if (!boundedString(item, itemMax)) {
+    if (!nonEmptyString(item)) {
       throw new Error('invalid verdict item');
     }
     return item;
@@ -80,18 +64,19 @@ function boundedStrings(
 }
 
 /**
- * Parse and validate a completion verdict from verifier stdout.
+ * Parse and validate a completion verdict from verifier output.
  *
- * Enforces stricter rules than the schema alone:
- * - Rejects unknown fields (whitelist of 7 keys).
- * - COMPLETE/CANCELLED require outstanding.length === 0.
- * - WORKING/BLOCKED/NEEDS_INPUT require outstanding.length >= 1.
- * - All states require evidence.length >= 1.
- * - Bounds: task_id/candidate/fingerprint ≤256, outstanding ≤32×500,
- * evidence ≤64×500.
+ * Enforces semantic invariants without arbitrary formatting traps:
+ * - `schema_version` defaults to 1 if omitted; any explicit value other than 1 is rejected.
+ * - `state` must be one of the 5 terminal states; `task_id` must be a non-empty string.
+ * - COMPLETE/CANCELLED require `outstanding` to be empty (or omitted).
+ * - WORKING/BLOCKED/NEEDS_INPUT require `outstanding` to have at least one non-empty string.
+ * - All states require `evidence` to have at least one non-empty string.
+ * - Unknown extra keys from chatty verifier models are ignored rather than discarding a valid verdict.
+ * - No arbitrary character-length or item-count caps on `evidence` or `outstanding`.
  *
- * Throws on any violation. The caller treats a throw as a verifier
- * failure (fail-closed → bounded recovery or escalate).
+ * Throws on any structural or semantic violation. The caller treats a throw
+ * as a verifier failure (fail-closed → bounded recovery or escalate).
  */
 export function parseVerdict(stdout: string): CompletionVerdict {
   const value: unknown = JSON.parse(stdout);
@@ -99,22 +84,10 @@ export function parseVerdict(stdout: string): CompletionVerdict {
     throw new Error('verdict must be an object');
   }
   const record = value as Record<string, unknown>;
-  const allowed = new Set([
-    'schema_version',
-    'task_id',
-    'state',
-    'candidate',
-    'fingerprint',
-    'outstanding',
-    'evidence',
-  ]);
-  if (Object.keys(record).some(key => !allowed.has(key))) {
-    throw new Error('verdict has unsupported fields');
-  }
   const state = record.state;
   if (
-    record.schema_version !== 1 ||
-    !boundedString(record.task_id, VERDICT_FIELD_MAX.task_id) ||
+    (record.schema_version !== undefined && record.schema_version !== 1) ||
+    !nonEmptyString(record.task_id) ||
     (state !== 'COMPLETE' &&
       state !== 'WORKING' &&
       state !== 'BLOCKED' &&
@@ -127,30 +100,18 @@ export function parseVerdict(stdout: string): CompletionVerdict {
   // A judge cannot compute them, so requiring them would convert a formatting
   // slip into a lost verdict; the host stamps its own capture onto a judge's
   // verdict, and the post-run re-capture serves as the authoritative mutation fence.
-  // Missing values default to empty strings, which will be rejected downstream
-  // if an explicit identity match against host capture is required.
-  const verdictCandidate = boundedString(
-    record.candidate,
-    VERDICT_FIELD_MAX.candidate,
-  )
-    ? (record.candidate as string)
+  const verdictCandidate = nonEmptyString(record.candidate)
+    ? record.candidate
     : '';
-  const verdictFingerprint = boundedString(
-    record.fingerprint,
-    VERDICT_FIELD_MAX.fingerprint,
-  )
-    ? (record.fingerprint as string)
+  const verdictFingerprint = nonEmptyString(record.fingerprint)
+    ? record.fingerprint
     : '';
-  const outstanding = boundedStrings(
-    record.outstanding,
-    VERDICT_FIELD_MAX.outstanding_items,
-    VERDICT_FIELD_MAX.outstanding_item,
-  );
-  const evidence = boundedStrings(
-    record.evidence,
-    VERDICT_FIELD_MAX.evidence_items,
-    VERDICT_FIELD_MAX.evidence_item,
-  );
+  const outstanding =
+    record.outstanding === undefined &&
+    (state === 'COMPLETE' || state === 'CANCELLED')
+      ? []
+      : parseStringList(record.outstanding);
+  const evidence = parseStringList(record.evidence);
   if (
     evidence.length === 0 ||
     ((state === 'COMPLETE' || state === 'CANCELLED') &&
@@ -161,7 +122,7 @@ export function parseVerdict(stdout: string): CompletionVerdict {
   }
   return {
     schema_version: 1,
-    task_id: record.task_id as string,
+    task_id: record.task_id,
     state: state as TerminalState,
     candidate: verdictCandidate,
     fingerprint: verdictFingerprint,

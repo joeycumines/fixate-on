@@ -45,21 +45,15 @@ token.
    satisfy this today, and the publish job fails loudly rather than silently if
    that stops being true.
 
-Mark three of the four CI jobs as required status checks on `main`. GitHub
-shows the job's `name:`, not its id, so look for **Lockfile is in sync**,
-**Check** and **Contracts**.
-
-Leave the fourth — the `platform` matrix, which GitHub shows as three separate
-checks, **Filesystem (ubuntu-latest)**, **Filesystem (macos-latest)** and
-**Filesystem (windows-latest)** — unrequired, deliberately. A flaky Windows runner
-should not be able to block a release on a plugin whose behaviour is
-platform-independent above the two filesystem suites; it still runs, and still
-reports. If a release ever *does* depend on it, promote it then.
+Mark the CI workflow checks as required status checks on `main`: **ci** (from
+`.github/workflows/ci.yml`) and **JavaScript and TypeScript** (from
+`.github/workflows/codeql.yml`).
 
 ## Prepare
 
 1. Work on a branch based on `main`. `main` is what CI runs on.
-2. Update the version in `package.json`. Nothing else carries a version —
+2. Update the version in `package.json`. Nothing else the build reads carries a
+   version —
    `bun.lock` records the package *name*, not its version, and
    `packageManager` records the bun version.
 3. Record any change to the compatibility floor or the public tool surface
@@ -72,7 +66,7 @@ reports. If a release ever *does* depend on it, promote it then.
    bun run release:check
    ```
 
-   `release:check` and the CI `contracts` job run the same gate — bundle,
+   `release:check` and the CI `ci` job run the same gate — bundle,
    check, dependency audit — so a green local gate and a green CI run mean the
    same thing.
 
@@ -83,24 +77,21 @@ reports. If a release ever *does* depend on it, promote it then.
    tar -tzf dist/fixate-on-1.0.0.tgz | sort
    ```
 
-   Count the files and check the bundles are fresh (rebuilt by step 4):
+   Check the member list and confirm the bundles are fresh (rebuilt by the previous step):
 
    ```sh
-   # 11 files (bun pm pack emits no package/ root directory entry)
-   tar -tzf dist/fixate-on-1.0.0.tgz | grep -v '/$' | wc -l
-   # the three bundles, freshly built
+   tar -tzf dist/fixate-on-1.0.0.tgz | sed 's|^package/||' | sort
    tar -tzf dist/fixate-on-1.0.0.tgz | grep '^package/plugin/fixate-on/'
    ```
 
-    Expect **11** files:
+   Expect only these files:
 
-   - `package.json` (1)
-   - the three generated bundles under `plugin/fixate-on/` (3)
-   - the three published type declarations (3)
-   - `completion-verdict.schema.json`, the judge verdict wire contract (1)
-   - the integration document a host author needs (1):
-     `docs/tui-integration.md`
-   - `README.md`, `LICENSE` (2)
+   - `package.json`
+   - generated bundles under `plugin/fixate-on/`: `plugin.js` and `tui.js`
+   - published type declarations: `index.d.ts` and `tui.d.ts`
+   - `completion-verdict.schema.json`, the judge verdict wire contract
+   - `docs/tui-integration.md`, the companion integration guide
+   - `README.md` and `LICENSE`
 
    Nothing from `src/`, `test/`, `examples/`, `.github/` or
    `hack/`, and not the maintainer's own runbook: `files` lists
@@ -120,8 +111,25 @@ reports. If a release ever *does* depend on it, promote it then.
     Do not record a size. `bun pm pack --destination <dir>` prints
     `Packed size`; any number written down here is wrong the moment a dependency or a document changes.
 
+6. Install the artifact on real hosts. A local directory does not exercise the
+   hosts' npm cache, entrypoint resolution or module bridge, so a package can
+   work from a checkout and fail for every user:
+
+   ```sh
+   bun hack/verify-npm-direct.ts
+   ```
+
+   It packs the tarball, serves it from a throwaway registry, and drives the
+   installed `opencode` and `opencode2` through a private tmux server: npm
+   install on both hosts and the local checkout on 2.x. It needs `tmux` and
+   network access to npmjs.org, and makes no model request.
+
    This is the last point at which a bad artifact is cheap to catch — the
    workflow publishes the bytes the gate produced, unchanged.
+
+   For full interactive TUI, command, visual, and real-model verification across
+   OpenCode 1.x and 2.x before tagging, follow
+   [the release test plan](release-test-plan.md).
 
 ## The safety nets, and what each one actually covers
 
@@ -265,9 +273,9 @@ To check a tarball before publishing it, read its member list against the
 expected shape from the Prepare section:
 
 ```sh
-   tar -tzf dist/fixate-on-X.Y.Z.tgz | sed 's|^package/||' | sort
-# The count, the three generated bundles, and no
-# scripts/e2e-harness/.
+tar -tzf dist/fixate-on-X.Y.Z.tgz | sed 's|^package/||' | sort
+# Expected published files, freshly built plugin.js and tui.js bundles, and no
+# src/, test/, or hack/.
 ```
 
 Use this to recover, then fix the configuration before the next release. Prefer

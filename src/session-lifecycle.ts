@@ -494,6 +494,12 @@ export async function autoPromoteOwned(
           g.promptFailures = 0;
           g.recoveryTurns = 0;
           g.unchangedResults = 0;
+          g.attestationFaults = 0;
+          g.attestationRetryAt = 0;
+          g.lastTriagedAssistantMessageID =
+            focused?.state.lastAssistantMessageID ||
+            g.lastAssistantMessageID ||
+            '';
           g.lastCandidate = null;
           g.lastFingerprint = null;
           g.blockedTurns = 0;

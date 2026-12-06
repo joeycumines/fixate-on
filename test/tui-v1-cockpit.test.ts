@@ -1,10 +1,15 @@
-import {describe, expect, it} from 'bun:test';
+import {afterEach, describe, expect, it} from 'bun:test';
 import {mkdir, mkdtemp, writeFile} from 'node:fs/promises';
 import {writeSessionState} from './tui-fixture.ts';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import GoalTuiPluginDefault from '../src/tui.ts';
+import GoalTuiPluginDefault from '../src/tui-v1.ts';
 import {PRODUCT_DISPLAY_NAME} from '../src/tui-components.ts';
+
+const disposers: Array<() => void> = [];
+afterEach(() => {
+  for (const dispose of disposers.splice(0).reverse()) dispose();
+});
 
 const initTui = GoalTuiPluginDefault.tui as (
   api: unknown,
@@ -147,7 +152,7 @@ function createMockApi() {
   };
 
   // Deterministic effect signalling. `chainReplace` defers its reopen by
-  // CHAIN_REOPEN_MS past the host auto-clear (src/tui.ts) and `sendGoalCommand`
+  // CHAIN_REOPEN_MS past the host auto-clear (src/tui-v1.ts) and `sendGoalCommand`
   // is fire-and-forget, so a test cannot know when a chained dialog or a
   // dispatch landed without either sleeping (a race against a fixed deadline —
   // exactly the flake the user banned weakening away on 2026-09-24) or awaiting the
@@ -285,7 +290,9 @@ function createMockApi() {
       notify: () => ({ok: true}),
     },
     lifecycle: {
-      onDispose: () => {},
+      onDispose: (fn: () => void) => {
+        disposers.push(fn);
+      },
     },
     _layer: null as {commands: MockLayerCommand[]} | null,
   };

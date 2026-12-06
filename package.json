@@ -1,6 +1,6 @@
 {
   "name": "fixate-on",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A goal-tracking plugin for OpenCode: holds an objective in context, auto-continues idle sessions, and checks completion claims before settling them.",
   "license": "MIT",
   "author": {
@@ -35,11 +35,6 @@
       "import": "./plugin/fixate-on/plugin.js",
       "default": "./plugin/fixate-on/plugin.js"
     },
-    "./tui-v2": {
-      "types": "./tui-v2.d.ts",
-      "import": "./plugin/fixate-on/tui-v2.js",
-      "default": "./plugin/fixate-on/tui-v2.js"
-    },
     ".": {
       "types": "./index.d.ts",
       "import": "./plugin/fixate-on/plugin.js",
@@ -50,7 +45,6 @@
     "plugin",
     "index.d.ts",
     "tui.d.ts",
-    "tui-v2.d.ts",
     "completion-verdict.schema.json",
     "docs/tui-integration.md",
     "README.md",
@@ -58,14 +52,14 @@
   ],
   "sideEffects": false,
   "scripts": {
-    "test": "bun test test/*.test.ts",
+    "test": "bun test ./test/*.test.ts",
     "type:check": "bunx tsc --noEmit",
     "lint": "gts lint && eslint \"*.cjs\"",
     "fix": "gts fix",
     "bundle": "bun run scripts/bundle.ts",
     "clean:bundle": "rm -rf plugin/fixate-on",
-    "check": "bunx tsc --noEmit && bun test test/*.test.ts && bun run lint",
-    "test:coverage": "bun test --coverage test/*.test.ts",
+    "check": "bunx tsc --noEmit && bun test ./test/*.test.ts && bun run lint",
+    "test:coverage": "bun test --coverage ./test/*.test.ts",
     "release:check": "bun run bundle && bun run check && bun run audit",
     "audit": "bun audit",
     "prepack": "bun run bundle",
@@ -73,7 +67,7 @@
   },
   "engines": {
     "bun": ">=1.0.0",
-    "opencode": ">=1.17.18 <2"
+    "opencode": ">=1.17.18 <3"
   },
   "publishConfig": {
     "access": "public",
@@ -82,7 +76,7 @@
   "packageManager": "bun@1.4.2",
   "peerDependencies": {
     "@opencode-ai/plugin": ">=1.17.18 <2",
-    "@opentui/solid": ">=0.5.4",
+    "@opentui/solid": ">=0.4.3",
     "solid-js": ">=1.9"
   },
   "dependencies": {
@@ -100,7 +94,7 @@
     "typescript": "5.9.3"
   },
   "overrides": {
-    "cross-spawn": "7.1.0",
+    "cross-spawn": "^7.1.2",
     "toml": ">=5.0.1",
     "js-yaml": ">=4.3.2",
     "brace-expansion": ">=5.0.9",
@@ -109,7 +103,7 @@
     "seroval": "~1.6.11",
     "effect": "4.0.0-beta.103",
     "glob": "^14.0.2",
-    "minimatch@>=7 <11.0.1": "^11.0.1",
+    "minimatch@>=7 <11.0.10": "^11.0.10",
     "zod": "4.6.7"
   },
   "peerDependenciesMeta": {

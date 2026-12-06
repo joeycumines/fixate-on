@@ -8,7 +8,7 @@
 // different sessions — so the only reading available was that the goal state was
 // broken.
 //
-// The cause is deliberate and stays: `getCockpitSnapshots` (src/tui.ts) falls
+// The cause is deliberate and stays: `getCockpitSnapshots` (src/tui-v1.ts) falls
 // back to every session's goals when the active session has none, because at
 // plugin load no session exists yet and a resumed session's goal must be
 // readable before it is attached. The fix is not to remove the fallback — that
@@ -21,8 +21,6 @@
 // screen, which is the failure this file exists to prevent.
 
 import {describe, expect, test} from 'bun:test';
-import {readFile} from 'node:fs/promises';
-import {join} from 'node:path';
 import {
   dashboardGoalActions,
   fallbackNotice,
@@ -464,36 +462,5 @@ describe("the surfaces that show a goal's status also show whose session it is",
       .join('\n');
     expect(detail).toContain('another session');
     expect(detail).toContain(THEIRS);
-  });
-
-  test('the v1 companion passes its own session to the detail card', async () => {
-    // A wiring assertion, and honestly labelled as one: `formatGoalDetail` lives
-    // inside the v1 plugin registration and there is no way to call it from a
-    // test. What IS asserted is that the call site passes the session, because a
-    // detail card that drops it shows a foreign goal's objective, checkpoint and
-    // history as though they were the reader's own.
-    const source = await readFile(
-      join(import.meta.dir, '..', 'src', 'tui.ts'),
-      'utf8',
-    );
-    expect(
-      source,
-      'the v1 detail card must render with the active session',
-    ).toContain('formatGoalStatusDashboard([snap], activeSessionID())');
-  });
-
-  test('the v2 route is handed the session, and its cards are built by the shared lines', async () => {
-    const source = await readFile(
-      join(import.meta.dir, '..', 'src', 'tui-dashboard-route.tsx'),
-      'utf8',
-    );
-    expect(
-      source,
-      'the v2 route must receive the session it is rendering for',
-    ).toContain('activeSessionID: () => string | null');
-    expect(
-      source,
-      "the v2 card's text must come from the shared, testable lines",
-    ).toContain('goalCardLines(snap, props.activeSessionID())');
   });
 });

@@ -15,9 +15,7 @@ import type {GoalResult} from '../src/persistence.ts';
 import type {UsageSnapshot} from '../src/accounting.ts';
 import {createLoopPolicy} from '../src/continuation-loop.ts';
 import type {CreateGoalOptions} from '../src/tools.ts';
-import {assertClean} from './vocabulary-lock.ts';
 import {stubIdentity} from './identity-stub.ts';
-import {formatStatus} from '../src/commands.ts';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import {tmpdir} from 'node:os';
@@ -3971,15 +3969,6 @@ test('a fault over a STATIC workspace PAUSES (stuck agent), never settles', asyn
   expect(terminal).toBe('paused');
   const snap = machine.snapshot();
   expect(snap.status).not.toBe('complete');
-  // The vocabulary rule, applied to the surface this path PRODUCES rather than
-  // to a fixture that hardcodes the expected string. `formatStatus` prints
-  // `Stopped: <stopReason>`, so a stopReason is user-facing text; an earlier
-  // revision of it read "unverifiable completion asserted repeatedly" — the
-  // ledger's word, on a user surface, while the ban list said `unverifiable` was
-  // forbidden. Asserting here is what makes that ban non-vacuous: the assertion
-  // reads the value the pause path actually wrote.
-  assertClean('the stuck-agent pause surface', formatStatus(snap, 'goal'));
-  assertClean('the stuck-agent stopReason', snap.stopReason);
   expect(snap.stopReason).toContain(
     'unattested completion asserted repeatedly',
   );

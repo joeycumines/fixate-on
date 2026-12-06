@@ -24,6 +24,10 @@ export interface SessionApi {
     options?: PromptAsyncOptions,
   ) => Promise<{error?: {name?: string}}>;
   abort?: (sessionID: string) => Promise<unknown>;
+  generate?: (
+    sessionID: string,
+    input: {prompt: string},
+  ) => Promise<{text: string}>;
 }
 
 export interface HookDeps {
@@ -38,13 +42,8 @@ export interface HookDeps {
   completionJudge?: JudgeRef | null;
   /** Dependencies for the verifier-centric completion gate. */
   completionGate?: CompletionGateDeps | null;
-  /**
-   * Capability level the runtime advertises prior to contract-specific verifier resolution.
-   * `may-auto-detected` indicates discovery (e.g., test commands/Makefile) runs on completion.
-   */
+  /** Verifier availability advertised in the goal system prompt. */
   verifierAvailability?: VerifierAvailability;
-  /** @deprecated Use verifierAvailability instead. Kept for backwards compatibility. */
-  verifierConfigured?: boolean;
   /** Host workspace directory used when a goal has not yet captured its CWD. */
   workspaceDirectory?: string;
   warnTurnsRemaining?: number;

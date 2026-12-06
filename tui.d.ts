@@ -1,17 +1,26 @@
 /**
  * Type declarations for the TUI companion entrypoint (`fixate-on/tui`).
  *
- * The TUI companion is a separate `TuiPluginModule` (has `tui`, no `server`),
- * mutually exclusive with the server `PluginModule` in `index.d.ts`. Register
- * both as separate plugin entries in `opencode.json`:
+ * The default export serves both host generations: OpenCode 1.x calls `tui`,
+ * OpenCode 2.x calls `setup`. Configure it by package name, never by subpath:
  *
- * ```json
- * "plugin": [
- *   "fixate-on",
- *   ["fixate-on/tui", { "logLevel": "info" }]
- * ]
- * ```
+ * - 1.x: `"plugin": ["fixate-on"]` in `tui.json`
+ * - 2.x: loaded automatically with the server plugin; `cli.json` is optional
  */
+
+/** The v2 TUI plugin context supplied by the OpenCode host. */
+export type GoalTuiPluginV2Context = unknown;
+
+/** The v2 TUI plugin module's setup function. */
+export type GoalTuiPluginV2Setup = (
+  context: GoalTuiPluginV2Context,
+) => Promise<void | (() => void)>;
+
+/** Named v2 plugin export consumed by integrations. */
+export declare const GoalTuiPluginV2: {
+  id: 'fixate-on-tui';
+  setup: GoalTuiPluginV2Setup;
+};
 
 /**
  * Options for the TUI companion plugin. All fields are optional — the TUI
@@ -30,11 +39,18 @@ export interface GoalTuiPluginOptions {
    * process working directory.
    */
   directory?: string;
+
+  /**
+   * Where goal state lives, relative to the workspace or absolute. On 1.x, set
+   * it to match the server plugin's `stateRoot`. On 2.x the companion asks the
+   * server plugin instead, and a value here overrides that answer.
+   */
+  stateRoot?: string;
 }
 
 /**
- * The TUI companion plugin function. Called by OpenCode's TUI plugin loader
- * when `fixate-on/tui` is registered. Subscribes to host events,
+ * The 1.x TUI companion function. Called by the OpenCode 1.x TUI plugin loader
+ * when `fixate-on` is registered in `tui.json`. Subscribes to host events,
  * feeds them into the shared TuiStateStore, and exposes the store for view
  * components and keymap handlers.
  */
@@ -45,13 +61,15 @@ export declare function GoalTuiPlugin(
 ): Promise<void>;
 
 /**
- * Default export consumed by OpenCode's TUI plugin loader:
- * `{ "fixate-on/tui": { ... } }` in `opencode.json` resolves `id`
- * and calls `tui` to initialize the TUI companion.
+ * Default export consumed by both TUI plugin loaders. Each host reads its own
+ * entrypoint and ignores the other.
  */
 declare const goalTuiPluginModule: {
   id: 'fixate-on-tui';
+  /** OpenCode 1.x entrypoint. */
   tui: typeof GoalTuiPlugin;
+  /** OpenCode 2.x entrypoint. */
+  setup: GoalTuiPluginV2Setup;
 };
 
 export default goalTuiPluginModule;

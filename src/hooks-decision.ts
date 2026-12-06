@@ -13,6 +13,11 @@ import type {HookDeps, SessionContext} from './hooks-types.ts';
 import {executeContinuation} from './hooks-continuation.ts';
 import {createGoalWorkScope} from './goal-work-scope.ts';
 import {scanPrematureExit} from './stop-guard.ts';
+import {
+  buildIdleTriagePrompt,
+  parseIdleTriageResponse,
+  shouldRunIdleTriage,
+} from './idle-triage.ts';
 import {runCompletionGate} from './completion-gate-run.ts';
 import {buildContinueMessage, renderStopLimit} from './steering.ts';
 import {
@@ -26,7 +31,72 @@ import {
   type RecoveryState,
 } from './completion-gate.ts';
 import {determinePressureRung} from './recovery-pressure.ts';
+import {capString, MAX_GOAL_META_LENGTH} from './persistence.ts';
 import {GOAL_TUI_METADATA_KEY} from './tui-state.ts';
+
+/** Upper bound for advisory warm-cache idle triage so a hung provider never deadlocks `activeContinues`. */
+export const IDLE_TRIAGE_TIMEOUT_MS = 30_000;
+
+interface BoundedIdleTriageOutcome {
+  text: string;
+  aborted: boolean;
+  timedOut: boolean;
+  failed: boolean;
+  error?: unknown;
+}
+
+async function runBoundedIdleTriage(
+  generate: NonNullable<HookDeps['sessionApi']['generate']>,
+  sessionID: string,
+  prompt: string,
+  runtime: HookDeps['runtime'],
+  timeoutMs: number,
+): Promise<BoundedIdleTriageOutcome> {
+  const existing = runtime?.continuationControllers.get(sessionID);
+  if (existing && !existing.signal.aborted) {
+    existing.abort();
+  }
+  const controller = new AbortController();
+  runtime?.continuationControllers.set(sessionID, controller);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const raceControl = new Promise<BoundedIdleTriageOutcome>(resolve => {
+    if (controller.signal.aborted) {
+      resolve({text: '', aborted: true, timedOut: false, failed: false});
+      return;
+    }
+    onAbort = () =>
+      resolve({text: '', aborted: true, timedOut: false, failed: false});
+    controller.signal.addEventListener('abort', onAbort, {once: true});
+    timer = setTimeout(() => {
+      resolve({text: '', aborted: false, timedOut: true, failed: false});
+    }, timeoutMs);
+  });
+  try {
+    const genPromise: Promise<BoundedIdleTriageOutcome> = Promise.resolve()
+      .then(() => generate(sessionID, {prompt}))
+      .then(result => ({
+        text: result?.text ?? '',
+        aborted: controller.signal.aborted,
+        timedOut: false,
+        failed: false,
+      }))
+      .catch(error => ({
+        text: '',
+        aborted: controller.signal.aborted,
+        timedOut: false,
+        failed: !controller.signal.aborted,
+        error,
+      }));
+    return await Promise.race([genPromise, raceControl]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort) controller.signal.removeEventListener('abort', onAbort);
+    if (runtime?.continuationControllers.get(sessionID) === controller) {
+      runtime.continuationControllers.delete(sessionID);
+    }
+  }
+}
 
 export async function executeDecision(
   decision: ContinuationDecision,
@@ -34,22 +104,113 @@ export async function executeDecision(
   session: SessionContext,
   machine: GoalStateMachine,
   deps: HookDeps,
-  opts: {repetitionWarning?: boolean; inheritedAgent?: string} = {},
+  opts: {
+    repetitionWarning?: boolean;
+    inheritedAgent?: string;
+    triageTimeoutMs?: number;
+  } = {},
 ): Promise<void> {
   const {sessionApi} = deps;
   const scope = createGoalWorkScope(sessionID, session, machine, deps);
 
   switch (decision.type) {
-    case 'continue':
+    case 'continue': {
+      let triageNextStep: string | undefined;
+      const goal = machine.snapshot();
+      const preTriageAssistantID = goal.lastAssistantMessageID;
+      if (
+        !decision.budgetLimit &&
+        deps.completionGate &&
+        typeof sessionApi.generate === 'function' &&
+        preTriageAssistantID &&
+        goal.lastTriagedAssistantMessageID !== preTriageAssistantID &&
+        shouldRunIdleTriage(goal, goal.lastAssistantText || '')
+      ) {
+        const triageOutcome = await runBoundedIdleTriage(
+          sessionApi.generate,
+          sessionID,
+          buildIdleTriagePrompt(goal),
+          deps.runtime,
+          opts.triageTimeoutMs ?? IDLE_TRIAGE_TIMEOUT_MS,
+        );
+        if (triageOutcome.aborted) return;
+        if (triageOutcome.failed) {
+          await deps.logError(
+            'Idle triage failed; falling back to continuation',
+            triageOutcome.error,
+          );
+        }
+        if (!scope.current()) return;
+        const postTriageGoal = machine.snapshot();
+        if (
+          postTriageGoal.lastAssistantMessageID !== preTriageAssistantID ||
+          postTriageGoal.condition !== goal.condition ||
+          !shouldRunIdleTriage(
+            postTriageGoal,
+            postTriageGoal.lastAssistantText || '',
+          )
+        ) {
+          return;
+        }
+        if (
+          !(await scope.mutate(
+            g => {
+              g.lastTriagedAssistantMessageID = preTriageAssistantID;
+            },
+            {
+              source: 'idle-handler',
+              detail: 'Recorded idle triage turn',
+              skipRevision: true,
+              skipPersist: true,
+            },
+          ))
+        ) {
+          return;
+        }
+        const triage = parseIdleTriageResponse(triageOutcome.text);
+        if (
+          triage.kind === 'claiming-complete' ||
+          triage.kind === 'claiming-blocked'
+        ) {
+          await runCompletionGate({
+            goal: machine.snapshot(),
+            machine,
+            session,
+            sessionID,
+            deps: {...deps, completionGate: deps.completionGate},
+            triageReason: null,
+            preRunAssistantID: preTriageAssistantID,
+            claimedStatus:
+              triage.kind === 'claiming-blocked' ? 'blocked' : 'complete',
+            sendRecoveryPrompt: a =>
+              sendRecoveryPrompt(
+                a.sessionID,
+                session,
+                a.machine,
+                deps,
+                a.verdict,
+                a.recovery,
+                a.nextState,
+                a.phraseReason,
+                a.claimText,
+              ),
+          });
+          return;
+        }
+        if (triage.kind === 'working' && triage.nextStep) {
+          triageNextStep = triage.nextStep;
+        }
+      }
       await executeContinuation(
         decision,
         sessionID,
         session,
         machine,
         deps,
-        opts,
+        triageNextStep ? {...opts, triageNextStep} : opts,
       );
       return;
+    }
 
     case 'wait':
       // A human turn is pending. Hold this idle without touching state: the goal
@@ -444,6 +605,10 @@ export async function sendRecoveryPrompt(
   const scope = createGoalWorkScope(sessionID, session, machine, deps);
   const goal = machine.snapshot();
   if (goal.status !== 'active' && !goal.finalizing) return;
+  const recoverySummary = capString(
+    `Recovery ${recovery.recoveryTurns}/${recovery.maxRecoveryTurns}: ${verdict.outstanding.join('; ')}`,
+    MAX_GOAL_META_LENGTH,
+  );
   // Persist updated recovery state on the goal for crash resilience.
   if (
     !(await scope.mutate(
@@ -453,7 +618,7 @@ export async function sendRecoveryPrompt(
         g.lastCandidate = nextState.lastCandidate;
         g.lastFingerprint = nextState.lastFingerprint;
         g.continuationClaim = null;
-        g.lastStatus = `Recovery ${recovery.recoveryTurns}/${recovery.maxRecoveryTurns}: ${verdict.outstanding.join('; ')}`;
+        g.lastStatus = recoverySummary;
       },
       {
         source: 'update_goal',
@@ -495,10 +660,7 @@ export async function sendRecoveryPrompt(
   if (!(await scope.persist()) || !scope.current()) return;
 
   if (deps.announceGoalDecision) {
-    await deps.announceGoalDecision(
-      sessionID,
-      `Recovery ${recovery.recoveryTurns}/${recovery.maxRecoveryTurns}: ${verdict.outstanding.join('; ')}`,
-    );
+    await deps.announceGoalDecision(sessionID, recoverySummary);
   }
   if (!scope.current()) return;
 

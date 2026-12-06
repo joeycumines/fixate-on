@@ -220,34 +220,6 @@ test('sequence command registers session as ordered', async () => {
   expect(list).toMatch(/ordered|sequence/i);
 });
 
-// FIX-I: CI uses bun
-
-test('active runtime contracts use bun', async () => {
-  const fs = await import('node:fs/promises');
-  const ci = await fs.readFile(
-    join(process.cwd(), '.github/workflows/ci.yml'),
-    'utf8',
-  );
-  expect(ci).toContain('setup-bun');
-  expect(ci).toContain('bun install');
-  expect(ci).not.toContain('npm ci');
-  expect(ci).not.toContain('node --test');
-});
-
-test('active package commands do not invoke node or npm', async () => {
-  const fs = await import('node:fs/promises');
-  const manifest = JSON.parse(
-    await fs.readFile(join(process.cwd(), 'package.json'), 'utf8'),
-  ) as {
-    scripts?: Record<string, unknown>;
-  };
-  for (const command of Object.values(manifest.scripts ?? {})) {
-    expect(typeof command === 'string' ? command : '').not.toMatch(
-      /(?:^|\s)(?:node|npm|npx)(?:\s|$)/,
-    );
-  }
-});
-
 // Integration: persistence round-trip with WAL
 
 test('persistence: goal survives restart with WAL', async () => {

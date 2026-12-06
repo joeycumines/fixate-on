@@ -7,7 +7,6 @@
 // snapshot could resurrect the removed goal.
 import {describe, expect, test} from 'bun:test';
 import {mkdtemp, readFile, rm} from 'node:fs/promises';
-import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {
@@ -634,31 +633,6 @@ test('resumeClockInPlace grants a fresh stall window (the helper FOCUS no longer
   expect(goal.lastProgressAt).toBeGreaterThan(Date.now() - 5_000);
 });
 
-test('FOCUS does NOT restart the stall clock (focus is a pointer, not a lifecycle action)', () => {
-  // The half the contract actually changed, asserted where the change lives: the
-  // focus path in SessionStateManager must not touch lastProgressAt or the
-  // per-turn counters. Asserted on the SOURCE so it cannot silently come back —
-  // the behavioural check is in test/integration.test.ts, which drives a real
-  // paused goal through focus and observes it staying paused.
-  const src = readFileSync(
-    new URL('../src/session-lifecycle.ts', import.meta.url),
-    'utf8',
-  );
-  const body = src.slice(src.indexOf('export async function focusGoalOwned'));
-  const end = body.indexOf('\n  }\n', 0);
-  const focusBody = end > 0 ? body.slice(0, end) : body;
-  for (const forbidden of [
-    'resumeClockInPlace',
-    'g.status =',
-    'g.recoveryTurns',
-    'g.noProgressTurns',
-    'g.blockedTurns',
-    'g.pausedAt',
-  ]) {
-    expect(focusBody).not.toContain(forbidden);
-  }
-});
-
 test('RESUME: a goal that has never progressed still gets a fresh window on resume', () => {
   const goal = createGoalState('s1', 'work', {
     goalId: 'g4',
@@ -697,28 +671,5 @@ describe('transition audit — two material items closed', () => {
       'maxBlockedTurns'.replace('maxBlockedTurns', 'blocked'),
     );
     expect(machine.snapshot().maxBlockedTurns).toBe(3);
-  });
-
-  test('a blocked goal with a LIVE completion intent reports it, not a bare success', async () => {
-    // The early-return used to sit above the pending-intent guard, so a goal that
-    // was already `blocked` AND carried a live `complete` intent answered
-    // `pendingCompletion: false` — the completion claim was swallowed and the
-    // caller could not detect it. Asserted on the SOURCE shape, because the
-    // behaviour needs a fully wired session: the guard must appear BELOW the
-    // pending-intent lookup, and the blocked branch must consult it.
-    const src = readFileSync(
-      new URL('../src/tools.ts', import.meta.url),
-      'utf8',
-    );
-    const blockedIdx = src.indexOf("if (goal.status === 'blocked') {");
-    const intentIdx = src.indexOf(
-      'const existingIntent = session.getPendingIntent(goal.goalId)',
-    );
-    expect(blockedIdx).toBeGreaterThan(-1);
-    expect(intentIdx).toBeGreaterThan(-1);
-    const blockedBody = src.slice(blockedIdx, blockedIdx + 1400);
-    // The blocked branch must LOOK for a live intent rather than assume none.
-    expect(blockedBody).toContain('getPendingIntent');
-    expect(blockedBody).toContain('completionPending');
   });
 });

@@ -1,10 +1,9 @@
 /**
  * v2 TUI companion entrypoint.
  *
- * Exports the plugin object initialized by the opencode2 host: hydrate,
- * wire the keymap, register the route, subscribe, and dispose — in that order.
- * Subscribing before hydrating would cause pre-existing disk goals to be
- * falsely announced as newly added goals.
+ * Exports the plugin object initialized by the opencode2 host. A shared disk
+ * reader hydrates silently and handles refreshes while live metadata supplies
+ * tool results. The route and keymap consume that one store.
  */
 
 import {
@@ -13,7 +12,6 @@ import {
   type GoalTuiSnapshot,
 } from './tui-state.ts';
 import {PRODUCT_DISPLAY_NAME} from './tui-components.ts';
-import {hydrateStoreFromDisk} from './tui-disk-state.ts';
 import {
   dashboardFooterText,
   dashboardGoalActions,
@@ -33,6 +31,10 @@ import {
   wireGoalCommandOutput,
 } from './tui-v2-command-output.ts';
 import {showGoalCommandReceipt} from './tui-v2-receipt-dialog.tsx';
+import {
+  createStateRootResolver,
+  type StateRootRpcClient,
+} from './tui-v2-state-root.ts';
 
 // Minimal Context interface consumed by the plugin until @opencode-ai/plugin/tui
 // is officially published. Unknown-shaped fields are typed as `unknown` and narrowed at use sites.
@@ -58,7 +60,7 @@ interface V2Context {
    */
   readonly location?: {directory: string; workspaceID?: string};
   readonly client: {
-    rpc?: GoalOutputTuiContext['client']['rpc'];
+    rpc?: GoalOutputTuiContext['client']['rpc'] & StateRootRpcClient['rpc'];
     session: {
       synthetic(params: {
         sessionID: string;
@@ -220,7 +222,7 @@ export const GoalTuiPluginV2 = {
 
     const opts = {
       logLevel: (context.options?.logLevel as string) ?? 'info',
-      // State root directory shared between the server plugin and this companion.
+      // Overrides the state root the server plugin reports over RPC.
       stateRoot: context.options?.stateRoot as string | undefined,
       // When running from source (e.g., `bun run dev`), the host process cwd points
       // to the source checkout rather than the workspace opened by the user.
@@ -394,20 +396,10 @@ export const GoalTuiPluginV2 = {
       }
     };
 
-    // Eagerly hydrate from disk to prevent initial views from displaying empty state.
-    const eagerHydrateDir =
-      opts.workspaceDirectory ?? context.location?.directory;
-    const initialHydration: Promise<void> | null = eagerHydrateDir
-      ? hydrateStoreFromDisk(
-          store,
-          eagerHydrateDir,
-          undefined,
-          opts.stateRoot,
-        ).then(
-          () => {},
-          () => {},
-        )
-      : null;
+    const stateRoots = createStateRootResolver({
+      explicit: opts.stateRoot,
+      client: context.client,
+    });
 
     const lastHydration: {dir?: string; count: number; evidence?: string} = {
       count: 0,
@@ -473,19 +465,16 @@ export const GoalTuiPluginV2 = {
       return undefined;
     };
 
+    let events: ReturnType<typeof wireV2Events> | null = null;
+
     const ensureHydrated = async (): Promise<void> => {
       let lastDir: string | undefined;
       let lastCount = -1;
       for (let attempt = 0; attempt < 8; attempt++) {
-        const dir = await resolveWorkspaceDir();
+        if (stateRoots.isDisposed()) return;
+        const dir = await events?.refresh();
         lastDir = dir;
         if (dir) {
-          await hydrateStoreFromDisk(
-            store,
-            dir,
-            undefined,
-            opts.stateRoot,
-          ).catch(() => {});
           lastCount = store.getAllSnapshots().length;
           if (lastCount > 0) {
             lastHydration.dir = dir;
@@ -511,8 +500,8 @@ export const GoalTuiPluginV2 = {
       if (!sessionID) return;
 
       try {
-        // In opencode v2, direct TUI-to-plugin RPC is unavailable and there is no before-execute hook.
-        // Commands are driven deterministically by synthesizing an agent steer that instructs
+        // The plugin exposes no command RPC, and opencode v2 has no before-execute
+        // hook. Commands are driven by synthesizing an agent steer that instructs
         // the agent to call the registered `goal-command` tool with the subcommand.
         const directive =
           `[${PRODUCT_DISPLAY_NAME}] Execute the following goal command by calling the ` +
@@ -554,20 +543,16 @@ export const GoalTuiPluginV2 = {
       if (snaps.length === 0) {
         snaps = store.getAllSnapshots();
       }
-      const sections = formatGoalStatusDashboard(snaps, sid ?? null);
       if (snaps.length === 0) {
-        sections.push({
-          title: 'Hydration',
-          text: `No goals found on disk for this workspace${lastHydration.dir ? ` (checked ${lastHydration.dir})` : ' (workspace location not resolved yet)'}.`,
-        });
         if (opts.logLevel === 'debug') {
           log(
             'debug',
             `hydration evidence: dir=${lastHydration.dir ?? 'unresolved'} snapshots=${lastHydration.count}${lastHydration.evidence ? ` ${lastHydration.evidence}` : ''}`,
           );
         }
+        return [];
       }
-      return sections;
+      return formatGoalStatusDashboard(snaps, sid ?? null);
     };
 
     // Only display goal control keybindings in the footer if an active goal belongs
@@ -627,9 +612,9 @@ export const GoalTuiPluginV2 = {
             return dashboardSession();
           };
           const hydrationText = () => {
-            const s = sections();
+            const s = snapshots();
             return s.length === 0
-              ? `No goals found on disk for this workspace${lastHydration.dir ? ` (checked ${lastHydration.dir})` : ''}.`
+              ? `No goals found on disk for this workspace${lastHydration.dir ? ` (checked ${lastHydration.dir})` : ''}. Use /goal <condition> to set one.`
               : undefined;
           };
           return DashboardRoute({
@@ -720,8 +705,72 @@ export const GoalTuiPluginV2 = {
       if (!dashboardOpen) return;
       const generation = ++dashboardGeneration;
 
-      const renderContent = () =>
-        DashboardRoute({
+      const renderContent = () => {
+        // Modal scroll layer beats OpenCode 2.x Session's global `session.page.up`/
+        // `session.page.down` bindings, which otherwise dismiss the active dialog
+        // on PageUp/PageDown.
+        try {
+          context.keymap.layer(() => ({
+            mode: 'modal',
+            enabled: () =>
+              dashboardOpen &&
+              scrollHandlers !== null &&
+              generation === dashboardGeneration,
+            commands: [
+              {
+                bind: 'up',
+                title: 'Scroll dashboard up',
+                group: PRODUCT_DISPLAY_NAME,
+                run: () => {
+                  try {
+                    scrollHandlers?.up();
+                  } catch {
+                    // Best-effort scroll; ignore detached refs.
+                  }
+                },
+              },
+              {
+                bind: 'down',
+                title: 'Scroll dashboard down',
+                group: PRODUCT_DISPLAY_NAME,
+                run: () => {
+                  try {
+                    scrollHandlers?.down();
+                  } catch {
+                    // Best-effort scroll; ignore detached refs.
+                  }
+                },
+              },
+              {
+                bind: 'pageup',
+                title: 'Page dashboard up',
+                group: PRODUCT_DISPLAY_NAME,
+                run: () => {
+                  try {
+                    scrollHandlers?.pageUp();
+                  } catch {
+                    // Best-effort scroll; ignore detached refs.
+                  }
+                },
+              },
+              {
+                bind: 'pagedown',
+                title: 'Page dashboard down',
+                group: PRODUCT_DISPLAY_NAME,
+                run: () => {
+                  try {
+                    scrollHandlers?.pageDown();
+                  } catch {
+                    // Best-effort scroll; ignore detached refs.
+                  }
+                },
+              },
+            ],
+          }));
+        } catch {
+          // Hosts without runtime modal layers fall back to the global scroll commands.
+        }
+        return DashboardRoute({
           sections: dashboardSections,
           snapshots: () => {
             const s = dashboardSessionID ?? activeSessionID();
@@ -772,9 +821,10 @@ export const GoalTuiPluginV2 = {
           ),
           hydrationText:
             store.getAllSnapshots().length === 0
-              ? `No goals found on disk for this workspace${lastHydration.dir ? ` (checked ${lastHydration.dir})` : ''}.`
+              ? `No goals found on disk for this workspace${lastHydration.dir ? ` (checked ${lastHydration.dir})` : ''}. Use /goal <condition> to set one.`
               : undefined,
         });
+      };
 
       const onClose = () => {
         if (generation === dashboardGeneration) {
@@ -792,12 +842,14 @@ export const GoalTuiPluginV2 = {
         }
       };
 
+      context.ui.dialog.show(renderContent, onClose);
+      // show() resets dialog size and centering on OpenCode 2.x; apply sizing
+      // afterward so the dashboard renders in the full xlarge centered cockpit.
       try {
-        context.ui.dialog.set({size: 'xlarge'});
+        context.ui.dialog.set({size: 'xlarge', centered: true});
       } catch {
         // Dialog sizing is optional and host-dependent.
       }
-      context.ui.dialog.show(renderContent, onClose);
     };
 
     const renderDashboard = async (): Promise<void> => {
@@ -844,8 +896,8 @@ export const GoalTuiPluginV2 = {
         return;
       }
       let goalId = resolveFocusedGoalId(store, sid);
-      if (goalId === null && initialHydration) {
-        await initialHydration;
+      if (goalId === null) {
+        await events?.refresh();
         goalId = resolveFocusedGoalId(store, sid);
       }
       if (goalId === null) return;
@@ -863,8 +915,8 @@ export const GoalTuiPluginV2 = {
     ): Promise<void> => {
       const sid = dashboardSession();
       let goalId = sid === null ? null : resolveFocusedGoalId(store, sid);
-      if (sid !== null && goalId === null && initialHydration) {
-        await initialHydration;
+      if (sid !== null && goalId === null) {
+        await events?.refresh();
         goalId = resolveFocusedGoalId(store, sid);
       }
       if (sid !== null && goalId === null) return;
@@ -1134,18 +1186,17 @@ export const GoalTuiPluginV2 = {
 
     log('info', 'TUI companion initialized (v2) — subscribing to goal events.');
 
-    // Wire up event listeners, disk watchers, and status sync handlers.
-    const events = wireV2Events({
+    // Begin polling only after registration succeeds. Keymap callbacks run
+    // after setup and share this reader when they need an up-to-date target.
+    events = wireV2Events({
       context: context as unknown as V2EventContext,
       store,
-      stateRoot: opts.stateRoot,
+      stateRoots,
       resolveWorkspaceDir,
-      ensureHydrated,
       disarmWatchdogs,
-      dashboardRouteDispose,
-      activeWatchdogs,
       log,
     });
+
     let disposeReceipt: (() => void) | undefined;
     const disposeOutput = wireGoalCommandOutput(context, text => {
       disposeReceipt = showGoalCommandReceipt(context, text);
@@ -1154,7 +1205,16 @@ export const GoalTuiPluginV2 = {
     return () => {
       disposeOutput();
       disposeReceipt?.();
-      events.dispose();
+      events?.dispose();
+      for (const w of activeWatchdogs.values()) clearTimeout(w.timer);
+      activeWatchdogs.clear();
+      if (dashboardRouteDispose) {
+        try {
+          dashboardRouteDispose();
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
     };
   },
 };

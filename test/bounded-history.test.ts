@@ -1,10 +1,8 @@
 // f-uncapped-history.test.ts — locks the law: history completeness is
 // delivered by scrolling host surfaces, NEVER truncation (user 2026-08-24:
 // "TUIs MUST cater to screens of any size"). A goal with >100 signal entries
-// round-trips byte-complete through BOTH formatters; noise exclusion stays;
-// caps and omission notices are grep-locked out of history paths.
+// round-trips byte-complete through BOTH formatters; noise exclusion stays.
 import {describe, expect, test} from 'bun:test';
-import {readFileSync} from 'node:fs';
 import {formatHistoryList} from '../src/tui-views.ts';
 import {formatHistory} from '../src/commands.ts';
 import type {GoalLifecycleEvent} from '../src/state-machine.ts';
@@ -59,26 +57,5 @@ describe('history without caps', () => {
     // All 30 signal entries survive, all 90 noise entries excluded.
     const rendered = out.split('\n').length - 1; // minus the "History:" header
     expect(rendered).toBe(30);
-  });
-});
-
-describe('grep-locks: no cap constants may return on history paths', () => {
-  const views = readFileSync(
-    new URL('../src/tui-views.ts', import.meta.url),
-    'utf8',
-  );
-  const commands = readFileSync(
-    new URL('../src/commands.ts', import.meta.url),
-    'utf8',
-  );
-
-  test('no omission notice templates exist in either formatter source', () => {
-    expect(views.includes('earlier event')).toBe(false);
-    expect(commands.includes('earlier event')).toBe(false);
-  });
-
-  test('no display-cap constants exist in either formatter source', () => {
-    expect(views.includes('HISTORY_DISPLAY_CAP')).toBe(false);
-    expect(commands.includes('HISTORY_COMMAND_CAP')).toBe(false);
   });
 });

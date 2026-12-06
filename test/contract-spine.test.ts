@@ -87,7 +87,7 @@ describe('Contract Pointer Spine + Brake Tiering + Propose-and-Receipt', () => {
     const state = createGoalState('session-1', 'Follow the plan', {
       artifactPointers: [ptr],
     });
-    const block = buildSystemBlock(state, 'goal', true);
+    const block = buildSystemBlock(state, 'goal', 'configured');
     expect(block).toContain('<goal_artifact_pointers>');
     expect(block).toContain('<pointer>plan.md</pointer>');
   });

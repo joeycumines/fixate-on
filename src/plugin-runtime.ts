@@ -181,6 +181,7 @@ export async function GoalsPlugin(
     const stateRoot = resolveWorkspacePath(
       explicitStateRoot ?? DEFAULT_STATE_ROOT,
     );
+    runtime.stateRoot = stateRoot;
     /**
      * Validates that all derived paths for a session (directory, state snapshot,
      * and WAL ledger) stay contained within the state root.
@@ -500,6 +501,7 @@ export async function GoalsPlugin(
       sessionApi = {
         messages: async () => [],
         promptAsync: async () => ({}),
+        createSession: async () => ({}),
         createChild: async () => ({}),
         prompt: async () => ({}),
         update: async () => ({}),

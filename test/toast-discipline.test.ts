@@ -265,6 +265,24 @@ describe('formatCuratedToast — plain language, no JSON', () => {
     expect(t.message.startsWith('{')).toBe(false);
     expect(t.message).toBe('Goal cleared: abc123');
   });
+
+  test('unattestable blocker pause maps to plain attestation reason instead of unnamed fallback', () => {
+    for (const stopReason of [
+      'paused (no attestation could be obtained for blocker claim)',
+      'paused (blocker claim unattestable)',
+    ]) {
+      const t = formatCuratedToast(
+        ev('transition', {
+          snapshot: snap({
+            status: 'paused',
+            stopReason,
+          }),
+        }),
+      );
+      expect(t.message).toContain('the claim could not be attested');
+      expect(t.message).not.toContain('reason the plugin did not name');
+    }
+  });
 });
 
 describe('ToastCoalescer — rate law', () => {

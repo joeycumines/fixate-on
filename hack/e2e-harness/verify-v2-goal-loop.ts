@@ -12,6 +12,15 @@ function assert(cond: unknown, message: string): asserts cond {
   }
 }
 
+/**
+ * Whether a turn delivers a subagent's result to its parent. The envelope is
+ * `<subagent sessionID=` through 2.3.x and, measured on 2.4.3,
+ * `<background-result kind="subagent" sessionID=`.
+ */
+function isSubagentResult(lastUser: string): boolean {
+  return /<subagent sessionID=|<background-result kind="subagent" sessionID=/.test(lastUser);
+}
+
 function resolveOpencode2Bin(): string {
   const configured = process.env.E2E_OPENCODE2_BIN?.trim() || 'opencode2';
   const resolved = configured.includes('/') ? configured : Bun.which(configured);
@@ -92,7 +101,7 @@ function makeSseResponse(
 
 interface RequestLog {
   seq: number;
-  kind: 'title' | 'compaction' | 'judge' | 'agent';
+  kind: 'title' | 'compaction' | 'triage' | 'judge' | 'agent';
   roles: string[];
   sysText: string;
   toolNames: string[];
@@ -109,6 +118,11 @@ function classifyAndRespond(
     toolResultCount: number;
     lastUser: string;
   }) => {content?: string; toolCalls?: Array<{id: string; name: string; arguments: string}>},
+  onTriage?: (ctx: {lastUser: string; msgs: Array<{role: string; content: unknown}>}) => {
+    status: 'claiming-complete' | 'working';
+    reason: string;
+    next_step?: string;
+  },
 ): {log: RequestLog; response: Response} {
   const msgs = (body.messages as Array<{role: string; content: unknown}> | undefined) ?? [];
   const model = String(body.model ?? 'mock-model');
@@ -139,15 +153,26 @@ function classifyAndRespond(
       }),
     };
   }
+  if (combinedPrompt.includes('Decide ONLY whether the assistant just concluded that the goal is complete')) {
+    const verdict = onTriage
+      ? onTriage({lastUser, msgs})
+      : {status: 'working' as const, reason: 'work still in progress', next_step: 'Continue working'};
+    return {
+      log: {seq, kind: 'triage', roles: msgs.map(m => m.role), sysText, toolNames: tools, lastUser},
+      response: makeSseResponse(`tr-${seq}`, model, {content: JSON.stringify(verdict)}),
+    };
+  }
   if (combinedPrompt.includes('Classify the goal into exactly one state:')) {
     const taskMatch = combinedPrompt.match(/task_id for this goal:\s*([^\s\n]+)/);
     const taskId = taskMatch?.[1] ?? '';
+    // Exceed the legacy 500-char cap to prove long, detailed evidence settles cleanly on attempt 1.
+    const longEvidence = `checked deliverable and tool output cleanly: ${'verified-detail '.repeat(36)}end`;
     const verdict = JSON.stringify({
       schema_version: 1,
       task_id: taskId,
       state: 'COMPLETE',
       outstanding: [],
-      evidence: ['checked deliverable and tool output'],
+      evidence: [longEvidence],
     });
     return {
       log: {seq, kind: 'judge', roles: msgs.map(m => m.role), sysText, toolNames: tools, lastUser},
@@ -422,13 +447,13 @@ async function runCase1SlashGoalAndSettlement(opencode2Bin: string): Promise<voi
     });
     assert(statusRes.ok, `/goal status failed: ${statusRes.status}`);
     await Bun.sleep(400);
-    // On newer 2.x hosts the verifier's result is delivered back to the parent
-    // as an asynchronous agent turn just after settlement; that is host traffic,
-    // not a turn caused by /goal status. Only a status-triggered turn fails.
-    const statusTurns = logs
-      .slice(reqCountBeforeStatus)
-      .filter(l => !l.lastUser.includes('<subagent sessionID='));
-    assert(statusTurns.length === 0, `/goal status must not trigger an LLM turn (found ${statusTurns.length})`);
+    // Detached verifier sessions on v2 must never deliver <background-result>
+    // or wake the parent after settlement.
+    const postSettlementTurns = logs.slice(reqCountBeforeStatus);
+    assert(
+      postSettlementTurns.length === 0,
+      `post-settlement / /goal status must not trigger any LLM turn (found ${postSettlementTurns.length}: ${JSON.stringify(postSettlementTurns.map(l => l.kind))})`,
+    );
 
     const ctxRes = await fetch(`${srv.baseUrl}/api/session/${sid}/context`, {headers: srv.headers});
     assert(ctxRes.ok, `GET /api/session/:id/context failed: ${ctxRes.status}`);
@@ -440,21 +465,28 @@ async function runCase1SlashGoalAndSettlement(opencode2Bin: string): Promise<voi
 
     const agentLogs = logs.filter(l => l.kind === 'agent');
     const judgeLogs = logs.filter(l => l.kind === 'judge');
+    assert(
+      !logs.some(l => isSubagentResult(l.lastUser)),
+      'verifier child must not inject <background-result>/<subagent> into parent session',
+    );
     assert(agentLogs.length >= 2, `expected >= 2 agent turns (write + update_goal), got ${agentLogs.length}`);
     for (const l of agentLogs) {
-      // A subagent result delivered back to the parent after settlement is a
-      // legitimate turn without goal context: the goal is already terminal.
-      const isPostSettlementSubagentResult = l.lastUser.includes('<subagent sessionID=');
-      if (isPostSettlementSubagentResult) continue;
       assert(l.sysText.includes('<fixate_on'), `agent req#${l.seq} missing <fixate_on system prompt`);
     }
-    assert(judgeLogs.length >= 1, `expected child-session judge request, got ${judgeLogs.length}`);
+    assert(judgeLogs.length === 1, `expected exactly 1 detached verifier request (no >500-char fault retry), got ${judgeLogs.length}`);
+    const lastAgentSeq = agentLogs[agentLogs.length - 1]?.seq ?? 0;
+    assert(
+      lastAgentSeq < judgeLogs[0]!.seq,
+      `no parent agent turn may fire after verifier completion (lastAgentSeq=${lastAgentSeq}, judgeSeq=${judgeLogs[0]!.seq})`,
+    );
     assert(
       ctxEntries.some(e => e.type === 'assistant'),
       'GET /api/session/:id/context missing assistant entries',
     );
     assert(settledState.results?.length === 1, 'expected settled goal in results archive');
-    console.log(`PASS[v2-case1]: zero-config /goal override + ctx.location + experimental.idle + judge settlement (${agentLogs.length} agent turns, ${judgeLogs.length} judge turn)`);
+    console.log(
+      `PASS[v2-case1]: zero-config /goal override + detached verifier + >500-char evidence + 0 post-settlement turns (${agentLogs.length} agent turns, ${judgeLogs.length} judge turn)`,
+    );
   } finally {
     stderr = await srv.stop();
     llm.stop(true);
@@ -708,10 +740,155 @@ async function runCase3StandaloneRunContinuation(opencode2Bin: string): Promise<
     l => l.kind === 'agent' && l.roles.filter(r => r === 'user').length >= 2 && l.sysText.includes('<fixate_on'),
   );
   assert(continuedTurns.length >= 1, 'standalone run did not trigger experimental.idle continuation with <fixate_on>');
-  assert(logs.some(l => l.kind === 'judge'), 'standalone run did not execute child judge settlement');
-  console.log(
-    `PASS[v2-case3]: --standalone run experimental.idle continuation + <fixate_on> + judge settlement (exit=0, agentTurns=${logs.filter(l => l.kind === 'agent').length})`,
+  const judgeLogs = logs.filter(l => l.kind === 'judge');
+  assert(judgeLogs.length === 1, `standalone run expected 1 verifier call, got ${judgeLogs.length}`);
+  assert(
+    !logs.some(l => isSubagentResult(l.lastUser)),
+    'standalone run must not inject <background-result> into parent session',
   );
+  console.log(
+    `PASS[v2-case3]: --standalone run experimental.idle continuation + <fixate_on> + detached verifier settlement (exit=0, agentTurns=${logs.filter(l => l.kind === 'agent').length})`,
+  );
+}
+
+async function runCase4NaturalStopWithoutUpdateGoal(opencode2Bin: string): Promise<void> {
+  const dirs = prepareIsolatedCase('case4-natural-stop-no-update-goal');
+  const logs: RequestLog[] = [];
+  let seq = 0;
+
+  const llm = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      if (!new URL(req.url).pathname.endsWith('/chat/completions')) return new Response('not found', {status: 404});
+      const body = (await req.json()) as Record<string, unknown>;
+      seq += 1;
+      const {log, response} = classifyAndRespond(
+        seq,
+        body,
+        ({tools, toolResultCount}) => {
+          if (toolResultCount === 0 && tools.includes('write')) {
+            return {
+              toolCalls: [
+                {
+                  id: `tc_write_${seq}`,
+                  name: 'write',
+                  arguments: JSON.stringify({path: join(dirs.workDir, 'gamma.txt'), content: 'natural stop gamma\n'}),
+                },
+              ],
+            };
+          }
+          // Deliberately finish WITHOUT calling update_goal.
+          return {content: 'Created gamma.txt with "natural stop gamma". All requested work is complete.'};
+        },
+        () => ({
+          status: 'claiming-complete',
+          reason: 'Assistant wrote gamma.txt and concluded all requested work is complete.',
+        }),
+      );
+      logs.push(log);
+      return response;
+    },
+  });
+
+  writeFileSync(
+    join(dirs.opencodeConfigDir, 'opencode.json'),
+    JSON.stringify(
+      {
+        $schema: 'https://opencode.ai/config.json',
+        provider: {
+          mock: {
+            npm: '@ai-sdk/openai-compatible',
+            name: 'MockProvider',
+            env: ['MOCK_API_KEY'],
+            options: {baseURL: `http://127.0.0.1:${llm.port}/v1`},
+            models: {'mock-model': {name: 'Mock Model', limit: {context: 131072, output: 8192}}},
+          },
+        },
+        plugins: [`file://${PLUGIN_DIR}`],
+        model: 'mock/mock-model',
+      },
+      null,
+      2,
+    ),
+  );
+
+  const eventLog = join(dirs.dir, 'events.jsonl');
+  const srv = await bootServe(opencode2Bin, dirs.otherCwd, makeEnv(dirs, dirs.otherCwd, eventLog));
+  let stderr = '';
+  try {
+    const createRes = await fetch(`${srv.baseUrl}/api/session`, {
+      method: 'POST',
+      headers: srv.headers,
+      body: JSON.stringify({location: {directory: dirs.workDir}}),
+    });
+    const created = (await createRes.json()) as {id?: string; data?: {id?: string}};
+    const sid = created.data?.id ?? created.id ?? '';
+    assert(sid.length > 0, 'expected session id for case4');
+
+    const cmdRes = await fetch(`${srv.baseUrl}/api/session/${sid}/command`, {
+      method: 'POST',
+      headers: srv.headers,
+      body: JSON.stringify({name: 'goal', text: 'Create gamma.txt containing "natural stop gamma"'}),
+    });
+    assert(cmdRes.ok, `case4 /goal command failed: ${cmdRes.status}`);
+
+    const settled = await pollUntil(
+      () => {
+        const s = readSessionState(dirs.workDir, sid) as {
+          goals?: unknown[];
+          results?: Array<{state?: string; reason?: string}>;
+        } | null;
+        if (s && Array.isArray(s.goals) && s.goals.length === 0 && (s.results?.length ?? 0) >= 1) {
+          return s;
+        }
+        return null;
+      },
+      15_000,
+      'case4 natural-stop settlement without update_goal',
+    );
+
+    await Bun.sleep(400);
+    assert(existsSync(join(dirs.workDir, 'gamma.txt')), 'gamma.txt was not written');
+    assert(readFileSync(join(dirs.workDir, 'gamma.txt'), 'utf8') === 'natural stop gamma\n', 'gamma.txt content mismatch');
+    assert(settled.results?.[0]?.state === 'achieved', `expected achieved result, got ${JSON.stringify(settled.results)}`);
+
+    const triageLogs = logs.filter(l => l.kind === 'triage');
+    const judgeLogs = logs.filter(l => l.kind === 'judge');
+    const agentLogs = logs.filter(l => l.kind === 'agent');
+    assert(triageLogs.length === 1, `expected 1 warm-cache triage call, got ${triageLogs.length}`);
+    assert(judgeLogs.length === 1, `expected 1 detached verifier call, got ${judgeLogs.length}`);
+    // Prompt-cache parity: warm-cache session.generate must send the byte-for-byte
+    // identical system prompt prefix as the primary turn immediately preceding it.
+    assert(
+      triageLogs[0]!.sysText === agentLogs[agentLogs.length - 1]!.sysText,
+      `case4 triage system prompt drifted from primary turn (KV cache bust):\n--- agent ---\n${agentLogs[agentLogs.length - 1]!.sysText.slice(-300)}\n--- triage ---\n${triageLogs[0]!.sysText.slice(-300)}`,
+    );
+    // Every agent request must see only the single initial kickoff user turn — zero continuation turns.
+    assert(
+      agentLogs.every(l => l.roles.filter(r => r === 'user').length === 1),
+      `natural-stop completion must not waste a continuation turn (userCounts=${JSON.stringify(agentLogs.map(l => l.roles.filter(r => r === 'user').length))})`,
+    );
+    assert(
+      agentLogs.length === 2,
+      `expected exactly 2 agent requests (write tool call + final summary), got ${agentLogs.length}`,
+    );
+    assert(
+      !logs.some(l => isSubagentResult(l.lastUser)),
+      'case4 must not inject <background-result> into parent session',
+    );
+    const lastAgentSeq = agentLogs[agentLogs.length - 1]?.seq ?? 0;
+    assert(
+      lastAgentSeq < judgeLogs[0]!.seq,
+      `case4 must not run parent agent turn after verifier (lastAgentSeq=${lastAgentSeq}, judgeSeq=${judgeLogs[0]!.seq})`,
+    );
+    console.log(
+      `PASS[v2-case4]: zero-ceremony natural-stop completion without update_goal (${agentLogs.length} agent turns, ${triageLogs.length} triage, ${judgeLogs.length} detached verifier, 0 wasted continuations, 0 post-settlement turns)`,
+    );
+  } finally {
+    stderr = await srv.stop();
+    llm.stop(true);
+  }
+  assert(!stderr.includes('configured plugin path must be a directory'), `plugin directory warning emitted:\n${stderr}`);
 }
 
 async function main(): Promise<void> {
@@ -726,6 +903,7 @@ async function main(): Promise<void> {
   await runCase1SlashGoalAndSettlement(opencode2Bin);
   await runCase2CompactionBrakeAndWorkspaceScope(opencode2Bin);
   await runCase3StandaloneRunContinuation(opencode2Bin);
+  await runCase4NaturalStopWithoutUpdateGoal(opencode2Bin);
   rmSync(ISOLATED_BASE, {recursive: true, force: true});
   console.log('ALL V2 GOAL LOOP VERIFICATIONS PASSED');
 }

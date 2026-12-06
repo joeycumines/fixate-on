@@ -160,3 +160,46 @@ test('without a baseline the previous whole-worktree behaviour is retained', asy
   // Legacy callers must keep seeing the full picture rather than an empty diff.
   expect(diff.files).toContain('unrelated.txt');
 });
+
+test('internal .opencode/goals state files are excluded from scoped and fallback diffs', async () => {
+  const baseline = await captureRunBaseline(dir);
+  await mkdir(join(dir, '.opencode', 'goals', 'sessions', 'ses_internal'), {
+    recursive: true,
+  });
+  await writeFile(
+    join(dir, '.opencode', 'goals', 'sessions', 'ses_internal', 'state.json'),
+    '{"version":1,"goals":[]}\n',
+  );
+  await writeFile(
+    join(dir, '.opencode', 'goals', 'sessions', 'ses_internal', 'ledger.jsonl'),
+    '{"seq":1}\n',
+  );
+  await writeFile(
+    join(dir, 'src', 'only-new-file.ts'),
+    'export const onlyNew = 42;\nexport const secondLine = 43;\n',
+  );
+
+  const goal = createGoalState('s1', 'create one code file', {
+    goalId: 'g-internal',
+    runId: 'r-internal',
+    maxTokens: 1,
+    maxTurns: 1,
+    maxDurationMs: 1,
+  });
+  const deliverable = await buildHandbackDeliverable({...goal, baseline}, dir);
+
+  expect(deliverable.diff.files).toEqual(['src/only-new-file.ts']);
+  expect(deliverable.diff.patch).not.toContain('.opencode/goals');
+  expect(deliverable.diff.stat).not.toContain('.opencode/goals');
+  // A goal that only creates untracked files must report them in diff.stat,
+  // never falsely claiming "No goal-scoped changes detected."
+  expect(deliverable.diff.stat).toContain('src/only-new-file.ts');
+  expect(deliverable.diff.stat).not.toContain(
+    'No goal-scoped changes detected',
+  );
+  expect(deliverable.externalReviewPayload).not.toContain('.opencode/goals');
+
+  const fallback = await generateReviewableDiff(dir, [], null);
+  expect(fallback.files.some(f => f.includes('.opencode/goals'))).toBe(false);
+  expect(fallback.patch).not.toContain('.opencode/goals');
+});
