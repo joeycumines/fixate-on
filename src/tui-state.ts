@@ -428,6 +428,7 @@ export interface TuiStateStore {
   getAllSnapshots(): GoalTuiSnapshot[];
   getSnapshot(sessionID: string, goalId: string): GoalTuiSnapshot | undefined;
   getFocused(sessionID: string): GoalTuiSnapshot | undefined;
+  setFocused(sessionID: string, goalId: string | null): void;
   subscribe(fn: TuiSubscriber): () => void;
   clear(): void;
 }
@@ -530,6 +531,26 @@ export function createTuiStateStore(): TuiStateStore {
     return session.goals.get(session.focusedId);
   }
 
+  function setFocused(sessionID: string, goalId: string | null): void {
+    const session = sessions.get(sessionID);
+    if (!session) return;
+    if (goalId === null) {
+      if (session.focusedId === null) return;
+      session.focusedId = null;
+      return;
+    }
+    if (!session.goals.has(goalId) || session.focusedId === goalId) return;
+    session.focusedId = goalId;
+    const snap = session.goals.get(goalId)!;
+    notify({
+      kind: 'usage',
+      sessionID,
+      goalId,
+      snapshot: snap,
+      timestamp: Date.now(),
+    });
+  }
+
   function subscribe(fn: TuiSubscriber): () => void {
     subscribers.add(fn);
     return () => subscribers.delete(fn);
@@ -546,6 +567,7 @@ export function createTuiStateStore(): TuiStateStore {
     getAllSnapshots,
     getSnapshot,
     getFocused,
+    setFocused,
     subscribe,
     clear,
   };

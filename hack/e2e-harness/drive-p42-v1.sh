@@ -488,8 +488,8 @@ REPLY_STATUS=1
 REPLY=""
 for i in $(seq 1 240); do
   sleep 1
-  REPLY=$(bun "$HERE/read-v1-human-reply.ts" "$HOST_DB" "$HOLD_SESSION_ID" "$HUMAN_MESSAGE")
-  REPLY_STATUS=$?
+  REPLY_STATUS=0
+  REPLY=$(bun "$HERE/read-v1-human-reply.ts" "$HOST_DB" "$HOLD_SESSION_ID" "$HUMAN_MESSAGE") || REPLY_STATUS=$?
   [ "$REPLY_STATUS" -ne 1 ] && break
 done
 

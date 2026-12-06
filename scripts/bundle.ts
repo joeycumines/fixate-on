@@ -18,9 +18,7 @@ export const RUNTIME_EXTERNALS = [
 /** Compile JSX with Solid before bundling; ordinary JSX freezes reactive props. */
 export function buildPluginBundles(
   outdir = join(root, 'plugin', 'fixate-on'),
-  entrypoints = ['plugin.ts', 'tui.ts', 'tui-v2.ts'].map(file =>
-    join(root, 'src', file),
-  ),
+  entrypoints = ['plugin.ts', 'tui.ts'].map(file => join(root, 'src', file)),
 ): Promise<Bun.BuildOutput> {
   return Bun.build({
     entrypoints,

@@ -362,6 +362,7 @@ async function startServer(box: Sandbox): Promise<{
     env,
     async list() {
       const deadline = Date.now() + 60_000;
+      let lastFound: ListedPlugin | undefined;
       for (;;) {
         try {
           const response = await fetch(`${url}/api/plugin?${query}`, {
@@ -371,11 +372,14 @@ async function startServer(box: Sandbox): Promise<{
           const found = body.data.find(
             p => p.id === 'fixate-on' || p.source.target === 'fixate-on',
           );
-          if (found) return found;
+          if (found) {
+            lastFound = found;
+            if (found.state.status !== 'loading') return found;
+          }
         } catch {
           // Still starting.
         }
-        if (Date.now() > deadline) return undefined;
+        if (Date.now() > deadline) return lastFound;
         await Bun.sleep(500);
       }
     },

@@ -32,7 +32,7 @@ export const TOAST_COALESCE_WINDOW_MS = 500;
 /** Maximum toasts held during a min-interval window; oldest dropped beyond this. */
 export const TOAST_QUEUE_MAX = 3;
 
-export type ToastVariant = 'info' | 'warning' | 'error';
+export type ToastVariant = 'info' | 'success' | 'warning' | 'error';
 
 /**
  * Dedicated rate-limiter key for workspace load briefings, using a sentinel prefix
@@ -164,7 +164,7 @@ const NEEDS_YOU_PHRASES: ReadonlyArray<[RegExp, string]> = [
     'a verifier stopped it',
   ],
   [
-    /unattested completion asserted repeatedly|no attestation/i,
+    /unattested completion asserted repeatedly|no attestation|unattestable/i,
     'the claim could not be attested',
   ],
   [/judge rejected/i, 'the judge rejected the claim'],
@@ -310,7 +310,7 @@ export function formatCuratedToast(
             : '';
         return {
           title: PRODUCT_DISPLAY_NAME,
-          variant: 'info',
+          variant: suffix ? 'info' : 'success',
           message: `Goal complete: ${condition}${suffix}`,
         };
       }

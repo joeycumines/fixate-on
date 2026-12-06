@@ -158,10 +158,13 @@ test('a completed message without visible answer text cannot pass', () => {
 });
 
 test('the CLI distinguishes pending, completed, and unreadable evidence', async () => {
-  const helper = new URL(
-    '../hack/e2e-harness/read-v1-human-reply.ts',
-    import.meta.url,
-  ).pathname;
+  const helper = join(
+    import.meta.dir,
+    '..',
+    'hack',
+    'e2e-harness',
+    'read-v1-human-reply.ts',
+  );
   const run = async (file = path) => {
     const child = Bun.spawn([process.execPath, helper, file, SESSION, HUMAN], {
       stdout: 'pipe',
@@ -183,4 +186,46 @@ test('the CLI distinguishes pending, completed, and unreadable evidence', async 
   const unreadable = await run(join(directory, 'missing.db'));
   expect(unreadable.code).toBe(2);
   expect(unreadable.stderr).not.toBe('');
+});
+
+test('the CLI waits past a transient SQLite writer lock instead of failing immediately', async () => {
+  const helper = join(
+    import.meta.dir,
+    '..',
+    'hack',
+    'e2e-harness',
+    'read-v1-human-reply.ts',
+  );
+  human();
+  answer();
+  const writer = new Database(path);
+  try {
+    writer.exec('BEGIN EXCLUSIVE');
+    const child = Bun.spawn([process.execPath, helper, path, SESSION, HUMAN], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const releaseTimer = setTimeout(() => {
+      try {
+        writer.exec('COMMIT');
+      } catch {
+        // Already closed or rolled back.
+      }
+    }, 150);
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    clearTimeout(releaseTimer);
+    expect(code, stderr).toBe(0);
+    expect(JSON.parse(stdout)).toEqual(read());
+  } finally {
+    try {
+      writer.exec('ROLLBACK');
+    } catch {
+      // Already committed.
+    }
+    writer.close();
+  }
 });

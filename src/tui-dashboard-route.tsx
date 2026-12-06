@@ -191,6 +191,29 @@ export interface DashboardRouteProps {
   }) => void;
 }
 
+/**
+ * Box styling for a goal card. Unfocused cards explicitly set `borderStyle`
+ * and `borderColor` so OpenTUI never falls back to bright default white borders.
+ */
+export function goalCardBoxStyle(
+  isFocused: boolean,
+  palette: Pick<DashboardPalette, 'panel' | 'border' | 'accent'>,
+): {
+  border: boolean;
+  borderStyle: 'rounded' | 'single';
+  borderColor: ColorToken | undefined;
+  backgroundColor: ColorToken | undefined;
+} {
+  return {
+    border: true,
+    borderStyle: isFocused ? 'rounded' : 'single',
+    borderColor: isFocused
+      ? (palette.accent ?? palette.border)
+      : palette.border,
+    backgroundColor: isFocused ? palette.panel : undefined,
+  };
+}
+
 export function DashboardRoute(props: DashboardRouteProps) {
   // Resolve the theme through a reactive read when the caller passed a getter,
   // so theme changes flow into the palette on re-render.
@@ -255,15 +278,15 @@ export function DashboardRoute(props: DashboardRouteProps) {
         ) : (
           snaps().map(snap => {
             const isFocused = snap.goalId === focused();
+            const cardStyle = goalCardBoxStyle(isFocused, palette());
             return (
               <box
                 flexDirection="column"
                 paddingBottom={1}
-                backgroundColor={isFocused ? palette().panel : undefined}
-                borderStyle={isFocused ? 'rounded' : undefined}
-                borderColor={
-                  isFocused ? (palette().border ?? palette().accent) : undefined
-                }
+                backgroundColor={cardStyle.backgroundColor}
+                border={cardStyle.border}
+                borderStyle={cardStyle.borderStyle}
+                borderColor={cardStyle.borderColor}
                 onMouseUp={() => props.onSelectGoal(snap.goalId)}
               >
                 <box paddingLeft={1} paddingRight={1} flexDirection="row">

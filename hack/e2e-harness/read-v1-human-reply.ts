@@ -74,6 +74,7 @@ if (import.meta.main) {
     }
     const db = new Database(path, {readonly: true});
     try {
+      db.exec('PRAGMA busy_timeout = 5000');
       const reply = readCompletedHumanReply(db, sessionID, text);
       if (reply) console.log(JSON.stringify(reply));
       process.exitCode = reply ? 0 : 1;

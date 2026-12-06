@@ -115,11 +115,49 @@ describe('disk synchronization', () => {
     read.resolve(readable([persisted]));
     await hydration;
     expect(store.getAllSnapshots()).toEqual([]);
+    expect(loop.getSnapshots()).toEqual([]);
     expect(events).toEqual([]);
 
     source.mockResolvedValue(readable([], [persisted.sessionID]));
     await loop.tick();
     expect(store.getAllSnapshots()).toEqual([]);
+    expect(loop.getSnapshots()).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  test('a live update racing a stale disk clear retains baseline ownership without emitting a spurious create', async () => {
+    const {source, store, events, loop} = fixture();
+    const persisted = snapshot('working');
+    source.mockResolvedValueOnce(readable([persisted]));
+    await loop.tick();
+    expect(events).toEqual([]);
+
+    const read = deferred<DiskGoalRead>();
+    source.mockReturnValueOnce(read.promise);
+    const racingTick = loop.tick();
+
+    const updated = {...persisted, totalTokens: 99, turnCount: 2};
+    store.applyEvent({
+      kind: 'usage',
+      sessionID: updated.sessionID,
+      timestamp: 2,
+      snapshot: updated,
+    });
+    // Disk read returns a stale empty view while the live update arrived.
+    read.resolve(readable([], [persisted.sessionID]));
+    await racingTick;
+
+    expect(
+      store.getSnapshot(updated.sessionID, updated.goalId)?.totalTokens,
+    ).toBe(99);
+    expect(loop.getSnapshots().map(s => s.totalTokens)).toEqual([99]);
+    expect(events).toEqual([]);
+
+    // Next tick sees disk caught up to the live snapshot: no spurious create/transition.
+    source.mockResolvedValue(readable([updated]));
+    await loop.tick();
+    expect(events).toEqual([]);
+    expect(loop.getSnapshots().map(s => s.goalId)).toEqual([persisted.goalId]);
   });
 
   test('a pending read cannot rewind a newer live usage update at the same revision', async () => {
@@ -245,5 +283,149 @@ describe('disk synchronization', () => {
     ).toBeDefined();
     expect(loop.getSnapshots().map(s => s.goalId)).toEqual([persisted.goalId]);
     expect(events).toEqual([]);
+  });
+
+  test('archived achieved goal emits complete transition toast instead of Goal cleared and genuine clear keeps condition', async () => {
+    const {mkdtempSync, rmSync} = await import('node:fs');
+    const {writeStateFile} = await import('../src/persistence-wal.ts');
+    const {formatCuratedToast} = await import('../src/tui-toast-policy.ts');
+
+    const dir = mkdtempSync(join(tmpdir(), 'fixate-disk-archive-'));
+    try {
+      const sid = 'ses_archive_toast';
+      const statePath = join(
+        dir,
+        '.opencode',
+        'goals',
+        'sessions',
+        sid,
+        'state.json',
+      );
+      const gDone = createGoalState(sid, 'Fix the task ledger bugs', {
+        goalId: 'g-done',
+      });
+      const gClear = createGoalState(sid, 'Temporary scratch goal', {
+        goalId: 'g-clear',
+      });
+      await writeStateFile(
+        statePath,
+        [gDone, gClear],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [{sessionID: sid, goalId: gDone.goalId}],
+      );
+
+      const store = createTuiStateStore();
+      const events: GoalTuiEvent[] = [];
+      const loop = createDiskRefreshLoop({
+        directory: dir,
+        store,
+        onEvent: ev => events.push(ev),
+      });
+      cleanup.push(() => loop.stop());
+
+      // Baseline tick hydrates silently AND focuses g-done (not g-clear!).
+      await loop.tick();
+      expect(events).toEqual([]);
+      expect(store.getFocused(sid)?.goalId).toBe(gDone.goalId);
+
+      // Server settles g-done (archives to results as achieved, removes from goals[])
+      // and clears g-clear (archives as cleared, removes from goals[]).
+      await writeStateFile(
+        statePath,
+        [],
+        [
+          {
+            goalId: gDone.goalId,
+            sessionID: sid,
+            condition: gDone.condition,
+            state: 'achieved',
+            reason: 'attested complete',
+            evidence: '5/5 tests pass',
+            blockedReason: '',
+            turnCount: 1,
+            totalTokens: 500,
+            tokenBudget: null,
+            createdAt: gDone.createdAt,
+            usage: gDone.usage,
+            startedAt: gDone.createdAt,
+            finishedAt: Date.now(),
+            lastStatus: 'Complete',
+            lastCheckpoint: null,
+            checkpoints: [],
+            history: [],
+            lastClaim: {
+              claimId: 'c1',
+              timestamp: Date.now(),
+              actor: 'agent',
+              claimedStatus: 'complete',
+              claimText: 'done',
+              check: {
+                path: 'judge',
+                verdict: 'COMPLETE',
+                evidence: ['tests pass'],
+                timestamp: Date.now(),
+              },
+              outcome: {
+                status: 'verified-complete',
+                detail: 'verified',
+                timestamp: Date.now(),
+              },
+            },
+          },
+          {
+            goalId: gClear.goalId,
+            sessionID: sid,
+            condition: gClear.condition,
+            state: 'cleared',
+            reason: 'cleared by user',
+            evidence: '',
+            blockedReason: '',
+            turnCount: 0,
+            totalTokens: 0,
+            tokenBudget: null,
+            createdAt: gClear.createdAt,
+            usage: gClear.usage,
+            startedAt: gClear.createdAt,
+            finishedAt: Date.now(),
+            lastStatus: 'Cleared',
+            lastCheckpoint: null,
+            checkpoints: [],
+            history: [],
+          },
+        ],
+        [],
+        [],
+        [],
+        [],
+        [],
+      );
+
+      await loop.tick();
+      expect(store.getSnapshots(sid)).toEqual([]);
+
+      const doneEv = events.find(
+        e => (e.goalId ?? e.snapshot?.goalId) === gDone.goalId,
+      );
+      expect(doneEv?.kind).toBe('transition');
+      expect(doneEv?.snapshot?.status).toBe('complete');
+      const doneToast = formatCuratedToast(doneEv!);
+      expect(doneToast.variant).toBe('success');
+      expect(doneToast.message).toContain(
+        'Goal complete: Fix the task ledger bugs',
+      );
+
+      const clearEv = events.find(
+        e => (e.goalId ?? e.snapshot?.goalId) === gClear.goalId,
+      );
+      expect(clearEv?.kind).toBe('remove');
+      const clearToast = formatCuratedToast(clearEv!);
+      expect(clearToast.message).toBe('Goal cleared: Temporary scratch goal');
+    } finally {
+      rmSync(dir, {recursive: true, force: true});
+    }
   });
 });

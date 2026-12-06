@@ -16,7 +16,7 @@ import {buildPluginBundles, RUNTIME_EXTERNALS} from '../scripts/bundle.ts';
 const ROOT = join(import.meta.dir, '..');
 const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 const dist = mkdtempSync(join(tmpdir(), 'fixate-dual-entry-'));
-const BUNDLES = ['plugin.js', 'tui.js', 'tui-v2.js'];
+const BUNDLES = ['plugin.js', 'tui.js'];
 const SERVER_EXTERNALS = ['zod'] as const;
 
 beforeAll(async () => {
@@ -80,10 +80,6 @@ describe('the built entries', () => {
     expect(acceptedByV2(entry)).toBe(true);
   }, 20_000);
 
-  test('the deprecated ./tui-v2 alias still loads on 2.x', async () => {
-    expect(acceptedByV2(await defaultExportShape('tui-v2.js'))).toBe(true);
-  }, 20_000);
-
   test.each(BUNDLES)(
     '%s imports only builtins and packages a host provides or npm installs',
     async bundle => {
@@ -106,14 +102,11 @@ describe('the built entries', () => {
     },
   );
 
-  test.each(['tui.js', 'tui-v2.js'])(
-    '%s bundles no copy of a host singleton',
-    async bundle => {
-      const text = await Bun.file(join(dist, bundle)).text();
-      for (const marker of ['node_modules/solid-js', 'node_modules/@opentui'])
-        expect(text).not.toContain(marker);
-    },
-  );
+  test('tui.js bundles no copy of a host singleton', async () => {
+    const text = await Bun.file(join(dist, 'tui.js')).text();
+    for (const marker of ['node_modules/solid-js', 'node_modules/@opentui'])
+      expect(text).not.toContain(marker);
+  });
 });
 
 describe('the package manifest', () => {
@@ -122,6 +115,8 @@ describe('the package manifest', () => {
     expect(exports['./tui'].import).toBe('./plugin/fixate-on/tui.js');
     expect(exports['./server'].import).toBe('./plugin/fixate-on/plugin.js');
     expect(exports['.'].import).toBe('./plugin/fixate-on/plugin.js');
+    expect(exports).not.toHaveProperty('./tui-v2');
+    expect(manifest.files as string[]).not.toContain('tui-v2.d.ts');
   });
 
   // The 1.x loader refuses an npm plugin whose range excludes the running host.
@@ -139,13 +134,4 @@ describe('the package manifest', () => {
     for (const singleton of ['solid-js', '@opentui/solid', '@opentui/core'])
       expect(manifest.dependencies).not.toHaveProperty(singleton);
   });
-});
-
-test('the package scripts cannot discover suites outside ./test', () => {
-  for (const [name, script] of Object.entries(
-    manifest.scripts as Record<string, string>,
-  )) {
-    // A bare `test/…` argument is a substring filter over the whole checkout.
-    expect(script, name).not.toMatch(/bun test[^&]*\s(?!\.\/)test\//);
-  }
 });

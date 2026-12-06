@@ -194,7 +194,11 @@ function createMockContext() {
   const dialogs: {kind: string; title: string; value?: string}[] = [];
   let capturedCommands: V2Command[] = [];
   let capturedLayerMode: string | undefined;
+  const capturedLayers: V2Layer[] = [];
   let registeredRoute: {name: string; render: () => unknown} | null = null;
+  let lastDialogRender: (() => unknown) | null = null;
+  const dialogOps: Array<{op: 'show' | 'set' | 'clear'; options?: unknown}> =
+    [];
   let location: {directory: string; workspaceID?: string} | undefined;
   let tabsEnabled = false;
   let failNextSynthetic = false;
@@ -217,9 +221,16 @@ function createMockContext() {
       return 'fix the tests';
     },
     select: async () => undefined,
-    show: () => {},
-    set: () => {},
-    clear: () => {},
+    show: (render: () => unknown) => {
+      lastDialogRender = render;
+      dialogOps.push({op: 'show'});
+    },
+    set: (options: unknown) => {
+      dialogOps.push({op: 'set', options});
+    },
+    clear: () => {
+      dialogOps.push({op: 'clear'});
+    },
   };
 
   const ctx = {
@@ -265,8 +276,11 @@ function createMockContext() {
     keymap: {
       layer: (make: () => V2Layer) => {
         const layer = make();
-        capturedCommands = layer.commands;
-        capturedLayerMode = layer.mode;
+        capturedLayers.push(layer);
+        if (layer.mode !== 'modal') {
+          capturedCommands = layer.commands;
+          capturedLayerMode = layer.mode;
+        }
       },
     },
     ui: {
@@ -318,7 +332,10 @@ function createMockContext() {
     stub,
     getCommands: () => capturedCommands,
     getLayerMode: () => capturedLayerMode,
+    getLayers: () => capturedLayers,
     getRoute: () => registeredRoute,
+    getLastDialogRender: () => lastDialogRender,
+    dialogOps,
     find: (id: string) => capturedCommands.find(c => c.id === id),
     synthetics,
     commands,
@@ -667,6 +684,132 @@ test('DashboardRouteProps accepts a theme getter for reactive repaint', async ()
   expect(typeof DashboardRoute).toBe('function');
   expect(typeof getterTheme).toBe('function');
   expect(typeof objectTheme).toBe('object');
+});
+
+test('goalCardBoxStyle gives focused card accent rounded border and unfocused card muted single border', async () => {
+  const mod = (await import('../src/tui-dashboard-route.tsx')) as unknown as {
+    goalCardBoxStyle?: (
+      isFocused: boolean,
+      palette: {
+        panel: string | undefined;
+        border: string | undefined;
+        accent: string | undefined;
+      },
+    ) => {
+      border: boolean;
+      borderStyle: 'rounded' | 'single';
+      borderColor: string | undefined;
+      backgroundColor: string | undefined;
+    };
+  };
+  expect(typeof mod.goalCardBoxStyle).toBe('function');
+  const palette = {
+    panel: '#1e1e1e',
+    border: '#444444',
+    accent: '#ffaa00',
+  };
+  const focused = mod.goalCardBoxStyle!(true, palette);
+  const unfocused = mod.goalCardBoxStyle!(false, palette);
+  expect(focused.border).toBe(true);
+  expect(focused.borderStyle).toBe('rounded');
+  expect(focused.borderColor).toBe('#ffaa00');
+  expect(focused.backgroundColor).toBe('#1e1e1e');
+  // Unfocused cards must explicitly use muted border color + single style so
+  // OpenTUI never falls back to default bright white borders.
+  expect(unfocused.border).toBe(true);
+  expect(unfocused.borderStyle).toBe('single');
+  expect(unfocused.borderColor).toBe('#444444');
+  expect(unfocused.backgroundColor).toBeUndefined();
+});
+
+test('empty v2 dashboard omits redundant Fixate/Hydration sections alongside hydrationText', async () => {
+  const {spyOn} = await import('bun:test');
+  const routeMod = await import('../src/tui-dashboard-route.tsx');
+  let capturedProps: Parameters<typeof routeMod.DashboardRoute>[0] | undefined;
+  const spy = spyOn(routeMod, 'DashboardRoute').mockImplementation(props => {
+    capturedProps = props;
+    return null as never;
+  });
+  const h = createMockContext();
+  const empty = await makeEmptyWorkspace();
+  h.setLocation({directory: empty});
+  const dispose = await GoalTuiPluginV2.setup(h.stub);
+  try {
+    await flush();
+    await h.find('fixate-on.dashboard')!.run();
+    await flush();
+    const route = h.getRoute();
+    expect(route).toBeTruthy();
+    const {createRoot} = await import('solid-js');
+    createRoot(disposeRoot => {
+      route!.render!();
+      disposeRoot();
+    });
+    expect(capturedProps).toBeDefined();
+    expect(capturedProps!.snapshots()).toEqual([]);
+    expect(capturedProps!.hydrationText).toContain(
+      'No goals found on disk for this workspace',
+    );
+    expect(capturedProps!.sections()).toEqual([]);
+  } finally {
+    spy.mockRestore();
+    await dispose();
+  }
+});
+
+test('dashboard dialog registers modal scroll layer (beating session PageUp/PageDown) and sets size after show', async () => {
+  const {spyOn} = await import('bun:test');
+  const routeMod = await import('../src/tui-dashboard-route.tsx');
+  const spy = spyOn(routeMod, 'DashboardRoute').mockImplementation(props => {
+    props.registerScrollCommands?.({
+      up: () => {},
+      down: () => {},
+      pageUp: () => {},
+      pageDown: () => {},
+    });
+    return null as never;
+  });
+  const h = createMockContext();
+  const workspace = await makeGoalFixture('scroll modal test');
+  h.setLocation({directory: workspace});
+  const dispose = await GoalTuiPluginV2.setup(h.stub);
+  try {
+    await flush();
+    await h.find('fixate-on.dashboard')!.run();
+    await flush();
+
+    // dialog.set() MUST run AFTER dialog.show(), because OpenCode 2.x
+    // dialog.replace() resets size/centered on show().
+    const showIdx = h.dialogOps.findIndex(o => o.op === 'show');
+    const setAfterShow = h.dialogOps.findIndex(
+      (o, idx) => o.op === 'set' && idx > showIdx,
+    );
+    expect(showIdx).toBeGreaterThanOrEqual(0);
+    expect(setAfterShow).toBeGreaterThan(showIdx);
+    expect(h.dialogOps[setAfterShow]?.options).toEqual({
+      size: 'xlarge',
+      centered: true,
+    });
+
+    // Mounting the dialog render function must register a `modal` keymap layer
+    // binding up/down/pageup/pagedown so host Session's `global` pagedown
+    // (which calls dialog.clear()) cannot close the dashboard on PageDown.
+    const render = h.getLastDialogRender();
+    expect(render).toBeTruthy();
+    render!();
+    const modalLayer = h.getLayers().find(l => l.mode === 'modal');
+    expect(modalLayer).toBeDefined();
+    const binds = modalLayer!.commands.map(
+      c => (c as unknown as {bind?: string}).bind,
+    );
+    expect(binds).toContain('up');
+    expect(binds).toContain('down');
+    expect(binds).toContain('pageup');
+    expect(binds).toContain('pagedown');
+  } finally {
+    spy.mockRestore();
+    await dispose();
+  }
 });
 
 test('palette actions dispatch via session.synthetic, NOT session.command', async () => {

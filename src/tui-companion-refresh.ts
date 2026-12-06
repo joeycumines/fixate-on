@@ -8,7 +8,10 @@
  * initial hydration, on-demand refreshes, and background polling.
  */
 
-import {readDiskGoalSnapshots} from './tui-disk-state.ts';
+import {
+  readDiskGoalSnapshots,
+  type DiskArchivedResult,
+} from './tui-disk-state.ts';
 import type {
   GoalTuiEvent,
   GoalTuiSnapshot,
@@ -88,23 +91,31 @@ export function createDiskRefreshLoop(
   let baselined = false;
   let previous = new Map<string, GoalTuiSnapshot>();
 
+  interface SynthesizedDiff {
+    storeEvent: GoalTuiEvent;
+    notifyEvent: GoalTuiEvent;
+  }
+
   function synthesize(
     current: GoalTuiSnapshot[],
     readableSessions: ReadonlySet<string>,
-  ): GoalTuiEvent[] {
-    const events: GoalTuiEvent[] = [];
+    archivedResults?: ReadonlyMap<string, DiskArchivedResult>,
+  ): SynthesizedDiff[] {
+    const events: SynthesizedDiff[] = [];
     const seen = new Set<string>();
+    const now = Date.now();
     for (const snap of current) {
       const key = keyOf(snap.sessionID, snap.goalId);
       seen.add(key);
       const prev = previous.get(key);
       if (!prev) {
-        events.push({
+        const ev: GoalTuiEvent = {
           kind: 'create',
           sessionID: snap.sessionID,
-          timestamp: Date.now(),
+          timestamp: now,
           snapshot: {...snap, origin: 'disk'},
-        });
+        };
+        events.push({storeEvent: ev, notifyEvent: ev});
       } else if (
         prev.revision !== snap.revision ||
         prev.status !== snap.status ||
@@ -115,15 +126,16 @@ export function createDiskRefreshLoop(
         // The store's monotonicity check only rejects strictly lower revisions, so
         // same-revision updates are accepted. Do not fabricate revision increments,
         // which would cause subsequent genuine server updates to be rejected as stale.
-        events.push({
+        const ev: GoalTuiEvent = {
           kind: 'transition',
           sessionID: snap.sessionID,
-          timestamp: Date.now(),
+          timestamp: now,
           snapshot: {...snap, origin: 'disk'},
           // Persisted snapshots do not record previous status; supplying it from
           // the diff allows consumers to detect status transitions.
           previousStatus: prev.status,
-        });
+        };
+        events.push({storeEvent: ev, notifyEvent: ev});
       }
     }
     for (const [key, prev] of previous) {
@@ -132,12 +144,51 @@ export function createDiskRefreshLoop(
       // this tick. If a file is unreadable or missing, retain its goals to avoid false
       // removal events caused by transient I/O issues or torn writes.
       if (!readableSessions.has(prev.sessionID)) continue;
-      events.push({
+      const removeEvent: GoalTuiEvent = {
         kind: 'remove',
         sessionID: prev.sessionID,
         goalId: prev.goalId,
-        timestamp: Date.now(),
-      });
+        snapshot: prev,
+        timestamp: now,
+      };
+      // Settled goals are archived into `results[]` and removed from `goals[]`
+      // atomically between polls. Surface the archived settlement to `onEvent`
+      // so toasts/chimes report completion or blocking rather than "Goal cleared".
+      const archived = archivedResults?.get(key);
+      let notifyEvent: GoalTuiEvent = removeEvent;
+      if (archived?.state === 'achieved') {
+        notifyEvent = {
+          kind: 'transition',
+          sessionID: prev.sessionID,
+          goalId: prev.goalId,
+          previousStatus: prev.status,
+          timestamp: now,
+          snapshot: {
+            ...prev,
+            status: 'complete',
+            stopReason: archived.reason || prev.stopReason,
+            lastClaim: archived.lastClaim ?? prev.lastClaim,
+            origin: 'disk',
+          },
+        };
+      } else if (archived?.state === 'blocked') {
+        notifyEvent = {
+          kind: 'transition',
+          sessionID: prev.sessionID,
+          goalId: prev.goalId,
+          previousStatus: prev.status,
+          timestamp: now,
+          snapshot: {
+            ...prev,
+            status: 'blocked',
+            stopReason: archived.reason || prev.stopReason,
+            blockedReason: archived.blockedReason || prev.blockedReason,
+            lastClaim: archived.lastClaim ?? prev.lastClaim,
+            origin: 'disk',
+          },
+        };
+      }
+      events.push({storeEvent: removeEvent, notifyEvent});
     }
     return events;
   }
@@ -147,10 +198,15 @@ export function createDiskRefreshLoop(
     // Live events can arrive after a file was read but before the whole scan
     // finishes. Do not replay an older snapshot over any intervening mutation,
     // including a removal of a goal that was not yet present in the store.
-    const changed = new Set<string>();
+    const changed = new Map<string, {sessionID: string; goalId: string}>();
     const unsubscribe = store.subscribe(event => {
       const goalId = event.goalId ?? event.snapshot?.goalId;
-      if (goalId) changed.add(keyOf(event.sessionID, goalId));
+      if (goalId) {
+        changed.set(keyOf(event.sessionID, goalId), {
+          sessionID: event.sessionID,
+          goalId,
+        });
+      }
     });
     cancelRead = unsubscribe;
     try {
@@ -174,11 +230,41 @@ export function createDiskRefreshLoop(
       // If no files could be read this tick (e.g. torn write or atomic replacement window),
       // preserve the baseline rather than assuming all goals were deleted.
       if (read.filesRead === 0 && previous.size > 0) return;
-      for (const event of synthesize(read.snapshots, read.readableSessions)) {
-        const goalId = event.goalId ?? event.snapshot!.goalId;
-        if (changed.has(keyOf(event.sessionID, goalId))) continue;
-        store.applyEvent(event);
-        if (!initial) onEvent(event);
+      for (const {storeEvent, notifyEvent} of synthesize(
+        read.snapshots,
+        read.readableSessions,
+        read.archivedResults,
+      )) {
+        const goalId = storeEvent.goalId ?? storeEvent.snapshot!.goalId;
+        if (changed.has(keyOf(storeEvent.sessionID, goalId))) continue;
+        store.applyEvent(storeEvent);
+        if (!initial) onEvent(notifyEvent);
+      }
+
+      // Reconcile persisted focus pointers so hydrating multi-goal/sequence runs
+      // keeps the server-focused goal highlighted instead of defaulting to the
+      // last goal created in the batch.
+      const changedSessions = new Set(
+        [...changed.values()].map(ref => ref.sessionID),
+      );
+      if (read.focusedGoalIds) {
+        for (const [sid, focusedGoalId] of read.focusedGoalIds) {
+          if (changedSessions.has(sid)) continue;
+          if (store.getSnapshot(sid, focusedGoalId)) {
+            store.setFocused(sid, focusedGoalId);
+          }
+        }
+      }
+      if (initial) {
+        for (const sid of read.readableSessions) {
+          if (changedSessions.has(sid)) continue;
+          if (read.focusedGoalIds?.has(sid)) continue;
+          if (store.getFocused(sid)?.status === 'active') continue;
+          const firstActive = store
+            .getSnapshots(sid)
+            .find(s => s.status === 'active');
+          if (firstActive) store.setFocused(sid, firstActive.goalId);
+        }
       }
 
       // Preserve goals from sessions whose files were not readable this tick.
@@ -190,6 +276,19 @@ export function createDiskRefreshLoop(
       for (const [key, snap] of oldPrevious) {
         if (!read.readableSessions.has(snap.sessionID) && !previous.has(key)) {
           previous.set(key, snap);
+        }
+      }
+      // For goals that received live store mutations during the disk read, sync
+      // the baseline from live store truth instead of overwriting it with stale
+      // disk state. Leave purely live-only goals (absent from both disk passes)
+      // out of `previous` so disk ownership remains exact.
+      for (const [key, ref] of changed) {
+        if (!oldPrevious.has(key) && !previous.has(key)) continue;
+        const live = store.getSnapshot(ref.sessionID, ref.goalId);
+        if (live) {
+          previous.set(key, live);
+        } else {
+          previous.delete(key);
         }
       }
     } catch {

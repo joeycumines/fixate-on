@@ -8,7 +8,19 @@
  * - 2.x: loaded automatically with the server plugin; `cli.json` is optional
  */
 
-import type {GoalTuiPluginV2Setup} from './tui-v2.js';
+/** The v2 TUI plugin context supplied by the OpenCode host. */
+export type GoalTuiPluginV2Context = unknown;
+
+/** The v2 TUI plugin module's setup function. */
+export type GoalTuiPluginV2Setup = (
+  context: GoalTuiPluginV2Context,
+) => Promise<void | (() => void)>;
+
+/** Named v2 plugin export consumed by integrations. */
+export declare const GoalTuiPluginV2: {
+  id: 'fixate-on-tui';
+  setup: GoalTuiPluginV2Setup;
+};
 
 /**
  * Options for the TUI companion plugin. All fields are optional — the TUI

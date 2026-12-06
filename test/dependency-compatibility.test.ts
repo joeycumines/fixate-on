@@ -62,7 +62,7 @@ test('bundled entrypoints need no runtime OpenCode SDK installation', async () =
   try {
     const result = await buildPluginBundles(dir);
     expect(result.success).toBe(true);
-    expect(result.outputs).toHaveLength(3);
+    expect(result.outputs).toHaveLength(2);
     const scanner = new Bun.Transpiler({loader: 'js', target: 'bun'});
     for (const output of result.outputs) {
       const imports = scanner.scanImports(await output.text());
