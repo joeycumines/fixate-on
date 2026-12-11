@@ -14,7 +14,6 @@ import {
   type V2Context,
   type V2SessionOp,
   appendUniqueCompactionSystemParts,
-  blockingBackgroundJobKeys,
   canonicalPath,
   extractSystemPartText,
   extractV2CreatePayload,
@@ -23,8 +22,6 @@ import {
   hasAssistantReplyContent,
   latestTurnSignatureFromMessages,
   loadZodV2,
-  MAX_BACKGROUND_WAIT_MS,
-  nextDeferralOnBlockedIdle,
   normalizeV2Messages,
   reconcileSystemParts,
   unwrapV2Data,
@@ -35,7 +32,10 @@ import {
   registerV2GoalTools,
 } from './plugin-v2-tools-agents.ts';
 import {v1PartsToV2Text} from './plugin-v2-event-leaf.ts';
-import {runV2EventLoop} from './plugin-v2-event-bridge.ts';
+import {
+  bridgeExperimentalIdle,
+  runV2EventLoop,
+} from './plugin-v2-event-bridge.ts';
 import {registerV2GoalCommandBridge} from './plugin-v2-command-bridge.ts';
 import {
   readV2SettledAssistant,
@@ -729,66 +729,12 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
       try {
         const reg = await ctx.session.hook('experimental.idle', async input => {
           if (!input?.sessionID) return;
-          const sessionID = input.sessionID;
-          const jobKeys = blockingBackgroundJobKeys(
-            input.background,
-            sessionID,
-          );
-          if (jobKeys.length > 0) {
-            idleStateBySession.set(sessionID, {
-              turnSignature: lastObservedTurnBySession.get(sessionID) ?? '',
-              ts: Date.now(),
-              backgroundBlocked: true,
-            });
-            const now = Date.now();
-            const deferral = nextDeferralOnBlockedIdle({
-              jobKeys,
-              existing: hooks.runtime?.backgroundDeferrals?.get(sessionID),
-              now,
-            });
-            hooks.runtime?.backgroundBlockedUntil.set(
-              sessionID,
-              deferral.nextRecheckAt,
-            );
-            // Only an authoritative empty-background idle clears a deferral,
-            // so any surviving record means continuous blocking even if the
-            // host regenerated its job keys. Preserve the escalation clock.
-            hooks.runtime?.backgroundDeferrals?.set(sessionID, deferral);
-            if (
-              now - deferral.since >= MAX_BACKGROUND_WAIT_MS &&
-              hooks.runtime?.escalateBackgroundDeferral
-            ) {
-              await hooks.runtime.escalateBackgroundDeferral(sessionID);
-            }
-            return;
-          }
-          // An idle with no blocking jobs is the authoritative clear: the
-          // previously reported jobs have finished. Release the deferral before
-          // driving the goal so the fallback poller cannot keep deferring.
-          hooks.runtime?.backgroundDeferrals?.delete(sessionID);
-          hooks.runtime?.backgroundBlockedUntil.delete(sessionID);
-          const preSignature = lastObservedTurnBySession.get(sessionID) ?? '';
-          idleStateBySession.set(sessionID, {
-            turnSignature: preSignature,
-            ts: Date.now(),
-            backgroundBlocked: false,
+          await bridgeExperimentalIdle(input.sessionID, input.background, {
+            hooks,
+            idleStateBySession,
+            lastObservedTurnBySession,
+            nextIdleSeq: () => ++idleSeq,
           });
-          try {
-            await hooks.event?.({
-              type: 'session.idle',
-              sessionID,
-              id: `v2-exp-idle:${sessionID}:${++idleSeq}`,
-              properties: {},
-            });
-          } finally {
-            const postSignature =
-              lastObservedTurnBySession.get(sessionID) ?? preSignature;
-            idleStateBySession.set(sessionID, {
-              turnSignature: postSignature,
-              ts: Date.now(),
-              backgroundBlocked: false,
-            });
-          }
         });
         disposers.push(() => reg.dispose());
       } catch {

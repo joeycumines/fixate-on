@@ -703,6 +703,15 @@ export interface BackgroundDeferral {
   since: number;
   nextRecheckAt: number;
   extensions: number;
+  /**
+   * First-observed timestamp per job key. The escalation clock is the oldest
+   * surviving job's age, so a job that spawns into an overlapping set starts
+   * its own clock instead of inheriting the episode start. A key that
+   * disappears and later returns is observed as new (its prior entry is gone).
+   * Every writer must preserve it: re-dating a surviving key restarts the
+   * 15-minute bound.
+   */
+  jobSince: Record<string, number>;
 }
 
 /** Absolute bound for one overlapping set of unreported background jobs. */
@@ -710,10 +719,14 @@ export const MAX_BACKGROUND_WAIT_MS = 15 * 60_000;
 
 /**
  * Computes the next deferral record for a blocked idle. Only an authoritative
- * empty-background idle (or bounded escalation) removes a deferral, so a
- * surviving record means the session has been blocked continuously — the host
- * may regenerate job keys on every report. The clock is therefore preserved for
- * any existing deferral, and only the capped `nextRecheckAt` moves.
+ * empty-background idle (or bounded escalation) removes a deferral. The
+ * escalation clock is the age of the oldest still-running job observed so far:
+ * each key's first sighting is recorded in `jobSince`, so a job that spawns
+ * into an overlapping set starts its own clock rather than inheriting the
+ * episode start. The episode ends only when every previously observed job has
+ * disappeared (full turnover — healthy progress); while any original job
+ * survives, its age still counts, so a stuck job cannot hide behind siblings
+ * completing around it. Only the capped `nextRecheckAt` moves otherwise.
  */
 export function nextDeferralOnBlockedIdle(args: {
   jobKeys: string[];
@@ -723,17 +736,41 @@ export function nextDeferralOnBlockedIdle(args: {
 }): BackgroundDeferral {
   const {jobKeys, existing, now} = args;
   const recheckDelayMs = args.recheckDelayMs ?? 30_000;
-  const since = existing?.since ?? now;
+  const current = new Set(jobKeys);
+  const priorSince = existing?.jobSince ?? {};
+  const turnedOver =
+    existing !== undefined &&
+    existing.jobKeys.length > 0 &&
+    current.size > 0 &&
+    existing.jobKeys.every(key => !current.has(key));
+  // Carry over the first-seen time of every surviving job; new keys start now.
+  // On full turnover every prior key is gone, so every current key is new and
+  // the episode restarts at `now`.
+  const jobSince: Record<string, number> = {};
+  for (const key of jobKeys) {
+    // A surviving key with no per-job record (a legacy or extension-written
+    // record) falls back to the episode start rather than re-dating to `now`.
+    const firstSeen =
+      priorSince[key] ??
+      (existing?.jobKeys.includes(key) ? existing.since : now);
+    jobSince[key] = turnedOver ? now : firstSeen;
+  }
+  const since =
+    jobKeys.length === 0 ? now : Math.min(...Object.values(jobSince));
   return {
     jobKeys,
     since,
+    jobSince,
     nextRecheckAt: Math.min(
       now + recheckDelayMs,
       since + MAX_BACKGROUND_WAIT_MS,
     ),
-    extensions: existing?.extensions ?? 0,
+    extensions: turnedOver ? 0 : (existing?.extensions ?? 0),
   };
 }
+
+/** Stop reason recorded when bounded background-wait escalation pauses a goal. */
+export const BACKGROUND_PAUSE_STOP_REASON = 'background completion unreported';
 
 /**
  * Extract routable text from a v2 inbox item. `synthetic` marks plugin-generated

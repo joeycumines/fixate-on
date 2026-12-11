@@ -28,6 +28,7 @@ import {
 import type {CreateGoalOptions} from './tools.ts';
 import {buildHandbackDeliverable} from './handback.ts';
 import {stopReasonLabel} from './status-label.ts';
+import {BACKGROUND_PAUSE_STOP_REASON} from './plugin-v2-helpers.ts';
 
 const MAX_OBJECTIVE_LENGTH = 4000;
 const MAX_COMMAND_ARGUMENT_LENGTH = 10000;
@@ -329,25 +330,62 @@ export async function handleCommandOutcome(
         `No active goal. Set one with \`/${commandName} <condition>\`.`,
       );
     }
-    const goal = machine.snapshot();
-    if (goal.status !== 'active') {
-      // Render through the shared label so the internal ledger token is not exposed.
-      return passOutcome(
-        `Goal is already paused (${stopReasonLabel(goal.stopReason) || goal.status}).`,
-      );
+    // Snapshot once, then retry under the machine lock: an escalation or an
+    // idle re-arm can win the lock between the snapshot and the write, and a
+    // failed attempt must not leave the goal auto-resumable (transition failed
+    // against a background pause) or active with a stop reason (mutate guard
+    // failed against a re-arm). Two rounds cover both interleavings.
+    for (let round = 0; round < 2; round++) {
+      const goal = machine.snapshot();
+      if (goal.status !== 'active') {
+        // An automatic background-wait pause is re-armable by the next idle. An
+        // explicit pause command must take ownership of it, or the goal silently
+        // resumes despite the user (or the TUI card action) asking to stop it.
+        if (goal.stopReason === BACKGROUND_PAUSE_STOP_REASON) {
+          const restated = await machine.mutate(
+            g => {
+              g.stopReason = 'explicit pause';
+              g.stoppedAt = Date.now();
+            },
+            {
+              source: 'slash-command',
+              detail: ref
+                ? 'User paused this goal from its card.'
+                : 'User paused the background-paused goal.',
+              guard: g =>
+                g.status === 'paused' &&
+                g.stopReason === BACKGROUND_PAUSE_STOP_REASON,
+            },
+          );
+          if (restated.ok) {
+            await session.persist();
+            return passOutcome(`Goal paused: ${goal.condition}`);
+          }
+          continue;
+        }
+        // Render through the shared label so the internal ledger token is not exposed.
+        return passOutcome(
+          `Goal is already paused (${stopReasonLabel(goal.stopReason) || goal.status}).`,
+        );
+      }
+      const pauseResult = await machine.transition('paused', {
+        source: 'slash-command',
+        stopReason: 'paused',
+        detail: ref
+          ? 'User paused this goal from its card.'
+          : 'User paused the active goal.',
+        // Re-check under the machine lock: an escalation may have paused the
+        // goal (or an idle re-armed it) after the snapshot above.
+        guard: g => g.status === 'active' || g.finalizing,
+      });
+      if (pauseResult.ok) {
+        await session.persist();
+        return passOutcome(`Goal paused: ${goal.condition}`);
+      }
     }
-    const pauseResult = await machine.transition('paused', {
-      source: 'slash-command',
-      stopReason: 'paused',
-      detail: ref
-        ? 'User paused this goal from its card.'
-        : 'User paused the active goal.',
-    });
-    if (!pauseResult.ok) {
-      return failOutcome(`Failed to pause goal: ${pauseResult.error}`);
-    }
-    await session.persist();
-    return passOutcome(`Goal paused: ${goal.condition}`);
+    return failOutcome(
+      'Failed to pause goal: the goal changed while pausing; retry.',
+    );
   }
 
   // Resume follows the same explicit-identifier contract as pause.

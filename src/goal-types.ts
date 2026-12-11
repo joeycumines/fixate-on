@@ -400,6 +400,11 @@ export interface TransitionOptions {
   restart?: {kickoffAdmissionPending?: boolean};
   /** Require kickoff inputs atomically with activation, without restarting budgets. */
   requireKickoffAdmission?: boolean;
+  /**
+   * Keep the recovery budget (turns, unchanged streak, last candidate and
+   * fingerprint) across an automatic resume that no user authorized.
+   */
+  keepRecoveryBudget?: boolean;
 }
 
 export interface TransitionResult {

@@ -26,6 +26,7 @@ import {USER_INTERVENTION_STOP_REASON} from './status-label.ts';
 import {escapeGoalText} from './escape.ts';
 import {GOAL_TUI_METADATA_KEY} from './tui-state.ts';
 import {SERVER_MODE_HEADER, TUI_MODE_HEADER} from './commands.ts';
+import {BACKGROUND_PAUSE_STOP_REASON} from './plugin-v2-helpers.ts';
 import {captureRunBaseline} from './handback.ts';
 import {getTextFromParts} from './message-helpers.ts';
 import {recordHumanTurn} from './human-turn.ts';
@@ -117,6 +118,64 @@ export function createChatParamsHook(
       );
     }
   };
+}
+
+/**
+ * Parks one goal for an explicit stop or terminal event with compare-and-swap
+ * semantics under the machine lock. A snapshot may be stale: a background
+ * escalation or an idle re-arm can win the lock between rounds, and each may
+ * flip the goal once per round (active → paused → re-armed, or the reverse),
+ * so the loop keeps retrying until the state settles — the result is always an
+ * inert pause, never an active goal carrying a stop reason, and never an
+ * auto-resumable background pause.
+ */
+const BACKGROUND_PAUSE_REASONS: ReadonlySet<string> = new Set([
+  BACKGROUND_PAUSE_STOP_REASON,
+]);
+const EXPLICIT_STOP_REASONS: ReadonlySet<string> = new Set([
+  USER_INTERVENTION_STOP_REASON,
+  BACKGROUND_PAUSE_STOP_REASON,
+]);
+
+async function parkGoal(
+  machine: GoalStateMachine,
+  stopReason: string,
+  detail: string,
+  convertible: ReadonlySet<string>,
+): Promise<boolean> {
+  // Bound the retries: each round must make progress (a successful park or a
+  // failed attempt against a changed state); a fixed cap avoids spinning if a
+  // pathological interleaving keeps flipping the goal.
+  for (let round = 0; round < 8; round++) {
+    const snap = machine.snapshot();
+    if (snap.status === 'active' || snap.finalizing) {
+      const res = await machine.transition('paused', {
+        source: 'chat-message',
+        stopReason,
+        detail,
+      });
+      if (res.ok) return true;
+      continue;
+    }
+    if (snap.status === 'paused' && convertible.has(snap.stopReason)) {
+      const res = await machine.mutate(
+        goal => {
+          goal.stopReason = stopReason;
+          goal.stoppedAt = Date.now();
+        },
+        {
+          source: 'chat-message',
+          detail,
+          guard: goal =>
+            goal.status === 'paused' && convertible.has(goal.stopReason),
+        },
+      );
+      if (res.ok) return true;
+      continue;
+    }
+    return false;
+  }
+  return false;
 }
 
 export function createChatMessageHook(
@@ -249,47 +308,24 @@ export function createChatMessageHook(
 
     if (!session) return;
     if (machines.length === 0) return;
-    let pausedAny = false;
-    for (const machine of machines) {
-      const g = machine.snapshot();
-      if (g.status !== 'active' && !g.finalizing) continue;
-      await machine.transition('paused', {
-        source: 'chat-message',
-        stopReason: 'explicit pause',
-        detail:
-          'Paused by an explicit stop directive; run /goal resume to continue.',
-      });
-      pausedAny = true;
-    }
-
     // Explicit stops park the goal until resumed. Mutate rather than transition
-    // since 'paused' -> 'paused' is not a valid transition in the state machine.
-    // This also converts a legacy `user intervention` pause (from before the
-    // pause removal) into an explicit one, matching what the user just asked for.
-    let restatedAny = false;
+    // for an already-paused goal since 'paused' -> 'paused' is not a valid
+    // transition. This converts a legacy `user intervention` pause and an
+    // automatic background-wait pause into an explicit one: neither may
+    // self-resume on a later idle, matching what the user just asked for.
+    let parkedAny = false;
     for (const machine of machines) {
-      const g = machine.snapshot();
       if (
-        g.status !== 'paused' ||
-        g.stopReason !== USER_INTERVENTION_STOP_REASON
+        await parkGoal(
+          machine,
+          'explicit pause',
+          'Paused by an explicit stop directive; run /goal resume to continue.',
+          EXPLICIT_STOP_REASONS,
+        )
       )
-        continue;
-      await machine.mutate(
-        goal => {
-          goal.stopReason = 'explicit pause';
-          goal.stoppedAt = Date.now();
-        },
-        {
-          source: 'chat-message',
-          detail:
-            'Explicit stop directive on a legacy user-intervention pause; the goal is parked until /goal resume.',
-          skipPersist: true,
-        },
-      );
-      restatedAny = true;
+        parkedAny = true;
     }
-    if (restatedAny) await session.persist();
-    if (pausedAny) await session.persist();
+    if (parkedAny) await session.persist();
   };
 }
 
@@ -538,14 +574,18 @@ export function createEventHook(
         const machines = sessionMachines(session);
         let changed = false;
         for (const machine of machines) {
-          if (machine.state.status !== 'active' && !machine.state.finalizing)
-            continue;
-          await machine.transition('paused', {
-            source: 'chat-message',
-            stopReason: terminal.stopReason,
-            detail: terminal.detail,
-          });
-          changed = true;
+          // A host-reported terminal/abort event ends the turn; an automatic
+          // background-wait pause must become an inert explicit pause so the
+          // next idle cannot self-resume the goal.
+          if (
+            await parkGoal(
+              machine,
+              terminal.stopReason,
+              terminal.detail,
+              BACKGROUND_PAUSE_REASONS,
+            )
+          )
+            changed = true;
         }
         if (changed) await session!.persist();
       } catch (error) {
@@ -790,11 +830,54 @@ export function createEventHook(
             source: rearmSource,
             stopReason: '',
             detail: `Resumed automatically when the restored session became idle (${rearmOrigin}).`,
+            // A restart is not a user resume: the recovery budget carries over.
+            keepRecoveryBudget: true,
           });
         }
       }
       deps.runtime?.recoveryPendingSessions.delete(sessionID);
       await session.persist();
+    }
+
+    // A goal paused only because background work outlived the wait bound
+    // re-arms on the next authentic `session.idle`: on v2 hosts that event is
+    // the empty-background clear from `experimental.idle`, proving the jobs
+    // finished. `session.execution.succeeded`/`session.status` idles carry no
+    // background observation (control-only executions succeed while jobs still
+    // run), and poller-synthesized idles prove nothing either — neither
+    // re-arms. User pauses keep their stop reason and stay put.
+    if (!isSyntheticPollEvent && eventType === 'session.idle') {
+      let rearmedAny = false;
+      for (const machine of machines) {
+        const g = machine.snapshot();
+        if (
+          g.status === 'paused' &&
+          g.stopReason === BACKGROUND_PAUSE_STOP_REASON &&
+          !machine.isTerminal() &&
+          !(deps.runtime?.backgroundDeferrals?.has(sessionID) ?? false) &&
+          (deps.runtime?.backgroundBlockedUntil.get(sessionID) ?? 0) <=
+            Date.now()
+        ) {
+          const rearmed = await machine.transition('active', {
+            source: rearmSource,
+            stopReason: '',
+            detail:
+              'Resumed automatically when the host reported the turn idle with no blocking background work.',
+            // Only a user resume grants a fresh recovery budget.
+            keepRecoveryBudget: true,
+            // Re-check under the machine lock: an explicit stop or a new
+            // deferral may have landed after the snapshot above.
+            guard: g =>
+              g.status === 'paused' &&
+              g.stopReason === BACKGROUND_PAUSE_STOP_REASON &&
+              !(deps.runtime?.backgroundDeferrals?.has(sessionID) ?? false) &&
+              (deps.runtime?.backgroundBlockedUntil.get(sessionID) ?? 0) <=
+                Date.now(),
+          });
+          if (rearmed.ok) rearmedAny = true;
+        }
+      }
+      if (rearmedAny) await session.persist();
     }
 
     // Only goals that are already runnable are driven on idle. A `paused` goal —

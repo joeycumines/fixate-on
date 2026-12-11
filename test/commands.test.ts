@@ -488,6 +488,19 @@ test('handleCommand pause pauses goal', async () => {
   expect(machine.snapshot().status).toBe('paused');
 });
 
+test('pause converts an automatic background wait into an explicit pause', async () => {
+  const goal = makeGoal({
+    status: 'paused',
+    stopReason: 'background completion unreported',
+  });
+  const machine = makeMachine(goal);
+  const session = makeSessionContext({machine});
+  const result = await handleCommand('pause', session, 'goal');
+  expect(result).toContain('Goal paused');
+  // An explicit pause must be inert: the next authentic idle may not re-arm it.
+  expect(machine.snapshot().stopReason).toBe('explicit pause');
+});
+
 test('handleCommand resume resumes paused goal', async () => {
   const goal = makeGoal({status: 'paused', stopReason: 'paused'});
   const machine = makeMachine(goal);

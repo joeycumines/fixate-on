@@ -312,10 +312,12 @@ export class GoalStateMachine {
         // A fresh resume starts a fresh recovery budget and blocked streak.
         this.goal.blockedTurns = 0;
         this.goal.blockedAssertedThisTurn = false;
-        this.goal.recoveryTurns = 0;
-        this.goal.unchangedResults = 0;
-        this.goal.lastCandidate = null;
-        this.goal.lastFingerprint = null;
+        if (!opts.keepRecoveryBudget) {
+          this.goal.recoveryTurns = 0;
+          this.goal.unchangedResults = 0;
+          this.goal.lastCandidate = null;
+          this.goal.lastFingerprint = null;
+        }
         // Reset the consecutive fault streak so resuming does not inherit
         // pre-pause faults and settle unattested on the first new fault.
         this.goal.attestationFaults = 0;

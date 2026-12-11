@@ -13,7 +13,6 @@ import {createGoalState, GoalStateMachine} from '../src/state-machine.ts';
 import {createLoopPolicy} from '../src/continuation-loop.ts';
 import {
   blockingBackgroundJobKeys,
-  MAX_BACKGROUND_WAIT_MS,
   nextDeferralOnBlockedIdle,
   shouldSuppressTrailingIdle,
 } from '../src/plugin-v2-helpers.ts';
@@ -122,6 +121,7 @@ describe('background deferral expiry', () => {
       since: past,
       nextRecheckAt: past,
       extensions: 0,
+      jobSince: {'subagent:child-1': past},
     });
     const deps = makeDeps(makeSession(machine), runtime);
     const hooks = createHooks({
@@ -155,6 +155,7 @@ describe('background deferral expiry', () => {
       since: veryOld,
       nextRecheckAt: veryOld,
       extensions: 20,
+      jobSince: {'subagent:child-1': veryOld},
     });
     const deps = makeDeps(makeSession(machine), runtime);
     const hooks = createHooks({
@@ -194,6 +195,7 @@ describe('background deferral expiry', () => {
       since: veryOld,
       nextRecheckAt: veryOld,
       extensions: 20,
+      jobSince: {'subagent:child-1': veryOld},
     });
     const deps = makeDeps(session, runtime);
     const hooks = createHooks({
@@ -289,6 +291,7 @@ describe('bounded escalation with mixed goal statuses', () => {
       since: veryOld,
       nextRecheckAt: veryOld,
       extensions: 20,
+      jobSince: {'subagent:child-1': veryOld},
     });
     let announces = 0;
     const deps = makeDeps(mixedSession(active, paused, blocked), runtime);
@@ -315,9 +318,23 @@ describe('bounded escalation with mixed goal statuses', () => {
         'background completion unreported',
       );
       expect(blocked.snapshot().status).toBe('blocked');
-      // Every non-terminal goal still receives the receipt notice (notices
-      // land in pendingNotices and flush into history on the next commit).
-      for (const m of [active, paused, blocked]) {
+      // Only the goal that actually transitioned receives the receipt notice;
+      // user-paused/blocked siblings keep their own state and stay silent.
+      // (Notices land in pendingNotices and flush into history on the next
+      // commit.)
+      const activeSnap = active.snapshot();
+      const activePending = activeSnap.pendingNotices ?? [];
+      const activeNoticed =
+        activePending.some(n =>
+          n.message.includes('Background job completion was not reported'),
+        ) ||
+        activeSnap.history.some(
+          h =>
+            h.type === 'notice' &&
+            h.detail.includes('Background job completion was not reported'),
+        );
+      expect(activeNoticed).toBe(true);
+      for (const m of [paused, blocked]) {
         const snap = m.snapshot();
         const pending = snap.pendingNotices ?? [];
         const inHistory = snap.history.some(
@@ -328,7 +345,7 @@ describe('bounded escalation with mixed goal statuses', () => {
         const inPending = pending.some(n =>
           n.message.includes('Background job completion was not reported'),
         );
-        expect(inHistory || inPending).toBe(true);
+        expect(inHistory || inPending).toBe(false);
       }
       expect(announces).toBe(1);
       expect(runtime.backgroundDeferrals!.has('s1')).toBe(false);
@@ -350,6 +367,7 @@ describe('bounded escalation with mixed goal statuses', () => {
       since: veryOld,
       nextRecheckAt: veryOld,
       extensions: 20,
+      jobSince: {'subagent:child-1': veryOld},
     });
     let announces = 0;
     const deps = makeDeps(makeSession(machine), runtime);
@@ -374,7 +392,7 @@ describe('bounded escalation with mixed goal statuses', () => {
   });
 });
 
-describe('nextDeferralOnBlockedIdle (clock preservation)', () => {
+describe('nextDeferralOnBlockedIdle (turnover-aware clock)', () => {
   test('overlapping job keys preserve since/extensions and only move the recheck', () => {
     const now = 1_000_000;
     const existing = {
@@ -382,6 +400,7 @@ describe('nextDeferralOnBlockedIdle (clock preservation)', () => {
       since: 500_000,
       nextRecheckAt: 900_000,
       extensions: 4,
+      jobSince: {'subagent:c1': 500_000},
     };
     const next = nextDeferralOnBlockedIdle({
       jobKeys: ['subagent:c1', 'image:img-2'],
@@ -392,27 +411,99 @@ describe('nextDeferralOnBlockedIdle (clock preservation)', () => {
     expect(next.extensions).toBe(4);
     expect(next.nextRecheckAt).toBe(now + 30_000);
     expect(next.jobKeys).toEqual(['subagent:c1', 'image:img-2']);
+    // The newly spawned job starts its own clock at `now`; the surviving job
+    // keeps its first-seen time.
+    expect(next.jobSince).toEqual({'subagent:c1': 500_000, 'image:img-2': now});
   });
 
-  test('a disjoint job set cannot restart a live escalation clock', () => {
+  test('a completed job leaving the set restarts the escalation clock', () => {
     const now = 1_000_000;
     const existing = {
       jobKeys: ['subagent:c1'],
       since: 500_000,
       nextRecheckAt: 900_000,
       extensions: 4,
+      jobSince: {'subagent:c1': 500_000},
     };
     const next = nextDeferralOnBlockedIdle({
       jobKeys: ['image:img-9'],
       existing,
       now,
     });
+    // c1 finished and was replaced: turnover, not a stuck set. The surviving
+    // set gets a fresh bound instead of inheriting c1's age.
+    expect(next.since).toBe(now);
+    expect(next.extensions).toBe(0);
+    expect(next.jobKeys).toEqual(['image:img-9']);
+    expect(next.nextRecheckAt).toBe(now + 30_000);
+  });
+
+  test('partial turnover preserves the clock while an original job survives', () => {
+    const now = 1_000_000;
+    const existing = {
+      jobKeys: ['subagent:stuck', 'subagent:short'],
+      since: 500_000,
+      nextRecheckAt: 900_000,
+      extensions: 4,
+      jobSince: {'subagent:stuck': 500_000, 'subagent:short': 700_000},
+    };
+    const next = nextDeferralOnBlockedIdle({
+      jobKeys: ['subagent:stuck'],
+      existing,
+      now,
+    });
+    // `short` completed but `stuck` still pends: its age counts, so it
+    // cannot hide behind siblings finishing around it.
     expect(next.since).toBe(500_000);
     expect(next.extensions).toBe(4);
-    expect(next.jobKeys).toEqual(['image:img-9']);
-    expect(next.nextRecheckAt).toBe(
-      Math.min(now + 30_000, 500_000 + MAX_BACKGROUND_WAIT_MS),
-    );
+    expect(next.jobKeys).toEqual(['subagent:stuck']);
+  });
+
+  test('spawning additional jobs preserves the escalation clock', () => {
+    const now = 1_000_000;
+    const existing = {
+      jobKeys: ['subagent:c1'],
+      since: 500_000,
+      nextRecheckAt: 900_000,
+      extensions: 4,
+      jobSince: {'subagent:c1': 500_000},
+    };
+    const next = nextDeferralOnBlockedIdle({
+      jobKeys: ['subagent:c1', 'subagent:c2'],
+      existing,
+      now,
+    });
+    // Nothing completed; c1 is still pending, so its age still counts.
+    expect(next.since).toBe(500_000);
+    expect(next.extensions).toBe(4);
+    expect(next.nextRecheckAt).toBe(now + 30_000);
+  });
+
+  test('a job that leaves and later returns is observed as new', () => {
+    const t0 = 1_000_000;
+    const first = nextDeferralOnBlockedIdle({
+      jobKeys: ['subagent:A'],
+      existing: undefined,
+      now: t0,
+    });
+    const gone = nextDeferralOnBlockedIdle({
+      jobKeys: ['subagent:B'],
+      existing: first,
+      now: t0 + 10_000,
+    });
+    expect(gone.since).toBe(t0 + 10_000);
+    const back = nextDeferralOnBlockedIdle({
+      jobKeys: ['subagent:A', 'subagent:B'],
+      existing: gone,
+      now: t0 + 20_000,
+    });
+    // A's earlier sighting was discarded when it left the set, so it restarts
+    // at t0+20s; B keeps t0+10s, which is the oldest surviving job.
+    expect(back.since).toBe(t0 + 10_000);
+    expect(back.jobSince).toEqual({
+      'subagent:A': t0 + 20_000,
+      'subagent:B': t0 + 10_000,
+    });
   });
 
   test('no existing deferral starts fresh', () => {
@@ -441,6 +532,7 @@ describe('execution/step start does not clear a background deferral', () => {
       since: past,
       nextRecheckAt: past,
       extensions: 0,
+      jobSince: {'subagent:child-1': past},
     });
     const deps = makeDeps(makeSession(machine), runtime);
     const hooks = createHooks({

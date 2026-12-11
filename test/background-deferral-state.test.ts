@@ -1,5 +1,4 @@
 import {describe, expect, test} from 'bun:test';
-import {createHooks} from '../src/hooks.ts';
 import {mapV2EventToHandlers} from '../src/plugin-v2-event-bridge.ts';
 import {createRecentKickoffTextTracker} from '../src/plugin-v2-command.ts';
 import {
@@ -7,32 +6,12 @@ import {
   nextDeferralOnBlockedIdle,
   shouldSuppressTrailingIdle,
 } from '../src/plugin-v2-helpers.ts';
-import {GoalStateMachine} from '../src/state-machine.ts';
-import type {HookDeps} from '../src/hooks-types.ts';
-import {createIdleStateFixture, idleAssistant} from './idle-state-fixture.ts';
-
-/** Capture the real poller callback; all fixture persistence completes in memory. */
-function capturePoller(deps: HookDeps): () => Promise<void> {
-  const original = globalThis.setInterval;
-  let tick: (() => void) | undefined;
-  globalThis.setInterval = ((callback: () => void) => {
-    tick = callback;
-    return {unref: () => {}};
-  }) as typeof setInterval;
-  try {
-    createHooks({...deps, idlePoller: true});
-  } finally {
-    globalThis.setInterval = original;
-  }
-  if (!tick) throw new Error('The idle poller was not registered');
-  const run = tick;
-  return async () => {
-    run();
-    // A macrotask boundary drains the actual asynchronous tick and its in-memory
-    // commits. There is no assumed elapsed duration or real polling timer.
-    await new Promise<void>(resolve => setImmediate(resolve));
-  };
-}
+import {GoalStateMachine, type GoalState} from '../src/state-machine.ts';
+import {
+  capturePoller,
+  createIdleStateFixture,
+  idleAssistant,
+} from './idle-state-fixture.ts';
 
 describe('background deferrals survive control-only execution', () => {
   for (const start of ['session.execution.started', 'session.step.started']) {
@@ -51,6 +30,7 @@ describe('background deferrals survive control-only execution', () => {
         since: now,
         nextRecheckAt: now + 30_000,
         extensions: 0,
+        jobSince: {'subagent:child-1': now},
       });
       f.runtime.backgroundBlockedUntil.set(sid, now + 30_000);
       const deps = {
@@ -108,7 +88,7 @@ describe('background deferrals survive control-only execution', () => {
   });
 });
 
-describe('background escalation has an absolute deadline', () => {
+describe('background escalation bounds one unchanged job set', () => {
   test('overlapping reports preserve the clock and cannot extend its final recheck', () => {
     const since = 1_000_000;
     const original = nextDeferralOnBlockedIdle({
@@ -124,20 +104,19 @@ describe('background escalation has an absolute deadline', () => {
     expect(nearBound.since).toBe(since);
     expect(nearBound.extensions).toBe(4);
     expect(nearBound.nextRecheckAt).toBe(since + MAX_BACKGROUND_WAIT_MS);
-    // A host that regenerates job keys must not restart the clock: only an
-    // authoritative empty-background idle clears the deferral at all, so a
-    // surviving record means the session has been blocked continuously.
+    // The whole observed set being replaced ends that episode: the new job
+    // starts a fresh bound rather than inheriting the old set's age.
     const newJobs = nextDeferralOnBlockedIdle({
       jobKeys: ['child:3'],
       existing: nearBound,
       now: nearBound.nextRecheckAt,
     });
-    expect(newJobs.since).toBe(since);
-    expect(newJobs.extensions).toBe(4);
-    expect(newJobs.nextRecheckAt).toBe(since + MAX_BACKGROUND_WAIT_MS);
+    expect(newJobs.since).toBe(nearBound.nextRecheckAt);
+    expect(newJobs.extensions).toBe(0);
+    expect(newJobs.nextRecheckAt).toBe(nearBound.nextRecheckAt + 30_000);
   });
 
-  test('regenerated job keys every ten seconds still pause at fifteen minutes', async () => {
+  test('continuous turnover never pauses: each completion restarts the bound', async () => {
     const originalNow = Date.now;
     let now = 1_000_000;
     Date.now = () => now;
@@ -158,11 +137,10 @@ describe('background escalation has an absolute deadline', () => {
         await runTick();
         if (f.machine.snapshot().status === 'paused') break;
       }
-      expect(now - start).toBe(MAX_BACKGROUND_WAIT_MS);
-      expect(f.machine.snapshot().stopReason).toBe(
-        'background completion unreported',
-      );
-      expect(f.announcements).toHaveLength(1);
+      // Every report replaced the previous job (turnover): no single set
+      // persisted for the bound, so the goal is never paused.
+      expect(f.machine.snapshot().status).toBe('active');
+      expect(f.announcements).toHaveLength(0);
       expect(f.prompts).toHaveLength(0);
     } finally {
       Date.now = originalNow;
@@ -191,6 +169,7 @@ describe('background escalation has an absolute deadline', () => {
         if (f.machine.snapshot().status === 'paused') break;
       }
       expect(now - start).toBe(MAX_BACKGROUND_WAIT_MS);
+      expect(f.machine.snapshot().status).toBe('paused');
       expect(f.machine.snapshot().stopReason).toBe(
         'background completion unreported',
       );
@@ -199,6 +178,106 @@ describe('background escalation has an absolute deadline', () => {
       expect(f.runtime.backgroundDeferrals!.has(sid)).toBe(false);
       await runTick();
       expect(f.announcements).toHaveLength(1);
+    } finally {
+      Date.now = originalNow;
+    }
+  });
+
+  test('a poller extension between blocked idles cannot re-date the surviving job', async () => {
+    const originalNow = Date.now;
+    let now = 1_000_000;
+    Date.now = () => now;
+    try {
+      const f = createIdleStateFixture();
+      const runTick = capturePoller(f.deps);
+      const sid = f.session.sessionID;
+      const start = now;
+      f.runtime.backgroundDeferrals!.set(sid, {
+        jobKeys: ['subagent:child-1'],
+        since: start,
+        nextRecheckAt: start,
+        extensions: 0,
+        jobSince: {'subagent:child-1': start},
+      });
+      f.runtime.backgroundBlockedUntil.set(sid, start);
+      // Blocked idles arrive every 60s while the 5s poller extends the recheck
+      // deadline in between. An extension that drops jobSince re-dates the job
+      // on the next report and restarts the bound.
+      for (let t = 5_000; t <= 120_000; t += 5_000) {
+        now = start + t;
+        await runTick();
+        if (t % 60_000 === 0) {
+          const deferral = nextDeferralOnBlockedIdle({
+            jobKeys: ['subagent:child-1'],
+            existing: f.runtime.backgroundDeferrals!.get(sid),
+            now,
+          });
+          f.runtime.backgroundDeferrals!.set(sid, deferral);
+          f.runtime.backgroundBlockedUntil.set(sid, deferral.nextRecheckAt);
+        }
+      }
+      expect(f.runtime.backgroundDeferrals!.get(sid)!.since).toBe(start);
+      expect(f.machine.snapshot().status).toBe('active');
+    } finally {
+      Date.now = originalNow;
+    }
+  });
+
+  test('an extension between blocked idles preserves jobSince for every surviving job in a multi-job set', async () => {
+    const originalNow = Date.now;
+    let now = 1_000_000;
+    Date.now = () => now;
+    try {
+      const f = createIdleStateFixture();
+      const runTick = capturePoller(f.deps);
+      const sid = f.session.sessionID;
+      const start = now;
+      const child1Start = start;
+      const child2Start = start + 60_000;
+      f.runtime.backgroundDeferrals!.set(sid, {
+        jobKeys: ['subagent:child-1'],
+        since: child1Start,
+        nextRecheckAt: child1Start,
+        extensions: 0,
+        jobSince: {'subagent:child-1': child1Start},
+      });
+      f.runtime.backgroundBlockedUntil.set(sid, child1Start);
+      // A second job spawns into the overlapping set and starts its own clock.
+      now = child2Start;
+      const joined = nextDeferralOnBlockedIdle({
+        jobKeys: ['subagent:child-1', 'subagent:child-2'],
+        existing: f.runtime.backgroundDeferrals!.get(sid),
+        now,
+      });
+      f.runtime.backgroundDeferrals!.set(sid, joined);
+      f.runtime.backgroundBlockedUntil.set(sid, joined.nextRecheckAt);
+      expect(f.runtime.backgroundDeferrals!.get(sid)!.jobSince).toEqual({
+        'subagent:child-1': child1Start,
+        'subagent:child-2': child2Start,
+      });
+      // Blocked idles arrive every 60s while the 5s poller extends the recheck
+      // deadline in between. An extension that drops jobSince re-dates both
+      // surviving jobs on the next report and restarts the 15-minute bound.
+      for (let t = child2Start + 5_000; t <= start + 120_000; t += 5_000) {
+        now = t;
+        await runTick();
+        if ((t - child2Start) % 60_000 === 0) {
+          const deferral = nextDeferralOnBlockedIdle({
+            jobKeys: ['subagent:child-1', 'subagent:child-2'],
+            existing: f.runtime.backgroundDeferrals!.get(sid),
+            now,
+          });
+          f.runtime.backgroundDeferrals!.set(sid, deferral);
+          f.runtime.backgroundBlockedUntil.set(sid, deferral.nextRecheckAt);
+        }
+      }
+      const deferral = f.runtime.backgroundDeferrals!.get(sid)!;
+      expect(deferral.since).toBe(child1Start);
+      expect(deferral.jobSince).toEqual({
+        'subagent:child-1': child1Start,
+        'subagent:child-2': child2Start,
+      });
+      expect(f.machine.snapshot().status).toBe('active');
     } finally {
       Date.now = originalNow;
     }
@@ -213,6 +292,7 @@ describe('background escalation has an absolute deadline', () => {
       since: now - MAX_BACKGROUND_WAIT_MS - 1,
       nextRecheckAt: now + 60_000,
       extensions: 1,
+      jobSince: {'subagent:child-1': now - MAX_BACKGROUND_WAIT_MS - 1},
     });
     f.runtime.backgroundBlockedUntil.set(sid, now + 60_000);
     const runTick = capturePoller(f.deps);
@@ -257,6 +337,7 @@ describe('background escalation has an absolute deadline', () => {
       since: now - MAX_BACKGROUND_WAIT_MS - 1,
       nextRecheckAt: now - 1,
       extensions: 1,
+      jobSince: {'subagent:child-1': now - MAX_BACKGROUND_WAIT_MS - 1},
     });
     await capturePoller(f.deps)();
     expect(f.machine.snapshot().status).toBe('paused');
@@ -266,5 +347,352 @@ describe('background escalation has an absolute deadline', () => {
     expect(blocked.snapshot().blockedReason).toBe('Awaiting input');
     expect(f.announcements).toHaveLength(1);
     expect(f.errors).toEqual([]);
+  });
+});
+
+describe('background-pause re-arm and repeat-escalation dedup', () => {
+  async function escalateOnce(f: ReturnType<typeof createIdleStateFixture>) {
+    const sid = f.session.sessionID;
+    const old = Date.now() - MAX_BACKGROUND_WAIT_MS - 1;
+    f.runtime.backgroundDeferrals!.set(sid, {
+      jobKeys: ['subagent:child-1'],
+      since: old,
+      nextRecheckAt: old,
+      extensions: 0,
+      jobSince: {'subagent:child-1': old},
+    });
+    f.runtime.backgroundBlockedUntil.set(sid, old);
+    await capturePoller(f.deps)();
+  }
+
+  test('a second expiry while already background-paused does not re-notice or re-announce', async () => {
+    const f = createIdleStateFixture();
+    await escalateOnce(f);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.machine.snapshot().stopReason).toBe(
+      'background completion unreported',
+    );
+    expect(f.announcements).toHaveLength(1);
+    const noticesAfterFirst = f.machine.snapshot().pendingNotices.length;
+    await escalateOnce(f);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.announcements).toHaveLength(1);
+    expect(f.machine.snapshot().pendingNotices.length).toBe(noticesAfterFirst);
+  });
+
+  test('an authentic idle re-arms a background-paused goal', async () => {
+    const f = createIdleStateFixture();
+    await escalateOnce(f);
+    expect(f.machine.snapshot().status).toBe('paused');
+    await f.hooks.event!({
+      type: 'session.idle',
+      sessionID: f.session.sessionID,
+      id: 'authentic-clear-1',
+    } as never);
+    expect(f.machine.snapshot().status).toBe('active');
+    expect(f.machine.snapshot().stopReason).toBe('');
+  });
+
+  test('a poller-synthesized idle does not re-arm a background-paused goal', async () => {
+    const f = createIdleStateFixture();
+    await escalateOnce(f);
+    expect(f.machine.snapshot().status).toBe('paused');
+    await f.hooks.event!({
+      type: 'session.idle',
+      sessionID: f.session.sessionID,
+      id: 'v1-poll-999',
+    } as never);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.machine.snapshot().stopReason).toBe(
+      'background completion unreported',
+    );
+  });
+
+  test('an authentic idle leaves a user-paused goal paused', async () => {
+    const f = createIdleStateFixture({
+      status: 'paused',
+      stopReason: 'explicit pause',
+    });
+    await f.hooks.event!({
+      type: 'session.idle',
+      sessionID: f.session.sessionID,
+      id: 'authentic-clear-user',
+    } as never);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.machine.snapshot().stopReason).toBe('explicit pause');
+  });
+
+  test('an explicit stop converts a background pause into an inert explicit pause', async () => {
+    const f = createIdleStateFixture();
+    await escalateOnce(f);
+    expect(f.machine.snapshot().stopReason).toBe(
+      'background completion unreported',
+    );
+    await f.hooks['chat.message']!(
+      {sessionID: f.session.sessionID, messageID: 'u-stop-1'},
+      {
+        parts: [{type: 'text', text: 'stop'}],
+        message: {id: 'u-stop-1'},
+      } as never,
+    );
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.machine.snapshot().stopReason).toBe('explicit pause');
+    // The next authentic idle must NOT self-resume the goal anymore.
+    await f.hooks.event!({
+      type: 'session.idle',
+      sessionID: f.session.sessionID,
+      id: 'authentic-clear-after-stop',
+    } as never);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.machine.snapshot().stopReason).toBe('explicit pause');
+  });
+
+  test('a host terminal event converts a background pause into an inert pause', async () => {
+    const f = createIdleStateFixture();
+    await escalateOnce(f);
+    expect(f.machine.snapshot().stopReason).toBe(
+      'background completion unreported',
+    );
+    await f.hooks.event!({
+      type: 'session.execution.interrupted',
+      sessionID: f.session.sessionID,
+      id: 'terminal-1',
+    } as never);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.machine.snapshot().stopReason).toBe('execution interrupted');
+    await f.hooks.event!({
+      type: 'session.idle',
+      sessionID: f.session.sessionID,
+      id: 'authentic-clear-after-terminal',
+    } as never);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.machine.snapshot().stopReason).toBe('execution interrupted');
+  });
+
+  test('a terminal event racing an escalation still parks with the terminal reason', async () => {
+    const f = createIdleStateFixture();
+    const sid = f.session.sessionID;
+    // Queue the escalation's pause first: the terminal handler snapshots
+    // before that transition acquires the machine lock.
+    const escalationPause = f.machine.transition('paused', {
+      source: 'idle-handler',
+      stopReason: 'background completion unreported',
+      detail: 'escalation won the lock first',
+    });
+    const terminal = f.hooks.event!({
+      type: 'session.execution.interrupted',
+      sessionID: sid,
+      id: 'terminal-race-1',
+    } as never);
+    await Promise.all([escalationPause, terminal]);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.machine.snapshot().stopReason).toBe('execution interrupted');
+  });
+
+  test('an idle re-arm racing an explicit stop cannot leave the goal active with a stop reason', async () => {
+    const f = createIdleStateFixture({
+      status: 'paused',
+      stopReason: 'background completion unreported',
+    });
+    const sid = f.session.sessionID;
+    // Queue the idle re-arm first: the stop handler snapshots the pause
+    // before the re-arm transition acquires the machine lock.
+    const rearm = f.machine.transition('active', {
+      source: 'idle-handler',
+      stopReason: '',
+      detail: 're-arm won the lock first',
+    });
+    const stop = f.hooks['chat.message']!(
+      {sessionID: sid, messageID: 'u-race-1'},
+      {
+        parts: [{type: 'text', text: 'stop'}],
+        message: {id: 'u-race-1'},
+      } as never,
+    );
+    await Promise.all([rearm, stop]);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.machine.snapshot().stopReason).toBe('explicit pause');
+  });
+
+  test('an explicit pause racing an idle re-arm keeps the goal paused', async () => {
+    const f = createIdleStateFixture({
+      status: 'paused',
+      stopReason: 'background completion unreported',
+    });
+    const sid = f.session.sessionID;
+    // Queue the explicit-pause mutation first: the idle handler snapshots the
+    // background pause before that mutation acquires the machine lock.
+    const park = f.machine.mutate(
+      goal => {
+        goal.stopReason = 'explicit pause';
+      },
+      {source: 'slash-command', detail: 'user paused from the card'},
+    );
+    const idle = f.hooks.event!({
+      type: 'session.idle',
+      sessionID: sid,
+      id: 'authentic-race-1',
+    } as never);
+    await Promise.all([park, idle]);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.machine.snapshot().stopReason).toBe('explicit pause');
+  });
+
+  test('repeat expiry with a user-paused sibling does not re-notice or re-announce', async () => {
+    const f = createIdleStateFixture();
+    const sid = f.session.sessionID;
+    const pausedSibling = new GoalStateMachine({
+      ...f.machine.snapshot(),
+      goalId: 'sibling',
+      status: 'paused',
+      stopReason: 'explicit pause',
+    });
+    const all = [f.machine, pausedSibling];
+    f.session.listMachines = () => all;
+    f.runtime.sessionGoals.set(sid, all);
+    await escalateOnce(f);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.announcements).toHaveLength(1);
+    const noticesAfterFirst = f.machine.snapshot().pendingNotices.length;
+    const siblingNoticesAfterFirst =
+      pausedSibling.snapshot().pendingNotices.length;
+    await escalateOnce(f);
+    // The already-background-paused goal and the user-paused sibling both stay
+    // silent on the repeat expiry.
+    expect(f.announcements).toHaveLength(1);
+    expect(f.machine.snapshot().pendingNotices.length).toBe(noticesAfterFirst);
+    expect(pausedSibling.snapshot().pendingNotices.length).toBe(
+      siblingNoticesAfterFirst,
+    );
+    expect(pausedSibling.snapshot().stopReason).toBe('explicit pause');
+  });
+
+  test('expiry with only user-paused goals emits no notice, announcement, or persist churn', async () => {
+    const f = createIdleStateFixture({
+      status: 'paused',
+      stopReason: 'explicit pause',
+    });
+    let persists = 0;
+    const originalPersist = f.session.persist;
+    f.session.persist = async () => {
+      persists += 1;
+      return originalPersist();
+    };
+    await escalateOnce(f);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.machine.snapshot().stopReason).toBe('explicit pause');
+    expect(f.announcements).toHaveLength(0);
+    expect(f.machine.snapshot().pendingNotices.length).toBe(0);
+    expect(persists).toBe(0);
+  });
+});
+
+describe('background re-arm requires an authoritative idle', () => {
+  test('session.execution.succeeded does not re-arm a background-paused goal', async () => {
+    const f = createIdleStateFixture();
+    const sid = f.session.sessionID;
+    const old = Date.now() - 16 * 60_000;
+    f.runtime.backgroundDeferrals!.set(sid, {
+      jobKeys: ['subagent:child-1'],
+      since: old,
+      nextRecheckAt: old,
+      extensions: 0,
+      jobSince: {'subagent:child-1': old},
+    });
+    f.runtime.backgroundBlockedUntil.set(sid, old);
+    // Escalate via the runtime hook createHooks registered for the fixture,
+    // which pauses the goal and deletes the deferral records like production.
+    expect(f.runtime.escalateBackgroundDeferral).toBeDefined();
+    await f.runtime.escalateBackgroundDeferral!(sid);
+    expect(f.machine.snapshot().status).toBe('paused');
+    await f.hooks.event!({
+      type: 'session.execution.succeeded',
+      sessionID: sid,
+      id: 'exec-succeeded-1',
+    } as never);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.machine.snapshot().stopReason).toBe(
+      'background completion unreported',
+    );
+    expect(f.prompts).toHaveLength(0);
+  });
+});
+
+describe('background-pause durability and recovery budget', () => {
+  function recordCommits(f: ReturnType<typeof createIdleStateFixture>) {
+    const commits: GoalState[] = [];
+    const machine = new GoalStateMachine(f.machine.snapshot() as GoalState, {
+      onCommit: async snapshot => {
+        commits.push(snapshot as GoalState);
+      },
+    });
+    f.session.listMachines = () => [machine];
+    f.session.getMachine = () => machine;
+    f.runtime.sessionGoals.set(f.session.sessionID, [machine]);
+    return {machine, commits};
+  }
+
+  test('a host interruption of a background pause commits the new stop reason', async () => {
+    const f = createIdleStateFixture({
+      status: 'paused',
+      stopReason: 'background completion unreported',
+    });
+    const {machine, commits} = recordCommits(f);
+    await f.hooks.event!({
+      type: 'session.execution.interrupted',
+      sessionID: f.session.sessionID,
+      id: 'terminal-durable-1',
+    } as never);
+    expect(machine.snapshot().stopReason).toBe('execution interrupted');
+    // The conversion must reach the write-ahead commit, not only the
+    // best-effort snapshot, or a restart restores the re-armable reason.
+    expect(commits.map(c => c.stopReason)).toContain('execution interrupted');
+  });
+
+  test('the restart re-arm keeps the spent recovery budget', async () => {
+    const f = createIdleStateFixture({
+      status: 'paused',
+      stopReason: 'recovery',
+      recoveryTurns: 12,
+      maxRecoveryTurns: 12,
+      unchangedResults: 2,
+      lastCandidate: 'candidate-1',
+      lastFingerprint: 'fingerprint-1',
+    });
+    f.runtime.recoveryPendingSessions.add(f.session.sessionID);
+    await f.hooks.event!({
+      type: 'session.idle',
+      sessionID: f.session.sessionID,
+      id: 'restored-idle-budget',
+    } as never);
+    const g = f.machine.snapshot();
+    expect(g.status).toBe('active');
+    expect(g.recoveryTurns).toBe(12);
+    expect(g.unchangedResults).toBe(2);
+    expect(g.lastCandidate).toBe('candidate-1');
+    expect(g.lastFingerprint).toBe('fingerprint-1');
+  });
+
+  test('an automatic background re-arm keeps the spent recovery budget', async () => {
+    const f = createIdleStateFixture({
+      status: 'paused',
+      stopReason: 'background completion unreported',
+      recoveryTurns: 12,
+      maxRecoveryTurns: 12,
+      unchangedResults: 2,
+      lastCandidate: 'candidate-1',
+      lastFingerprint: 'fingerprint-1',
+    });
+    await f.hooks.event!({
+      type: 'session.idle',
+      sessionID: f.session.sessionID,
+      id: 'authentic-clear-budget',
+    } as never);
+    const g = f.machine.snapshot();
+    expect(g.status).toBe('active');
+    expect(g.recoveryTurns).toBe(12);
+    expect(g.unchangedResults).toBe(2);
+    expect(g.lastCandidate).toBe('candidate-1');
+    expect(g.lastFingerprint).toBe('fingerprint-1');
   });
 });

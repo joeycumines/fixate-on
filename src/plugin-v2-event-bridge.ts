@@ -19,8 +19,11 @@ import {
   resolveInputDeliveryFields,
 } from './session-runtime.ts';
 import {
+  blockingBackgroundJobKeys,
   extractInboxMessage,
   isSameWorkspaceLocation,
+  MAX_BACKGROUND_WAIT_MS,
+  nextDeferralOnBlockedIdle,
   shouldSuppressTrailingIdle,
   type IdleHandledRecord,
 } from './plugin-v2-helpers.ts';
@@ -308,6 +311,100 @@ export async function mapV2EventToHandlers(
  * event through mapV2EventToHandlers. Mirrors the original in-loop
  * Promise.race against the stop signal so dispose unblocks immediately.
  */
+export interface ExperimentalIdleBridgeDeps {
+  hooks: PluginHooks & {runtime?: RuntimeState};
+  /** Per-session idle turn state shared with the event stream bridge. */
+  idleStateBySession: Map<string, IdleHandledRecord>;
+  /** Last observed turn signature per session (trailing-idle dedup). */
+  lastObservedTurnBySession: Map<string, string>;
+  /** Monotonic source for synthesized idle event IDs. */
+  nextIdleSeq: () => number;
+}
+
+/**
+ * Bridge 1c: handle one host `experimental.idle` observation. A non-empty
+ * blocking background records or extends a deferral (escalating at the bound);
+ * an empty background is the authoritative clear that releases the deferral
+ * and synthesizes the bare `session.idle` the re-arm gate consumes.
+ */
+export async function bridgeExperimentalIdle(
+  sessionID: string,
+  background: unknown,
+  deps: ExperimentalIdleBridgeDeps,
+): Promise<void> {
+  const runtime = deps.hooks.runtime;
+  const jobKeys = blockingBackgroundJobKeys(background, sessionID);
+  if (jobKeys.length > 0) {
+    deps.idleStateBySession.set(sessionID, {
+      turnSignature: deps.lastObservedTurnBySession.get(sessionID) ?? '',
+      ts: Date.now(),
+      backgroundBlocked: true,
+    });
+    const now = Date.now();
+    const existing = runtime?.backgroundDeferrals?.get(sessionID);
+    const deferral = nextDeferralOnBlockedIdle({
+      jobKeys,
+      existing,
+      now,
+    });
+    // Preserve record identity on a repeat report for the same job set: only
+    // a genuine turnover (or a first observation) allocates a new record, so a
+    // queued escalation's reference-identity check is not defeated by an
+    // identical repeat report arriving mid-escalation. Mutate in place instead
+    // of spreading so the map keeps the exact observed reference.
+    // Compare as sets in both directions: several jobs may share one key
+    // (e.g. image jobs writing the same path), so `[A, A]` then `[A, B]` is a
+    // new job B, not a repeat.
+    const sameSet =
+      existing !== undefined &&
+      jobKeys.every(key => existing.jobKeys.includes(key)) &&
+      existing.jobKeys.every(key => jobKeys.includes(key));
+    runtime?.backgroundBlockedUntil.set(sessionID, deferral.nextRecheckAt);
+    // Only an authoritative empty-background idle clears a deferral. The
+    // escalation clock survives while any observed job survives; full turnover
+    // (every key replaced) starts a fresh episode.
+    if (sameSet && existing !== undefined) {
+      existing.nextRecheckAt = deferral.nextRecheckAt;
+    } else {
+      runtime?.backgroundDeferrals?.set(sessionID, deferral);
+    }
+    if (
+      now - deferral.since >= MAX_BACKGROUND_WAIT_MS &&
+      runtime?.escalateBackgroundDeferral
+    ) {
+      await runtime.escalateBackgroundDeferral(sessionID);
+    }
+    return;
+  }
+  // An idle with no blocking jobs is the authoritative clear: the previously
+  // reported jobs have finished. Release the deferral before driving the goal
+  // so the fallback poller cannot keep deferring.
+  runtime?.backgroundDeferrals?.delete(sessionID);
+  runtime?.backgroundBlockedUntil.delete(sessionID);
+  const preSignature = deps.lastObservedTurnBySession.get(sessionID) ?? '';
+  deps.idleStateBySession.set(sessionID, {
+    turnSignature: preSignature,
+    ts: Date.now(),
+    backgroundBlocked: false,
+  });
+  try {
+    await deps.hooks.event?.({
+      type: 'session.idle',
+      sessionID,
+      id: `v2-exp-idle:${sessionID}:${deps.nextIdleSeq()}`,
+      properties: {},
+    });
+  } finally {
+    const postSignature =
+      deps.lastObservedTurnBySession.get(sessionID) ?? preSignature;
+    deps.idleStateBySession.set(sessionID, {
+      turnSignature: postSignature,
+      ts: Date.now(),
+      backgroundBlocked: false,
+    });
+  }
+}
+
 export async function runV2EventLoop(deps: V2EventBridgeDeps): Promise<void> {
   if (typeof deps.ctx.event?.subscribe !== 'function') return;
   try {

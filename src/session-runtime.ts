@@ -144,6 +144,8 @@ export interface RuntimeState {
       since: number;
       nextRecheckAt: number;
       extensions: number;
+      /** First-observed timestamp per job key; `since` is the oldest of these. */
+      jobSince: Record<string, number>;
     }
   >;
   /** Consecutive busy-deferral counter per `${sessionID}:${goalId}` (M1 brake). */
