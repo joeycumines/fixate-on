@@ -474,3 +474,51 @@ describe('TUI command output', () => {
     await expect(pending).rejects.toThrow('timed out');
   });
 });
+
+test('receipt notifications stay in the owning workspace and bound long previews', () => {
+  const toasts: Array<{sessionID: string; message: string; title: string}> = [];
+  const alerts: string[] = [];
+  let receive!: (ev: unknown) => void;
+  const dispose = wireGoalCommandOutput(
+    {
+      location: {directory: '/mine'},
+      client: {},
+      data: {
+        session: {
+          get: id =>
+            id === 'cached' ? {location: {directory: '/other'}} : undefined,
+        },
+        on: (type, handler) => {
+          if (type.endsWith('.output')) receive = handler;
+          return () => {};
+        },
+      },
+      ui: {
+        router: {current: () => ({type: 'session', sessionID: 'one'})},
+        toast: {show: options => toasts.push(options)},
+      },
+    },
+    text => alerts.push(text),
+  );
+  try {
+    const text =
+      'Review changes\n' + Array(100).fill('private diff').join('\n');
+    const send = (id: string, directory?: string) =>
+      receive({
+        location: directory ? {directory} : undefined,
+        data: {sessionID: id, id, text, kind: 'command', timestamp: 1},
+      });
+    send('other', '/other');
+    send('cached');
+    send('other', '/mine');
+    send('one', '/mine');
+    expect(alerts).toEqual([text]);
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].sessionID).toBe('other');
+    expect(toasts[0].title).toContain('other');
+    expect(toasts[0].message).toContain('Review changes');
+    expect(toasts[0].message).not.toContain('private diff');
+  } finally {
+    dispose();
+  }
+});

@@ -7,8 +7,8 @@
  * options.
  *
  * Key invariants:
- * - One focused goal per session drives auto-continue; background goals stay
- *   paused until focused, with auto-promotion upon completion.
+ * - Focus selects a command target. All active goals can continue. Ordered
+ *   successors wait for their predecessors to settle.
  * - Persistence is fail-closed for terminal states.
  * - The disposed flag prevents hook execution after cleanup.
  */
@@ -17,11 +17,12 @@ import {dirname, isAbsolute, relative, resolve} from 'node:path';
 import {lstatSync} from 'node:fs';
 import type {GoalState, PendingIntent} from './state-machine.ts';
 import {GoalStateMachine} from './state-machine.ts';
+import {deserializeGoal} from './persistence.ts';
+import {savedIntentRevision} from './goal-types.ts';
 import {
-  deserializeGoal,
-  type PersistedState,
-  type SerializedPendingIntent,
-} from './persistence.ts';
+  cumulativeSessionUsageMessage,
+  rememberSessionUsage,
+} from './hooks-usage.ts';
 import {
   createHooks,
   type PluginHooks,
@@ -63,7 +64,6 @@ import {
 } from './session-state-manager.ts';
 import type {PluginOptions} from './plugin-options.ts';
 import {createPersistenceWiring} from './plugin-persistence.ts';
-import {clearPromptInFlight} from './session-runtime.ts';
 import {createKickoffWiring} from './plugin-kickoff.ts';
 
 export type {DefaultGoalOptions} from './session-state-manager.ts';
@@ -199,24 +199,17 @@ export async function GoalsPlugin(
     const logError = async (message: string, error?: unknown) => {
       try {
         const client = context.client as
-          | {
-              app?: {
-                log?: (input: {
-                  service?: string;
-                  level?: string;
-                  message?: string;
-                  extra?: unknown;
-                }) => Promise<void>;
-              };
-            }
-          | undefined;
-        if (client?.app?.log) {
-          await client.app.log({
-            service: 'fixate-on',
-            level: 'error',
-            message: `${message}: ${error instanceof Error ? error.message : String(error)}`,
-          });
-        }
+          {app?: {log?: (input: unknown) => Promise<unknown>}} | undefined;
+        const entry = {
+          service: 'fixate-on',
+          level: 'error',
+          message: `${message}: ${error instanceof Error ? error.message : String(error)}`,
+        };
+        // The 1.x server supplies the legacy SDK. Its /log endpoint takes
+        // the service, level and message in the request body.
+        await client?.app?.log?.(
+          pluginOptions.sdkShape === 'flat' ? entry : {body: entry},
+        );
       } catch {
         // Logging is best-effort.
       }
@@ -310,10 +303,6 @@ export async function GoalsPlugin(
 
       // Pass 1: instantiate all state machines first so that any subsequent persistence
       // calls have visibility into the complete session graph.
-      const recoveredGoals: Array<{
-        goal: import('./state-machine.ts').GoalState;
-        serialized: PersistedState['goals'][number];
-      }> = [];
       for (const serialized of initialState.goals) {
         const goal = deserializeGoal(serialized);
         const machine = new GoalStateMachine(goal, {
@@ -326,7 +315,6 @@ export async function GoalsPlugin(
           runtime.sessionGoals.set(goal.sessionID, goals);
         }
         goals.push(machine);
-        recoveredGoals.push({goal, serialized});
       }
       if (initialState.results) {
         const now = Date.now();
@@ -342,147 +330,37 @@ export async function GoalsPlugin(
           }
         }
       }
-      // Hydrate pending intents across restarts. Only restore intents for active, non-terminal
-      // goals whose run ID matches. Revision check validates against pre-recovery snapshot.
-      const snapshotRevisionByGoalId = new Map<string, number>();
-      for (const g of initialState.goals as unknown as Array<
-        Record<string, unknown>
-      >) {
-        const gid = String((g as {goalId?: unknown}).goalId ?? '');
-        if (gid)
-          snapshotRevisionByGoalId.set(
-            gid,
-            typeof (g as {revision?: unknown}).revision === 'number'
-              ? (
-                  g as {
-                    revision: number;
-                  }
-                ).revision
-              : 0,
-          );
-      }
-      const pendingById = new Map<
-        string,
-        {machine: GoalStateMachine; sessionID: string}
-      >();
-      for (const [sid, machines] of runtime.sessionGoals) {
-        for (const m of machines)
-          pendingById.set(m.state.goalId, {machine: m, sessionID: sid});
-      }
-      const recovered =
-        (
-          initialState as PersistedState & {
-            pendingIntents?: SerializedPendingIntent[];
-          }
-        ).pendingIntents ?? [];
-      for (const raw of recovered) {
-        const goalId = String((raw as {goalId?: unknown}).goalId ?? '');
-        const sessionID = String(
-          (raw as {sessionID?: unknown}).sessionID ?? '',
-        );
-        const targetStatus = String(
-          (raw as {targetStatus?: unknown}).targetStatus ?? '',
-        );
-        if (targetStatus !== 'complete' && targetStatus !== 'blocked') continue;
-        if (!goalId || !sessionID) continue;
-        const entry = pendingById.get(goalId);
-        if (!entry) continue;
-        if (entry.sessionID !== sessionID) continue;
-        const live = entry.machine.snapshot();
-        if (live.sessionID !== sessionID) continue;
-        if (live.goalId !== goalId) continue;
-        if (entry.machine.isTerminal()) continue;
-        const storedRevision =
-          typeof (raw as {revision?: unknown}).revision === 'number'
-            ? (
-                raw as {
-                  revision: number;
-                }
-              ).revision
-            : -1;
-        const storedRunId = String((raw as {runId?: unknown}).runId ?? '');
-        if (live.runId !== storedRunId) continue;
-        const snapshotRevision = snapshotRevisionByGoalId.get(goalId);
-        const isValidPreRecovery =
-          snapshotRevision === undefined
-            ? storedRevision === live.revision
-            : storedRevision === snapshotRevision;
-        if (!isValidPreRecovery) {
-          // Stale intent: retain stale revision so the validator drops it upon idle re-check.
-          const staleIntent: PendingIntent = {
-            goalId,
-            revision: storedRevision,
-            runId: storedRunId,
-            messageID: String((raw as {messageID?: unknown}).messageID ?? ''),
-            toolCallID: String(
-              (raw as {toolCallID?: unknown}).toolCallID ?? '',
-            ),
-            targetStatus: targetStatus as PendingIntent['targetStatus'],
-            evidence: String((raw as {evidence?: unknown}).evidence ?? ''),
-            createdAt:
-              typeof (raw as {createdAt?: unknown}).createdAt === 'number'
-                ? (
-                    raw as {
-                      createdAt: number;
-                    }
-                  ).createdAt!
-                : Date.now(),
-          };
-          runtime.pendingIntents.set(`${sessionID}:${goalId}`, staleIntent);
-          continue;
-        }
-        // Account for expected revision increments: +1 from recovery pause, +1 from authentic-idle re-arm.
-        const willBeRecoveryPaused =
-          live.status === 'active' ||
-          live.finalizing === true ||
-          live.continuationClaim !== null;
-        const targetRevision = willBeRecoveryPaused
-          ? snapshotRevisionByGoalId.get(goalId)! + 2
-          : live.revision;
-        const intent: PendingIntent = {
-          goalId,
-          revision: targetRevision,
-          runId: live.runId,
-          messageID: String((raw as {messageID?: unknown}).messageID ?? ''),
-          toolCallID: String((raw as {toolCallID?: unknown}).toolCallID ?? ''),
-          targetStatus: targetStatus as PendingIntent['targetStatus'],
-          evidence: String((raw as {evidence?: unknown}).evidence ?? ''),
-          createdAt:
-            typeof (raw as {createdAt?: unknown}).createdAt === 'number'
-              ? (
-                  raw as {
-                    createdAt: number;
-                  }
-                ).createdAt!
-              : Date.now(),
-        };
-        runtime.pendingIntents.set(`${sessionID}:${goalId}`, intent);
-      }
-      for (const {goal} of recoveredGoals) {
-        // Active goals are paused on recovery; transient execution claims are reset.
+      // Recovery already paired each claim with its checkpoint and replayed
+      // committed revisions. Hydrate before any per-session recovery writes.
+      for (const {sessionID, ...intent} of initialState.pendingIntents ?? []) {
+        const goal = runtime.sessionGoals
+          .get(sessionID)
+          ?.find(m => m.state.goalId === intent.goalId)?.state;
         if (
-          goal.status === 'active' ||
-          goal.finalizing ||
-          goal.continuationClaim
-        ) {
-          const session = runtime.sessionGoals
-            .get(goal.sessionID)
-            ?.find(m => m.state.goalId === goal.goalId);
-          if (!session) continue;
-          await session.mutate(
-            g => {
-              if (g.status === 'active') {
-                g.status = 'paused' as import('./state-machine.ts').GoalStatus;
-                g.pausedAt = Date.now();
-                g.stopReason = 'recovery';
-                g.lastStatus = 'Recovered after restart (paused).';
-              }
-              g.finalizing = false;
-              g.continuationClaim = null;
-            },
-            {source: 'recovery', detail: 'Loaded from persisted state'},
+          goal &&
+          goal.stopReason !== 'queued' &&
+          goal.runId === intent.runId &&
+          savedIntentRevision(goal) === intent.revision
+        )
+          runtime.pendingIntents.set(`${sessionID}:${goal.goalId}`, {
+            ...intent,
+            revision: goal.revision,
+          });
+      }
+      const sessions = new Set(runtime.sessionGoals.keys());
+      for (const receipt of stateManager.getUnconvergedSettlements())
+        sessions.add(receipt.sessionID);
+      for (const sessionID of sessions) {
+        try {
+          await stateManager.recoverSession(sessionID);
+        } catch (error) {
+          // An interrupted recovery may have written only some transitions.
+          // Reload it from disk after repair before authorizing more work.
+          unreadableSessions.add(sessionID);
+          runtime.recoveryPendingSessions.delete(sessionID);
+          console.error(
+            `[fixate-on] Cannot recover goals in session ${sessionID}. Repair its saved state and reload the plugin. ${error instanceof Error ? error.message : String(error)}`,
           );
-          runtime.recoveryPendingSessions.add(goal.sessionID);
         }
       }
     }
@@ -496,6 +374,7 @@ export async function GoalsPlugin(
     ) {
       sessionApi = createOpenCodeSessionApi(context.client, {
         preferredShape: pluginOptions.sdkShape === 'flat' ? 'flat' : 'legacy',
+        requireFreshMessages: true,
       });
     } else {
       sessionApi = {
@@ -508,6 +387,26 @@ export async function GoalsPlugin(
         get: async () => ({}),
         delete: async () => ({}),
         abort: async () => ({}),
+      };
+    }
+
+    const readUsage = sessionApi.usage;
+    if (readUsage) {
+      runtime.prepareGoalUsage = async (sessionID, budgeted) => {
+        try {
+          const reading = cumulativeSessionUsageMessage(
+            sessionID,
+            await readUsage(sessionID),
+          );
+          rememberSessionUsage(runtime, sessionID, reading);
+        } catch {
+          if (budgeted)
+            throw new Error(
+              'Could not read session usage to start the token budget. Retry when the session is available.',
+            );
+        }
+        if (runtime.disposed || runtime.canDriveSession?.(sessionID) === false)
+          throw new Error('NOT SAVED — this session is no longer available.');
       };
     }
 
@@ -607,6 +506,7 @@ export async function GoalsPlugin(
             candidateIdentity: ctx.candidateIdentity,
             goal: ctx.goal,
             latestText: ctx.latestText,
+            sessionEvidence: ctx.sessionEvidence,
           });
           return {verdict, checkPath: 'judge'};
         } catch (err) {
@@ -663,6 +563,10 @@ export async function GoalsPlugin(
         listActiveGoals: () => stateManager.listActiveGoals(ownedSessionID),
         listArchivedResults: () =>
           stateManager.listArchivedResults(ownedSessionID),
+        prepareGoalUsage: runtime.prepareGoalUsage?.bind(
+          undefined,
+          ownedSessionID,
+        ),
         createGoal: (objective: string, options: CreateGoalOptions) => {
           return stateManager.createGoal(ownedSessionID, objective, {
             ...options,
@@ -683,23 +587,9 @@ export async function GoalsPlugin(
           goalId: string,
           caller?: import('./state-machine.ts').TransitionSource,
         ) => {
-          runtime.pendingIntents.delete(`${ownedSessionID}:${goalId}`);
           return stateManager.removeGoal(ownedSessionID, goalId, caller);
         },
-        clearSession: async () => {
-          runtime.continuationControllers.get(ownedSessionID)?.abort();
-          runtime.continuationControllers.delete(ownedSessionID);
-          runtime.activeContinues.delete(ownedSessionID);
-          clearPromptInFlight(runtime, ownedSessionID);
-          runtime.pendingKickoffDispatch?.delete(ownedSessionID);
-          runtime.clearKickoffTimer?.(ownedSessionID);
-          runtime.recoveryPendingSessions.delete(ownedSessionID);
-          for (const key of [...runtime.pendingIntents.keys()]) {
-            if (key.startsWith(`${ownedSessionID}:`))
-              runtime.pendingIntents.delete(key);
-          }
-          await stateManager.clearSession(ownedSessionID);
-        },
+        clearSession: () => stateManager.clearEmptySession(ownedSessionID),
         getMachineById: (goalId: string) =>
           stateManager
             .listMachines(ownedSessionID)
@@ -708,10 +598,14 @@ export async function GoalsPlugin(
           stateManager.focusGoal(ownedSessionID, goalId),
         addOrderedSession: () => stateManager.addOrderedSession(ownedSessionID),
         isOrdered: () => stateManager.isOrdered(ownedSessionID),
-        autoPromote: async () => {
-          await stateManager.autoPromote(ownedSessionID);
+        withLifecycle: operation =>
+          stateManager.withSessionLifecycle(ownedSessionID, operation),
+        autoPromote: async predecessor => {
+          await stateManager.autoPromote(ownedSessionID, predecessor);
         },
         beginSettlement: receipt => stateManager.beginSettlement(receipt),
+        recoverSettlements: () =>
+          stateManager.recoverSettlements(ownedSessionID),
         completeSettlement: goalId => stateManager.completeSettlement(goalId),
         setPendingIntent: (goalId: string, intent: PendingIntent | null) => {
           const key = `${ownedSessionID}:${goalId}`;
@@ -737,6 +631,7 @@ export async function GoalsPlugin(
       before: GoalState | null,
       after: GoalState | null,
       source: 'user-command' | 'goal-command',
+      checkpointSaved: boolean,
     ): Promise<{receipt: string; changed: boolean}> => {
       const changed =
         before === null
@@ -746,7 +641,8 @@ export async function GoalsPlugin(
             before.runId !== after.runId ||
             before.revision !== after.revision ||
             before.status !== after.status ||
-            before.condition !== after.condition;
+            before.condition !== after.condition ||
+            checkpointSaved;
       if (!changed || !after) return {receipt: '', changed};
       const receipt = [
         `[Goal transition receipt] source=${source}`,
@@ -754,14 +650,27 @@ export async function GoalsPlugin(
         `goal=${after.goalId}`,
         `run=${after.runId}`,
         `revision=${after.revision}`,
+        ...(checkpointSaved ? [`checkpoint=${after.trackingRevision}`] : []),
         `status=${after.status}`,
         `objective=${after.condition}`,
         'Authoritative state already changed. Do not call a lifecycle tool to repeat this transition; continue from this state or use a goal tool only for a deliberate, constrained action.',
       ].join(' ');
-      const machine = stateManager.getMachine(sessionID);
+      // A named command can affect a background goal while focus stays put.
+      const machine = stateManager
+        .listMachines(sessionID)
+        .find(m => m.state.goalId === after.goalId);
       if (machine) {
-        await machine.addNotice('user-intervention', receipt);
-        await stateManager.persist(sessionID);
+        try {
+          await machine.addNotice('user-intervention', receipt, {
+            skipPersist: false,
+            guard: goal =>
+              goal.runId === after.runId && goal.revision === after.revision,
+          });
+        } catch (error) {
+          // A receipt write cannot undo a command that already committed.
+          await logError('Could not record the command receipt', error);
+          await stateManager.persist(sessionID);
+        }
       }
       return {receipt, changed};
     };
@@ -854,7 +763,10 @@ export async function GoalsPlugin(
     }
 
     if (registerTools) {
-      const toolDefs = await createGoalToolDefinitions(getSessionContext);
+      const toolDefs = await createGoalToolDefinitions(
+        getSessionContext,
+        runtime.prepareMutation,
+      );
       if (toolDefs) {
         hooks.tool = toolDefs as Record<string, unknown>;
 
@@ -952,6 +864,7 @@ export async function GoalsPlugin(
         } catch {
           // Best-effort flush
         }
+        await Promise.allSettled(sessionOwnership.values());
         // Release session file locks to permit reacquisition upon reload.
         for (const lease of heldLeases.values()) {
           try {

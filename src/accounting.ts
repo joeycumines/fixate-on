@@ -247,6 +247,19 @@ function cacheTokensForMessage(tokens: Record<string, unknown>): number {
   );
 }
 
+type ContextUsage = {totalTokens: number; compactionBaselineTokens: number};
+
+/** Compaction starts a new context window without restoring the goal's allowance. */
+export function contextTokens(goal: ContextUsage): number {
+  return goal.totalTokens + goal.compactionBaselineTokens;
+}
+
+export function contextLimitReached(
+  goal: ContextUsage & {maxTokens: number},
+): boolean {
+  return goal.maxTokens > 0 && contextTokens(goal) >= goal.maxTokens;
+}
+
 export function toNonNegativeInteger(value: unknown, fallback = 0): number {
   if (value === null || value === undefined) return fallback;
   const parsed = Number(value);

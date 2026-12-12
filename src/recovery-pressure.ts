@@ -177,6 +177,10 @@ export function buildPressureMessage(opts: PressureMessageOptions): string {
       break;
   }
 
+  if (rung !== 'r4-escalation')
+    lines.push(
+      'When reporting a local check, cite the exact non-sensitive command and its result so the read-only verifier can match it to the session record.',
+    );
   lines.push('', `Recovery ${opts.recoveryTurns} of ${opts.maxRecoveryTurns}.`);
 
   return lines.join('\n');

@@ -34,7 +34,7 @@ export function computeAnalytics(goal: GoalTuiSnapshot): GoalAnalytics {
   const tokenBudget = goal.tokenBudget ?? null;
   const budgetPercentage =
     tokenBudget !== null && tokenBudget > 0
-      ? Math.round((charged / tokenBudget) * 100)
+      ? Math.floor((charged * 100) / tokenBudget)
       : null;
 
   const tokensPerTurn =
@@ -96,7 +96,9 @@ export function formatAnalyticsSummary(analytics: GoalAnalytics): string {
   }
 
   if (analytics.turnsRemaining !== null) {
-    parts.push(`${analytics.turnsRemaining} turns left`);
+    parts.push(
+      `Token budget estimate: ~${formatNumber(analytics.turnsRemaining)} more ${analytics.turnsRemaining === 1 ? 'turn' : 'turns'}`,
+    );
   }
 
   if (analytics.costPerTurn > 0) {
@@ -127,7 +129,7 @@ export function formatBudgetWarning(analytics: GoalAnalytics): string | null {
     analytics.tokenBudget !== null &&
     analytics.projectedTotalTokens > analytics.tokenBudget
   ) {
-    return `Projected to exceed budget at current rate (${analytics.budgetPercentage}% used, ${analytics.turnsRemaining} turns left)`;
+    return `Projected to exceed budget at current rate (${analytics.budgetPercentage}% used)`;
   }
 
   return `Budget at ${analytics.budgetPercentage}% - approaching limit`;

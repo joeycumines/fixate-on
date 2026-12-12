@@ -429,3 +429,41 @@ describe('disk synchronization', () => {
     }
   });
 });
+
+test('settlement between disk reads removes a live card without dropping its neighbor', async () => {
+  const {source, store, loop, events} = fixture();
+  const a = snapshot('settles quickly'),
+    b = snapshot('live only');
+  source.mockResolvedValue(readable([], [a.sessionID]));
+  await loop.tick();
+  for (const goal of [a, b])
+    store.applyEvent({
+      kind: 'create',
+      snapshot: goal,
+      sessionID: goal.sessionID,
+      timestamp: Date.now(),
+    });
+  source.mockResolvedValue({
+    ...readable([], [a.sessionID]),
+    archivedResults: new Map([
+      [
+        a.sessionID + '\0' + a.goalId,
+        {
+          sessionID: a.sessionID,
+          goalId: a.goalId,
+          condition: a.condition,
+          state: 'achieved',
+          reason: 'accepted',
+          blockedReason: '',
+          lastClaim: null,
+        },
+      ],
+    ]),
+  });
+  await loop.tick();
+  await loop.tick();
+  expect(store.getAllSnapshots()).toEqual([b]);
+  expect(events.map(e => [e.snapshot?.goalId, e.snapshot?.status])).toEqual([
+    [a.goalId, 'complete'],
+  ]);
+});

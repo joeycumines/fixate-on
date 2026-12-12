@@ -14,6 +14,8 @@ import {
 const CASES: Array<[string, GoalCommandOperation]> = [
   // [line, expected classifyGoalCommandOperation]
   ['clear the stale cache', 'set'],
+  ['clear "stale cache" before shipping', 'set'],
+  ["clear '  '", 'clear'],
   ['clear stale-cache', 'clear'],
   ['clear', 'clear'],
   ['clear\nplain multiline objective', 'set'],

@@ -5,13 +5,22 @@ import {
   stopReasonLabel,
   USER_INTERVENTION_STOP_REASON,
 } from '../src/status-label.ts';
-import {formatStatusHeadline} from '../src/commands.ts';
+import {
+  formatGoalList,
+  formatStatus,
+  formatStatusHeadline,
+} from '../src/commands.ts';
 import {goalNeedsTheUser, reasonForGoal} from '../src/tui-toast-policy.ts';
 import type {GoalTuiSnapshot} from '../src/tui-state.ts';
 import {serializeGoalForTui} from '../src/tui-state.ts';
 import {parseStateFileGoals} from '../src/tui-disk-state.ts';
 import {createGoalState, type GoalState} from '../src/state-machine.ts';
-import {formatGoalStatusDashboard, goalListRow} from '../src/tui-views.ts';
+import {
+  formatGoalStatusDashboard,
+  goalCardLines,
+  goalListRow,
+} from '../src/tui-views.ts';
+import {BACKGROUND_PAUSE_STOP_REASON} from '../src/background-deferral.ts';
 
 // PAUSE REMOVAL
 //
@@ -175,7 +184,7 @@ describe('the default status instruction matches what will actually happen', () 
       ...overrides,
     }) as GoalState;
 
-  test('a self-resolving stop names the re-arm; every other stop offers resume', () => {
+  test('only resumable stops recommend the resume command', () => {
     const cases: Array<[string, string, string | undefined, boolean]> = [
       // A legacy user-intervention pause is no longer self-resolving: the user
       // must be told to resume it.
@@ -197,25 +206,16 @@ describe('the default status instruction matches what will actually happen', () 
         'budget-exhausted (TERMINAL, never re-arms)',
         'budgetLimited',
         'recovery',
-        true,
+        false,
       ],
-      ['complete (TERMINAL)', 'complete', 'recovery', true],
+      ['complete (TERMINAL)', 'complete', 'recovery', false],
     ];
-    const actual = cases.map(([name, status, stopReason]) => {
+    for (const [name, status, stopReason, canResume] of cases) {
       const text = formatStatusHeadline(
         goal({status: status as GoalState['status'], stopReason}),
       );
-      return [
-        name,
-        text.includes('resume') ? 'offers resume' : 'names the re-arm',
-      ] as [string, string];
-    });
-    expect(actual).toEqual(
-      cases.map(([name, , , offersResume]) => [
-        name,
-        offersResume ? 'offers resume' : 'names the re-arm',
-      ]),
-    );
+      expect(text.includes('/goal resume'), name).toBe(canResume);
+    }
   });
 
   test('a legacy user-intervention pause never reaches the reader as the raw token', () => {
@@ -228,6 +228,27 @@ describe('the default status instruction matches what will actually happen', () 
     // now); the invariant that matters is that it is not mislabelled.
     expect(text).not.toContain('yielding');
   });
+
+  for (const status of ['complete', 'budgetLimited'] as const) {
+    test(`${status} guidance never recommends a forbidden resume command`, () => {
+      const terminal = {
+        ...createGoalState('s1', 'finish the work'),
+        status,
+        stopReason:
+          status === 'complete' ? 'objective met' : 'budget exhausted',
+      };
+      for (const commandName of ['goal', 'objective']) {
+        for (const text of [
+          formatStatusHeadline(terminal, commandName),
+          formatStatus(terminal, commandName),
+        ]) {
+          expect(text).not.toContain(`/${commandName} resume`);
+          expect(text).toContain(`/${commandName} clear`);
+          expect(text).toContain('create a new goal');
+        }
+      }
+    });
+  }
 });
 
 describe('a legacy user-intervention pause is briefed as needing the user', () => {
@@ -273,4 +294,108 @@ describe('pausedAt/stoppedAt survive the trip from state to snapshot', () => {
     expect(parsed).toBeDefined();
     expect(parsed!.pausedAt).toBe(1_700_000_000_000);
   });
+});
+
+describe('automatic waits explain their status and next action', () => {
+  const cases = [
+    {
+      reason: 'recovery',
+      tag: 'paused: awaiting idle',
+      guidance: 'continues automatically when the session becomes idle',
+    },
+    {
+      reason: 'queued',
+      tag: 'paused: queued',
+      guidance: 'starts automatically when earlier goals finish',
+    },
+    {
+      reason: BACKGROUND_PAUSE_STOP_REASON,
+      tag: 'paused: awaiting background completion',
+      guidance:
+        'continues automatically at idle when no blocking jobs remain. On 2.x, a new primary turn also resumes it.',
+    },
+  ];
+
+  for (const {reason, tag, guidance} of cases) {
+    test(`${reason} is an automatic wait in every status view`, () => {
+      const snapshot = pausedSnapshot({stopReason: reason});
+      const goal = {
+        ...createGoalState('s1', snapshot.condition),
+        status: 'paused' as const,
+        stopReason: reason,
+      };
+      expect(isSelfResolvingStop('paused', reason)).toBe(true);
+      expect(goalNeedsTheUser(snapshot)).toBe(false);
+      expect(statusTag('paused', reason)).toBe(tag);
+      const row = goalListRow(snapshot, 0, 's1');
+      expect(row.title).toContain(`[${tag}]`);
+      expect(row.description).toContain(guidance);
+      const card = goalCardLines(snapshot, 's1')
+        .map(line => line.text)
+        .join('\n');
+      const dashboard = formatGoalStatusDashboard([snapshot], 's1')
+        .map(section => section.text)
+        .join('\n');
+      for (const text of [card, dashboard]) {
+        expect(text).toContain(`Status:     ${tag}`);
+        expect(text).toContain(guidance);
+      }
+      for (const text of [
+        formatStatusHeadline(goal),
+        formatStatus(goal),
+        formatGoalList([goal], [], goal.goalId),
+      ]) {
+        expect(text).toContain(guidance);
+        expect(text).not.toContain('/goal resume');
+      }
+    });
+  }
+
+  test('explicit stops and brakes still need a deliberate resume', () => {
+    for (const reason of [
+      'explicit pause',
+      'paused',
+      'no progress',
+      'max turns',
+    ]) {
+      const snapshot = pausedSnapshot({stopReason: reason});
+      const goal = {
+        ...createGoalState('s1', snapshot.condition),
+        status: 'paused' as const,
+        stopReason: reason,
+      };
+      expect(statusTag('paused', reason)).toBe('paused');
+      expect(goalNeedsTheUser(snapshot)).toBe(true);
+      expect(goalListRow(snapshot, 0, 's1').title).toContain('[paused]');
+      expect(formatStatusHeadline(goal)).toContain('/goal resume');
+      expect(formatStatus(goal)).toContain('/goal resume');
+    }
+  });
+});
+
+test('dashboard and status show the proposed change before the user accepts it', () => {
+  const goal = createGoalState('s1', 'compare results');
+  goal.pendingProposal = {
+    proposalId: 'p',
+    proposedAt: Date.now(),
+    objective: 'include failed samples',
+    reason: 'coverage gap',
+    constraints: 'exclude stale data',
+  };
+  const snapshot = serializeGoalForTui(goal);
+  for (const text of [
+    formatStatus(goal),
+    formatGoalStatusDashboard([snapshot], 's1')
+      .map(section => section.text)
+      .join('\n'),
+  ]) {
+    expect(text).toContain('coverage gap');
+    expect(text).toContain('include failed samples');
+    expect(text).toContain('exclude stale data');
+  }
+  expect(
+    goalCardLines(snapshot, 's1')
+      .map(line => line.text)
+      .join('\n'),
+  ).toContain('coverage gap');
 });

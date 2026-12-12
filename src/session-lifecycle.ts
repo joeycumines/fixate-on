@@ -1,3 +1,6 @@
+import {awaitsPromotion} from './goal-types.ts';
+import {USAGE_TOKEN_FIELDS} from './accounting.ts';
+import {ATTACHMENT_ACTIVATION_ERROR} from './commands-args.ts';
 import type {FocusResult, TransitionSource} from './state-machine.ts';
 import {
   createGoalState,
@@ -5,19 +8,17 @@ import {
   resumeClockInPlace,
   TERMINAL_STATUSES,
 } from './state-machine.ts';
-import {serializeGoal, serializeResult} from './persistence.ts';
-import {appendWalEntry, createCommittedEntry} from './persistence-wal.ts';
-import {ensureSessionDir, sessionStatePaths} from './session-paths.ts';
+import {serializeGoal} from './persistence.ts';
+import {archiveRemoval, GoalReplacement} from './goal-replacement.ts';
+import {GoalCreation} from './goal-creation.ts';
 import {clearSessionDeliveryState} from './session-runtime.ts';
 import type {CreateGoalOptions} from './tools.ts';
 import type {SessionLifecycleHost} from './session-lifecycle-types.ts';
 
 /**
- * Replace the focused goal with a single new goal — the `/goal <text>`
- * command path's semantics. Only the focused goal is replaced; a bare
- * `/goal <text>` must not destroy unrelated running work in the session.
- * Removal goes through `removeGoalOwned`, so the archive and invalidation
- * fence stay durable.
+ * A bare objective replaces only the focused unfinished goal. A sequence
+ * replaces the whole live set. Keep the same lifecycle lock through the
+ * change so settlement binds its successor to the committed sequence.
  */
 export async function replaceGoalsOwned(
   mgr: SessionLifecycleHost,
@@ -25,29 +26,91 @@ export async function replaceGoalsOwned(
   objective: string,
   options: CreateGoalOptions,
 ): Promise<GoalStateMachine> {
-  return mgr.withSessionLifecycle(sessionID, async () => {
-    mgr.clearingSessions.add(sessionID);
-    try {
-      const target = mgr.getMachine(sessionID);
-      if (target && !TERMINAL_STATUSES.has(target.state.status)) {
-        mgr.runtime.pendingIntents.delete(
-          `${sessionID}:${target.state.goalId}`,
-        );
-        await removeGoalOwned(
-          mgr,
-          sessionID,
-          target.state.goalId,
-          'slash-command',
-        );
-      }
-      const machine = createGoalOwned(mgr, sessionID, objective, options);
+  const pending = mgr.runtime.pendingReplacements;
+  while (pending.has(sessionID)) await pending.get(sessionID)!.ready;
+  const replacement = new GoalReplacement(mgr, sessionID);
+  let committed: GoalStateMachine;
+  try {
+    committed = await mgr.withSessionLifecycle(sessionID, async () => {
+      const {orderedSuccessors: successors} = options;
+      // Never displace a pending creation which might still roll back.
       await mgr.drainWalWrites();
-      await mgr.persistFn(sessionID);
+      if (mgr.runtime.prepareGoalUsage)
+        await mgr.runtime.prepareGoalUsage(sessionID, !!options.tokenBudget);
+      const prior = mgr.runtime.sessionGoals.get(sessionID) ?? [];
+      const target = mgr.getMachine(sessionID);
+      const targets = successors
+        ? prior
+        : target && !TERMINAL_STATUSES.has(target.state.status)
+          ? [target]
+          : [];
+      const orderedSlot =
+        !successors &&
+        targets.length > 0 &&
+        mgr.runtime.sessionOrdered.has(sessionID);
+      const position = orderedSlot ? prior.indexOf(targets[0]) : undefined;
+      const queued =
+        orderedSlot &&
+        target?.state.status === 'paused' &&
+        target.state.stopReason === 'queued';
+      if (queued && options.kickoffAdmissionPending)
+        throw new Error(ATTACHMENT_ACTIVATION_ERROR);
+      // The sole remaining queued step still owns its slot after a clear.
+      replacement.stage(prior, targets, successors !== undefined || queued);
+      if (targets.length) {
+        // Checkpoint the recoverable prior set before admitting its successor.
+        await mgr.persist(sessionID);
+      }
+      const creation = new GoalCreation(
+        successors ? 1 + successors.length : undefined,
+        replacement,
+      );
+      const machine = createGoalOwned(
+        mgr,
+        sessionID,
+        objective,
+        queued
+          ? {
+              ...options,
+              creation,
+              mode: options.mode ?? 'ordered',
+              queued,
+              kickoffPreparation: undefined,
+            }
+          : {...options, creation},
+        position,
+        queued
+          ? (target?.state.sequenceStepId ?? target?.state.goalId)
+          : undefined,
+      );
+      const incoming = [machine];
+      if (successors) {
+        for (const step of successors)
+          incoming.push(
+            createGoalOwned(mgr, sessionID, step, {
+              creation,
+              mode: 'ordered',
+              queued: true,
+              userCommandStartedAt: options.userCommandStartedAt,
+            }),
+          );
+      }
+      await creation.committed();
+      if (options.activationStops?.received)
+        await options.activationStops.apply(incoming, 0);
       return machine;
-    } finally {
-      mgr.clearingSessions.delete(sessionID);
-    }
-  });
+    });
+  } finally {
+    // An awaiting add creates synchronously and needs the lifecycle lock free.
+    replacement.finish();
+  }
+  // The WAL already owns the group. Controls must see its input requirements
+  // even while the optional snapshot checkpoint is still pending.
+  if (await mgr.persist(sessionID)) {
+    for (const old of replacement.targets)
+      mgr.pendingInvalidationCheckpoints.delete(old.state.goalId);
+  }
+  return committed;
 }
 
 export function createGoalOwned(
@@ -55,6 +118,8 @@ export function createGoalOwned(
   sessionID: string,
   objective: string,
   options: CreateGoalOptions,
+  position?: number,
+  sequenceStepId?: string,
 ): GoalStateMachine {
   const goal = createGoalState(sessionID, objective, {
     maxTokens: options.maxTokens ?? mgr.defaultOpts.maxTokens,
@@ -75,6 +140,7 @@ export function createGoalOwned(
     constraints: options.constraints,
     artifactPointers: options.artifactPointers,
     mode: options.mode,
+    queued: options.queued,
     maxRecoveryTurns:
       options.maxRecoveryTurns ?? mgr.defaultOpts.maxRecoveryTurns,
     maxUnchangedResults:
@@ -84,129 +150,48 @@ export function createGoalOwned(
     kickoffAdmissionPending: options.kickoffAdmissionPending,
     userCommandStartedAt: options.userCommandStartedAt,
   });
+  // The context brake sees all session tokens. The budget starts here,
+  // even if the process restarts before the next usage event.
+  const baseline = mgr.runtime.seenSessionUsage.get(sessionID);
+  if (baseline) {
+    goal.lastSessionUsage = {...baseline};
+    goal.totalTokens = USAGE_TOKEN_FIELDS.reduce(
+      (n, field) => n + baseline[field],
+      0,
+    );
+  }
+  if (sequenceStepId) goal.sequenceStepId = sequenceStepId;
   const machine = new GoalStateMachine(goal, {
     onCommit: mgr.createOnCommit(),
     onUsageUpdate: mgr.createOnUsageUpdate(),
   });
 
-  // Chain WAL writes so multiple createGoal calls (e.g. /goal sequence)
-  // execute in order. Without chaining, pendingWalWrite is overwritten
-  // and removeGoal may await the wrong Promise, allowing the removal
-  // entry to be written before the creation entry — causing goal
-  // resurrection during recovery.
-  const prevWalWrite = mgr.pendingWalWrite;
-  mgr.pendingCreateIds.add(goal.goalId);
-  mgr.pendingWalWrite = (prevWalWrite ?? Promise.resolve())
-    .then(async () => {
-      await mgr.writeWalEntry(goal, 'committed', {
-        source: 'create_goal',
-        from: 'active',
-        to: 'active',
-        detail: 'Goal created',
-      });
-      // Clear the pending marker on success. writeWalEntry returns early
-      // when no ledger is configured, so the marker must be cleared explicitly here.
-      mgr.pendingCreateIds.delete(goal.goalId);
-    })
-    .catch(async error => {
-      // The creation is uncommitted and must not remain in pendingCreateIds,
-      // which would permanently exclude the goal from intent projection.
-      mgr.pendingCreateIds.delete(goal.goalId);
+  if (
+    options.kickoffPreparation &&
+    !options.kickoffPreparation.claim(machine)
+  ) {
+    throw new Error('This kickoff already belongs to another goal.');
+  }
 
-      const currentGoals = mgr.runtime.sessionGoals.get(sessionID);
-      const index = currentGoals?.indexOf(machine) ?? -1;
-      if (index >= 0 && currentGoals) {
-        currentGoals.splice(index, 1);
-        if (mgr.runtime.focusedGoalId.get(sessionID) === goal.goalId) {
-          const replacement = currentGoals.at(-1);
-          if (replacement) {
-            mgr.runtime.focusedGoalId.set(sessionID, replacement.state.goalId);
-          } else {
-            mgr.runtime.focusedGoalId.delete(sessionID);
-          }
-        }
-      }
-      // Append a rollback tombstone regardless of whether the live machine is
-      // still present, since appendWalEntry may have already committed the creation
-      // before a subsequent rotation failed.
-      mgr.addInvalidation(sessionID, goal.goalId);
-      mgr.pendingInvalidationCheckpoints.add(goal.goalId);
-      mgr.persistedState.goals = mgr.persistedState.goals.filter(
-        item => item.goalId !== goal.goalId,
-      );
-      if (mgr.persistEnabled) {
-        try {
-          await ensureSessionDir(mgr.stateRoot, goal.sessionID);
-          const rollbackLedger = sessionStatePaths(
-            mgr.stateRoot,
-            goal.sessionID,
-          ).ledgerPath;
-          await appendWalEntry(
-            rollbackLedger,
-            createCommittedEntry(
-              goal,
-              {
-                source: 'create_goal',
-                goalId: goal.goalId,
-                fromStatus: 'active',
-                toStatus: 'active',
-                stopReason: goal.stopReason,
-                blockedReason: goal.blockedReason,
-                detail: 'Goal creation rolled back after WAL failure',
-              },
-              rollbackLedger,
-              true,
-            ),
-          );
-        } catch (tombstoneError) {
-          await mgr.logError(
-            'Failed to append goal creation rollback tombstone',
-            tombstoneError,
-          );
-        }
-      }
-      await mgr.logError('Goal creation WAL write failed; goal removed', error);
-      let rollbackPersisted = false;
-      try {
-        rollbackPersisted = await mgr.persistFn(sessionID);
-        if (rollbackPersisted) {
-          mgr.pendingInvalidationCheckpoints.delete(goal.goalId);
-        }
-        if (!rollbackPersisted) {
-          await mgr.logError(
-            'Goal creation rollback snapshot was not persisted',
-          );
-        }
-      } catch (rollbackError) {
-        await mgr.logError(
-          'Goal creation rollback snapshot failed',
-          rollbackError,
-        );
-      }
-      if (!rollbackPersisted) {
-        // Retain the invalidation fence if snapshot persistence fails, ensuring
-        // stale on-disk snapshots do not resurrect the failed goal during recovery.
-        await mgr.logError(
-          'Goal creation rollback is not durable; invalidation fence remains required',
-        );
-      }
-      throw error;
-    });
-  mgr.pendingWalWrite = mgr.pendingWalWrite.catch(() => {});
-  void mgr.pendingWalWrite.catch(() => {});
-
-  let goals = mgr.runtime.sessionGoals.get(sessionID);
-  if (!goals) {
-    goals = [];
+  const creation = options.creation ?? new GoalCreation();
+  const {replacement} = creation;
+  const goals =
+    replacement?.next ?? mgr.runtime.sessionGoals.get(sessionID) ?? [];
+  const index =
+    position !== undefined && position >= 0 ? position : goals.length;
+  // Keep an ordered replacement ahead of its successors, even if recovery
+  // has to replay the create against a snapshot taken before the replacement.
+  const beforeGoalId = goals[index]?.state.goalId;
+  goals.splice(index, 0, machine);
+  const priorFocus = mgr.runtime.focusedGoalId.get(sessionID);
+  if (replacement) {
+    if (!options.queued || sequenceStepId) replacement.focus = goal.goalId;
+  } else {
     mgr.runtime.sessionGoals.set(sessionID, goals);
+    if (!options.queued) mgr.runtime.focusedGoalId.set(sessionID, goal.goalId);
+    mgr.persistedState.goals.push(serializeGoal(goal));
   }
-  goals.push(machine);
-  mgr.runtime.focusedGoalId.set(sessionID, goal.goalId);
-  mgr.persistedState.goals.push(serializeGoal(goal));
-
-  if (mgr.broadcaster) {
-    void mgr.broadcaster.emitCreate(machine.snapshot());
-  }
+  creation.stage(mgr, machine, beforeGoalId, priorFocus);
   return machine;
 }
 
@@ -223,32 +208,32 @@ export async function removeGoalOwned(
   const machine = goals[idx];
   const goal = machine.snapshot();
 
-  // Fence immediately so queued transitions cannot append after removal while
-  // the serialized tombstone is waiting behind another WAL write.
-  mgr.addInvalidation(sessionID, goalId);
-  mgr.pendingInvalidationCheckpoints.add(goalId);
+  mgr.runtime.pendingIntents.delete(`${sessionID}:${goalId}`);
+  // Fence mutable goals before a queued transition can reach the ledger.
+  // An approved terminal result must remain recoverable until its removal
+  // commits, even when its successor has already started.
+  if (goal.status !== 'complete') {
+    mgr.addInvalidation(sessionID, goalId);
+    mgr.pendingInvalidationCheckpoints.add(goalId);
+  }
   mgr.runtime.deferCounts.delete(`${sessionID}:${goalId}`);
 
-  // Chain WAL removal through pendingWalWrite to serialize with createGoal
-  // and prevent concurrent appends from interleaving. Record the caller source
-  // for operational auditing.
-  const walPromise = (mgr.pendingWalWrite ?? Promise.resolve()).then(() =>
-    mgr.writeWalEntry(
-      goal,
-      'committed',
-      {
-        source: caller,
-        from: goal.status,
-        to: goal.status,
-        detail: 'Goal removed',
-      },
-      true,
-    ),
-  );
-  mgr.pendingWalWrite = walPromise;
   try {
-    await walPromise;
+    await mgr.enqueueWalWrite(() =>
+      mgr.writeWalEntry(
+        goal,
+        'committed',
+        {
+          source: caller,
+          from: goal.status,
+          to: goal.status,
+          detail: 'Goal removed',
+        },
+        true,
+      ),
+    );
   } catch (error) {
+    if (goal.status === 'complete') throw error;
     // The invalidation fence remains authoritative even when the tombstone append
     // fails. Remove the goal locally as well to prevent blocked phantom goals from
     // being serialized by a later persist or displayed to the user.
@@ -282,10 +267,6 @@ export async function removeGoalOwned(
       void mgr.broadcaster.emitRemove(sessionID, goalId);
     }
     throw error;
-  } finally {
-    if (mgr.pendingWalWrite === walPromise) {
-      mgr.pendingWalWrite = null;
-    }
   }
 
   // Ensure invalidation checkpoint marker is held until snapshot persistence succeeds;
@@ -296,21 +277,7 @@ export async function removeGoalOwned(
   // Re-check index after await since concurrent operations may have shifted array elements.
   const currentIdx = goals.findIndex(m => m.state.goalId === goalId);
   if (currentIdx < 0) return;
-  let archive = mgr.runtime.sessionArchive.get(sessionID);
-  if (!archive) {
-    archive = [];
-    mgr.runtime.sessionArchive.set(sessionID, archive);
-  }
-  const archiveState = goal.status === 'complete' ? 'achieved' : 'cleared';
-  const archiveEvidence =
-    goal.lastClaim?.check.evidence?.slice(0, 20).join('\n').slice(0, 16_000) ??
-    '';
-  archive.push(
-    serializeResult(goal, archiveState, goal.stopReason, archiveEvidence),
-  );
-  while (archive.length > mgr.maxArchived) archive.shift();
   goals.splice(currentIdx, 1);
-  mgr.runtime.deferCounts.delete(`${sessionID}:${goalId}`);
   if (goals.length === 0) {
     mgr.runtime.sessionGoals.delete(sessionID);
     mgr.runtime.focusedGoalId.delete(sessionID);
@@ -323,21 +290,7 @@ export async function removeGoalOwned(
       goals[goals.length - 1].state.goalId,
     );
   }
-  mgr.persistedState.goals = mgr.persistedState.goals.filter(
-    g => g.goalId !== goalId,
-  );
-
-  // Prune token tracking maps for this goal's message IDs to prevent unbounded
-  // growth across the lifetime of long-running sessions with many goals.
-  for (const messageID of goal.messageIDs) {
-    mgr.runtime.seenTokens.delete(messageID);
-    mgr.runtime.seenUsage.delete(messageID);
-    mgr.runtime.seenOutputTokens.delete(messageID);
-  }
-
-  if (mgr.broadcaster) {
-    void mgr.broadcaster.emitRemove(sessionID, goalId);
-  }
+  archiveRemoval(mgr, goal);
 
   // Persist the removal and invalidation fence to durable storage.
   // The checkpoint marker is only cleared after a successful snapshot write;
@@ -357,13 +310,13 @@ export async function focusGoalOwned(
   sessionID: string,
   goalId: string,
 ): Promise<FocusResult> {
+  if (mgr.pendingCreateIds.has(goalId)) await mgr.drainWalWrites();
   const goals = mgr.runtime.sessionGoals.get(sessionID);
   if (!goals) return {ok: false, reason: 'no-session'};
   const machine = goals.find(m => m.state.goalId === goalId);
   if (!machine) return {ok: false, reason: 'not-found'};
   if (machine.isTerminal()) return {ok: false, reason: 'terminal'};
-  mgr.runtime.focusedGoalId.set(sessionID, goalId);
-  await machine.mutate(
+  const selected = await machine.mutate(
     g => {
       // Only update lastStatus to record the focus event for user visibility and auditing,
       // without modifying execution status, counters, or timers.
@@ -371,11 +324,13 @@ export async function focusGoalOwned(
     },
     {
       source: 'focus_goal',
+      publishAfterAppend: () =>
+        mgr.runtime.focusedGoalId.set(sessionID, goalId),
       detail: 'Focused (no lifecycle change)',
       skipRevision: true,
     },
   );
-  return {ok: true, machine};
+  return selected.ok ? {ok: true, machine} : {ok: false, reason: 'terminal'};
 }
 
 export async function clearSessionOwned(
@@ -390,16 +345,12 @@ export async function clearSessionOwned(
     mgr.addInvalidation(sessionID, goal.goalId);
     mgr.pendingInvalidationCheckpoints.add(goal.goalId);
     sessionFenceIds.add(goal.goalId);
-    // A failed create WAL write must not reject the queued clear tombstone:
-    // the create append may already be durable when rotation fails, so the
-    // removal record still has to reach the ledger for crash recovery.
-    const previous = (mgr.pendingWalWrite ?? Promise.resolve()).catch(() => {});
-    const tombstone = previous.then(() =>
+    const tombstone = mgr.enqueueWalWrite(() =>
       mgr.writeWalEntry(
         goal,
         'committed',
         {
-          source: 'create_goal-rollback',
+          source: 'session-clear',
           from: goal.status,
           to: goal.status,
           detail: 'Goal removed by session clear',
@@ -407,7 +358,6 @@ export async function clearSessionOwned(
         true,
       ),
     );
-    mgr.pendingWalWrite = tombstone;
     writes.push(tombstone);
     for (const messageID of machine.state.messageIDs) {
       mgr.runtime.seenTokens.delete(messageID);
@@ -419,6 +369,13 @@ export async function clearSessionOwned(
   mgr.runtime.focusedGoalId.delete(sessionID);
   mgr.runtime.sessionOrdered.delete(sessionID);
   mgr.runtime.compactionTimestamps.delete(sessionID);
+  mgr.runtime.continuationControllers.get(sessionID)?.abort();
+  mgr.runtime.continuationControllers.delete(sessionID);
+  mgr.runtime.activeContinues.delete(sessionID);
+  mgr.runtime.recoveryPendingSessions.delete(sessionID);
+  for (const key of mgr.runtime.pendingIntents.keys()) {
+    if (key.startsWith(`${sessionID}:`)) mgr.runtime.pendingIntents.delete(key);
+  }
   // Delivery-tracking keys are per-session too: prune them so a reused session
   // id cannot classify messages with another session's recorded deliveries.
   clearSessionDeliveryState(mgr.runtime, sessionID);
@@ -453,66 +410,68 @@ export async function clearSessionOwned(
       'session clear invalidation snapshot was not persisted',
     );
   }
-  if (mgr.pendingWalWrite && writes.includes(mgr.pendingWalWrite))
-    mgr.pendingWalWrite = null;
   if (firstWriteError !== undefined) throw firstWriteError;
 }
 
 export async function autoPromoteOwned(
   mgr: SessionLifecycleHost,
   sessionID: string,
+  predecessor: GoalStateMachine,
 ): Promise<GoalStateMachine | null> {
   const goals = mgr.runtime.sessionGoals.get(sessionID);
-  if (!goals || goals.length === 0) return null;
-  const focusedId = mgr.runtime.focusedGoalId.get(sessionID);
-  // Promotion is only valid after the focused goal has settled. Idle and
-  // recovery paths can race or be duplicated; without this guard a second
-  // call promotes another background goal while the current focus is still
-  // runnable, violating the one-active-goal invariant.
-  const focused = focusedId
-    ? goals.find(m => m.state.goalId === focusedId)
-    : undefined;
-  if (focused && !focused.isTerminal()) return null;
-  for (const machine of goals) {
-    if (machine.state.goalId === focusedId) continue;
-    // Only goals with a 'queued' stopReason can be promoted. Other non-terminal
-    // states (e.g. pauses or brakes) reflect intentional interventions and must be preserved.
-    if (!machine.isTerminal() && machine.state.stopReason === 'queued') {
-      mgr.runtime.focusedGoalId.set(sessionID, machine.state.goalId);
-      await machine.mutate(
-        g => {
-          g.status = 'active';
-          g.stopReason = '';
-          g.blockedReason = '';
-          g.finalizing = false;
-          g.continuationClaim = null;
-          g.noProgressTurns = 0;
-          g.noToolCallTurns = 0;
-          g.lastCountedProgressMessageID = '';
-          g.stalledTurnCounted = false;
-          g.lastNoToolCallMessageID = '';
-          g.promptFailures = 0;
-          g.recoveryTurns = 0;
-          g.unchangedResults = 0;
-          g.attestationFaults = 0;
-          g.attestationRetryAt = 0;
-          g.lastTriagedAssistantMessageID =
-            focused?.state.lastAssistantMessageID ||
-            g.lastAssistantMessageID ||
-            '';
-          g.lastCandidate = null;
-          g.lastFingerprint = null;
-          g.blockedTurns = 0;
-          g.blockedAssertedThisTurn = false;
-          g.budgetWrapupSent = false;
-          g.lastStatus = 'Auto-promoted from sequence.';
-          // Auto-promotion starts execution for a queued goal, granting a fresh execution window.
-          resumeClockInPlace(g);
-        },
-        {source: 'idle-handler', detail: 'Auto-promoted next goal in sequence'},
-      );
-      return machine;
-    }
-  }
-  return null;
+  if (!goals || !mgr.runtime.sessionOrdered.has(sessionID)) return null;
+  // Only the step that just settled can hand off. Older spent budgets can
+  // remain visible after a successor was promoted and later cleared.
+  const index = goals.indexOf(predecessor);
+  if (index < 0 || goals.slice(0, index).some(machine => !machine.isTerminal()))
+    return null;
+  const machine = goals[index + 1];
+  if (!machine || !awaitsPromotion(predecessor.state, machine.state))
+    return null;
+  const promoted = await machine.mutate(
+    g => {
+      g.status = 'active';
+      g.stopReason = '';
+      g.blockedReason = '';
+      g.finalizing = false;
+      g.continuationClaim = null;
+      g.noProgressTurns = 0;
+      g.noToolCallTurns = 0;
+      g.lastCountedProgressMessageID = '';
+      g.stalledTurnCounted = false;
+      g.lastNoToolCallMessageID = '';
+      g.promptFailures = 0;
+      delete g.executionFailures;
+      g.recoveryTurns = 0;
+      g.unchangedResults = 0;
+      g.attestationFaults = 0;
+      g.attestationRetryAt = 0;
+      g.lastTriagedAssistantMessageID =
+        predecessor.state.lastAssistantMessageID ||
+        g.lastAssistantMessageID ||
+        '';
+      g.lastCandidate = null;
+      g.lastFingerprint = null;
+      g.blockedTurns = 0;
+      g.blockedAssertedThisTurn = false;
+      g.budgetWrapupSent = false;
+      g.lastStatus = 'Auto-promoted from sequence.';
+      // Auto-promotion starts execution for a queued goal, granting a fresh execution window.
+      resumeClockInPlace(g);
+    },
+    {
+      source: 'sequence-promote',
+      historyType: 'active',
+      publishAfterAppend: () =>
+        mgr.runtime.focusedGoalId.set(sessionID, machine.state.goalId),
+      detail: 'Auto-promoted next goal in sequence',
+      guard: goal =>
+        mgr.runtime.sessionGoals.get(sessionID) === goals &&
+        goals[index] === predecessor &&
+        goals[index + 1] === machine &&
+        awaitsPromotion(predecessor.state, goal) &&
+        goals.slice(0, index).every(previous => previous.isTerminal()),
+    },
+  );
+  return promoted.ok ? machine : null;
 }

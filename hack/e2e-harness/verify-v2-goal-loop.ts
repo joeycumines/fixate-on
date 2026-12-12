@@ -1,5 +1,5 @@
 import {existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
-import {dirname, join, resolve} from 'node:path';
+import {dirname, isAbsolute, join, resolve, sep} from 'node:path';
 
 const HARNESS_DIR = import.meta.dir;
 const REPO_ROOT = resolve(HARNESS_DIR, '..', '..');
@@ -341,6 +341,35 @@ async function bootServe(opencode2Bin: string, serveCwd: string, env: Record<str
   };
 }
 
+// The host merges system plugins even with isolated HOME and XDG roots.
+// A different plugin's warning cannot establish whether this one loaded.
+function checkPluginWarnings(stderr: string) {
+  const warnings = stderr.split('\n').filter(line => line.includes('configured plugin path must be a directory'));
+  const external = new Set<string>();
+  for (const line of warnings) {
+    const match = line.match(/\btarget=(?:"([^"]+)"|(\S+))/);
+    const target = match?.[1] ?? match?.[2];
+    assert(target && isAbsolute(target) && !resolve(target).startsWith(REPO_ROOT + sep),
+      `plugin directory warning emitted: ${line}`);
+    external.add(target);
+  }
+  for (const target of external) console.warn('Host reported an external plugin file:', target);
+}
+
+async function checkLocalPlugin(server: Awaited<ReturnType<typeof bootServe>>, directory: string) {
+  const query = new URLSearchParams({'location[directory]': directory});
+  const response = await fetch(`${server.baseUrl}/api/plugin?${query}`, {headers: server.headers});
+  assert(response.ok, `plugin.list failed: ${response.status}`);
+  const {data} = (await response.json()) as {data: Array<{
+    id?: string; source: {type: string; path?: string};
+    state: {status: string}; features: {server?: boolean; tui?: boolean};
+  }>};
+  const plugin = data.find(item => item.id === 'fixate-on');
+  assert(plugin?.source.type === 'local' && plugin.source.path === PLUGIN_DIR &&
+    plugin.state.status === 'active' && plugin.features.server && plugin.features.tui,
+    `Expected both companion entries from ${PLUGIN_DIR}, got ${JSON.stringify(plugin ?? data.filter(p => p.source.type === 'local'))}`);
+}
+
 async function runCase1SlashGoalAndSettlement(opencode2Bin: string): Promise<void> {
   const dirs = prepareIsolatedCase('case1-slash-goal-and-settlement');
   const logs: RequestLog[] = [];
@@ -484,6 +513,7 @@ async function runCase1SlashGoalAndSettlement(opencode2Bin: string): Promise<voi
       'GET /api/session/:id/context missing assistant entries',
     );
     assert(settledState.results?.length === 1, 'expected settled goal in results archive');
+    await checkLocalPlugin(srv, dirs.workDir);
     console.log(
       `PASS[v2-case1]: zero-config /goal override + detached verifier + >500-char evidence + 0 post-settlement turns (${agentLogs.length} agent turns, ${judgeLogs.length} judge turn)`,
     );
@@ -491,7 +521,7 @@ async function runCase1SlashGoalAndSettlement(opencode2Bin: string): Promise<voi
     stderr = await srv.stop();
     llm.stop(true);
   }
-  assert(!stderr.includes('configured plugin path must be a directory'), `plugin directory warning emitted:\n${stderr}`);
+  checkPluginWarnings(stderr);
 }
 
 async function runCase2CompactionBrakeAndWorkspaceScope(opencode2Bin: string): Promise<void> {
@@ -608,6 +638,7 @@ async function runCase2CompactionBrakeAndWorkspaceScope(opencode2Bin: string): P
     );
     assert(compactLog.sysText.includes('<goal_context'), 'compaction request missing <goal_context injected by session.hook("compaction")');
     assert(!existsSync(join(dirs.otherCwd, '.opencode')), 'goal state leaked into wrong serve cwd');
+    await checkLocalPlugin(srv, dirs.otherCwd);
     console.log(
       `PASS[v2-case2]: commands.goal coexistence + workspaceDirectory scope + noToolCallTurns=${pausedGoal.noToolCallTurns} brake + compaction <goal_context>`,
     );
@@ -615,7 +646,7 @@ async function runCase2CompactionBrakeAndWorkspaceScope(opencode2Bin: string): P
     stderr = await srv.stop();
     llm.stop(true);
   }
-  assert(!stderr.includes('configured plugin path must be a directory'), `plugin directory warning emitted:\n${stderr}`);
+  checkPluginWarnings(stderr);
 }
 
 async function runCase3StandaloneRunContinuation(opencode2Bin: string): Promise<void> {
@@ -723,6 +754,7 @@ async function runCase3StandaloneRunContinuation(opencode2Bin: string): Promise<
   llm.stop(true);
   assert(!('timedOut' in outcome), 'standalone run did not terminate after SIGTERM and SIGKILL');
   const [stdout, stderr, exitCode] = outcome.result;
+  checkPluginWarnings(stderr);
 
   assert(exitCode === 0, `standalone run exited ${exitCode}\nstdout=${stdout}\nstderr=${stderr}`);
   assert(existsSync(join(dirs.workDir, 'beta.txt')), 'beta.txt not written by standalone run');
@@ -881,6 +913,7 @@ async function runCase4NaturalStopWithoutUpdateGoal(opencode2Bin: string): Promi
       lastAgentSeq < judgeLogs[0]!.seq,
       `case4 must not run parent agent turn after verifier (lastAgentSeq=${lastAgentSeq}, judgeSeq=${judgeLogs[0]!.seq})`,
     );
+    await checkLocalPlugin(srv, dirs.workDir);
     console.log(
       `PASS[v2-case4]: zero-ceremony natural-stop completion without update_goal (${agentLogs.length} agent turns, ${triageLogs.length} triage, ${judgeLogs.length} detached verifier, 0 wasted continuations, 0 post-settlement turns)`,
     );
@@ -888,7 +921,7 @@ async function runCase4NaturalStopWithoutUpdateGoal(opencode2Bin: string): Promi
     stderr = await srv.stop();
     llm.stop(true);
   }
-  assert(!stderr.includes('configured plugin path must be a directory'), `plugin directory warning emitted:\n${stderr}`);
+  checkPluginWarnings(stderr);
 }
 
 async function main(): Promise<void> {

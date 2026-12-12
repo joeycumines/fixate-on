@@ -10,7 +10,6 @@ import type {GoalStatus} from './state-machine.ts';
 import type {GoalTuiEvent, GoalTuiSnapshot} from './tui-state.ts';
 import {
   isSelfResolvingStop,
-  SELF_RESOLVING_STOP_REASONS,
   USER_INTERVENTION_STOP_REASON,
 } from './status-label.ts';
 
@@ -64,7 +63,10 @@ export function truncateCondition(text: string, max = 60): string {
 export function shouldToast(event: GoalTuiEvent): boolean {
   switch (event.kind) {
     case 'create':
-      return true;
+      return (
+        !event.snapshot ||
+        !isSelfResolvingStop(event.snapshot.status, event.snapshot.stopReason)
+      );
     case 'remove':
       return true;
     case 'usage':
@@ -87,7 +89,8 @@ export type LifecycleSide = 'start' | 'stop' | null;
 
 export function lifecycleSide(event: GoalTuiEvent): LifecycleSide {
   const status = event.snapshot?.status;
-  if (!status) return null;
+  if (!status || isSelfResolvingStop(status, event.snapshot?.stopReason))
+    return null;
   const from = previousStatusOf(event);
 
   if (from !== undefined && from === status) return null;
@@ -99,11 +102,7 @@ export function lifecycleSide(event: GoalTuiEvent): LifecycleSide {
   // Terminal outcomes are announced whenever newly reached from any preceding status.
   if (status === 'complete' || status === 'blocked') return 'stop';
   if (status === 'active') return 'start';
-  if (STOPPED_STATUSES.has(status)) {
-    return SELF_RESOLVING_STOP_REASONS.has(event.snapshot?.stopReason ?? '')
-      ? null
-      : 'stop';
-  }
+  if (STOPPED_STATUSES.has(status)) return 'stop';
   return null;
 }
 
@@ -400,6 +399,13 @@ export class ToastCoalescer {
     return total;
   }
 
+  reset(): void {
+    this.queues.clear();
+    this.lastEmittedAt.clear();
+    this.lastMessageBySession.clear();
+    this.announced.clear();
+  }
+
   /** Ingests store events; filters silent events and handles deduplication state. */
   accept(event: GoalTuiEvent, sessionKey: string): void {
     this.flush();
@@ -410,7 +416,7 @@ export class ToastCoalescer {
     if (memoryKey) {
       if (event.kind === 'remove' && event.goalId) {
         this.announced.delete(memoryKey);
-      } else if (event.kind === 'create') {
+      } else if (event.kind === 'create' && shouldToast(event)) {
         this.claimStartAnnouncement(sessionKey, goalId);
       }
     }

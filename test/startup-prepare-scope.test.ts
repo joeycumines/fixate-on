@@ -28,6 +28,7 @@
 // prepared; a state that writes nothing need not be, and preparing it is pure
 // noise.
 
+import type {ToolDefinition} from '../src/tools.ts';
 import {describe, expect, test} from 'bun:test';
 import {mkdir, mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/promises';
 import {hostname, tmpdir} from 'node:os';
@@ -563,7 +564,17 @@ describe('a session refused at startup keeps its goals when the refusal lifts', 
       },
       output,
     );
-    await hooks.dispose?.();
+    try {
+      const tool = hooks.tool!.update_goal as ToolDefinition;
+      const response = await tool.execute(
+        {status: 'complete'},
+        {sessionID: REPRO_SESSION},
+      );
+      expect(JSON.parse(response).pendingCompletion).toBe(true);
+    } finally {
+      await hooks.dispose?.();
+    }
+
     const seeded = join(
       root,
       '.opencode',
@@ -604,36 +615,20 @@ describe('a session refused at startup keeps its goals when the refusal lifts', 
     const dir = join(root, '.opencode', 'goals', 'sessions', REPRO_SESSION);
     try {
       const before = JSON.parse(await readFile(statePath, 'utf8')) as {
-        goals: Array<{goalId: string; runId: string}>;
+        goals: Array<{goalId: string; runId: string; revision: number}>;
         pendingIntents: unknown[];
       };
       const priorId = before.goals[0]!.goalId;
-      // A completion intent, because it is the step barrier for
-      // `update_goal complete` and its loss is the "a goal that cannot end"
-      // failure AGENTS.md principle 5 calls equally serious as a premature exit.
-      // Every field `normalizePendingIntent` requires. The first version of this
-      // injected `{goalId, targetStatus, createdAt, revision}` and the intent
-      // vanished in the CONTROL arm too — dropped on read for want of
-      // `sessionID` and `runId`, so the assertion would have been measuring the
-      // fixture rather than the projection. A green control is the only reason
-      // this was caught; without it the same test would have "passed" for the
-      // wrong reason in both arms.
-      before.pendingIntents.push({
-        sessionID: REPRO_SESSION,
-        goalId: priorId,
-        // The goal's OWN runId: hydration drops an intent whose runId does not
-        // match the live goal (`if (live.runId!== storedRunId) continue`), so a
-        // made-up one is dropped there instead — the same fixture failure one
-        // layer further in.
-        runId: before.goals[0]!.runId,
-        targetStatus: 'complete',
-        createdAt: 1,
-        revision: 1,
-        evidence: '',
-        messageID: '',
-        toolCallID: '',
-      });
-      await writeFile(statePath, JSON.stringify(before), 'utf8');
+      // A fresh goal can start at revision zero. Use its actual tool
+      // barrier so the test exercises the lease with a valid claim.
+      expect(before.pendingIntents).toEqual([
+        expect.objectContaining({
+          goalId: priorId,
+          runId: before.goals[0].runId,
+          revision: before.goals[0].revision,
+          targetStatus: 'complete',
+        }),
+      ]);
 
       const owner = spawnForeignOwner();
       let disposePlugin: (() => Promise<void>) | undefined;

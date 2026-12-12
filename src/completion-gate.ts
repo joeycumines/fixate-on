@@ -11,6 +11,7 @@
  */
 
 import {buildPressureMessage} from './recovery-pressure.ts';
+import type {SessionEvidence} from './verification-evidence.ts';
 import {
   type CandidateIdentity,
   isFreshnessUnknownFingerprint,
@@ -154,6 +155,7 @@ export type VerifierJudgeFn = (ctx: {
   candidateIdentity: CandidateIdentity;
   goal: import('./state-machine.ts').GoalState;
   latestText: string;
+  sessionEvidence?: SessionEvidence;
 }) => Promise<CompletionVerdict>;
 
 /** Resolution result: the gate consults only the judge, or abstains. */
@@ -338,12 +340,14 @@ export function evaluateRecovery(
       result: {
         kind: 'escalate',
         verdict,
+        // This verdict does not dispatch another recovery turn.
         reason:
-          `recovery exhausted for task ${verdict.task_id}: ` +
-          `${recoveryTurns}/${config.maxRecoveryTurns} turns, ` +
-          `${unchanged}/${config.maxUnchangedResults} unchanged`,
+          `Used ${previous.recoveryTurns} of ${config.maxRecoveryTurns} recovery turns. ` +
+          (unchanged > config.maxUnchangedResults
+            ? `${unchanged} consecutive unchanged results exceeded the limit of ${config.maxUnchangedResults}.`
+            : 'The recovery turn limit was reached.'),
       },
-      next,
+      next: {...next, recoveryTurns: previous.recoveryTurns},
     };
   }
 
@@ -539,9 +543,9 @@ export function evaluateVerifierFailure(
       result: {
         kind: 'escalate',
         verdict: null,
-        reason: `verifier ${failure.kind}: recovery exhausted (${recoveryTurns}/${config.maxRecoveryTurns} turns)`,
+        reason: `Verifier ${failure.kind}. Used ${previous.recoveryTurns} of ${config.maxRecoveryTurns} recovery turns.`,
       },
-      next,
+      next: previous,
     };
   }
 

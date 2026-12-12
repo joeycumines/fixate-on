@@ -6,8 +6,11 @@
  * continuation prompts when goals become active.
  */
 
+import {ActivationStops} from './activation-stops.ts';
+import {handleCommandOutcome, formatCommandHeader} from './commands.ts';
+import {pausedAfterActivation} from './kickoff-preparation.ts';
 import {parseGoalCommand} from './commands-args.ts';
-import {markCommandDispatch, markSlashDispatch} from './command-dispatch.ts';
+import {markCommandDispatch} from './command-dispatch.ts';
 import {buildContinueMessage} from './steering.ts';
 import {
   normalizeInheritedAgentForPrompt,
@@ -16,11 +19,12 @@ import {
 import {findLatestAssistantMessage, getMessageID} from './message-helpers.ts';
 import {GOAL_TUI_METADATA_KEY} from './tui-state.ts';
 import type {SessionContext} from './hooks-types.ts';
-import {humanTurnPending} from './human-turn.ts';
+import {activationBaseline, humanTurnPending} from './human-turn.ts';
 import {createGoalWorkScope} from './goal-work-scope.ts';
 import {
   acquirePromptInFlight,
   kickoffAdmissionGuard,
+  KickoffDeferredByReplacement,
   removeKickoffDispatch,
   type RuntimeState,
   type PendingKickoffDispatch,
@@ -52,6 +56,7 @@ export function createKickoffWiring(args: {
     before: GoalState | null,
     after: GoalState | null,
     source: 'user-command' | 'goal-command',
+    checkpointSaved: boolean,
   ) => Promise<{receipt: string; changed: boolean}>;
   commandName: string;
   registerCommand: boolean;
@@ -68,14 +73,9 @@ export function createKickoffWiring(args: {
     kickoffDelayMs,
   } = args;
 
-  // On v1 hosts, `command.execute.before` intercepts execution before command
-  // templates run, and /goal is registered without an agent to keep output user-visible.
-  // Because no model turn is launched, `session.idle` does not fire and the continuation
-  // loop would not wake automatically.
-  //
-  // To ensure continuation parity, schedule a delayed kickoff probe when a goal enters
-  // active status. The kickoff sends an initial continuation prompt unless an agent turn
-  // materialized in the interim. (v2 routes commands via templates and does not use this hook.)
+  // A v1 command can start a turn of its own. Delay the generic kickoff
+  // until the host has had a chance to launch it. A failed native v2
+  // admission uses the same timer with its retained payload.
   const kickoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const timerOwners = new Map<
     string,
@@ -246,6 +246,12 @@ export function createKickoffWiring(args: {
     busyDefers.set(key, busyDeferrals);
     const hasPendingAtSchedule =
       runtime.pendingKickoffDispatch?.get(sessionID)?.has(goalId) ?? false;
+    // The first asynchronous history read can already include the host's
+    // new answer. Its ID then matches at the deadline, even though the host
+    // took the turn and its idle handler owns the next decision.
+    const initialIdle = hasPendingAtSchedule
+      ? undefined
+      : runtime.observeKickoffIdle?.(sessionID);
     const baselinePromise = hasPendingAtSchedule
       ? Promise.resolve(null)
       : sessionApi
@@ -256,7 +262,11 @@ export function createKickoffWiring(args: {
     const delayMs =
       overrideDelayMs !== undefined ? overrideDelayMs : baseDelayMs;
     const busyDeferDelayMs = Math.max(baseDelayMs, 50);
-    const timer = setTimeout(() => {
+    const timer = setTimeout(async () => {
+      // Keep the timer registered while the previous card still owns the
+      // inputs. Removal or a newer timer can cancel it during this wait.
+      while (runtime.pendingReplacements?.has(sessionID))
+        await runtime.pendingReplacements.get(sessionID)!.ready;
       if (kickoffTimers.get(key) !== timer) return;
       const deferrals = busyDefers.get(key) ?? 0;
       kickoffTimers.delete(key);
@@ -280,13 +290,17 @@ export function createKickoffWiring(args: {
         }
         if (snap.status !== 'active') return;
         if (pending && (pending.runId !== runId || pending.exhausted)) return;
-        // Busy admissions defer their timer instead of silently losing the retry,
-        // but only up to a bound; a permanently busy session must not spin here.
-        if (
-          runtime.promptInFlightSessions.has(sessionID) ||
-          pending?.inFlight
-        ) {
-          if (deferrals < MAX_KICKOFF_RETRY_ATTEMPTS)
+        if (!pending && (hasPendingAtSchedule || initialIdle?.() === false))
+          return;
+        // Busy deferrals are bounded independently of failed host attempts.
+        // A later idle can start a new chain if the session stays busy.
+        const deferBusy = () => {
+          if (
+            deferrals < MAX_KICKOFF_RETRY_ATTEMPTS &&
+            !kickoffTimers.has(key) &&
+            machineByGoalId(sessionID, goalId)?.state.runId === runId &&
+            (!pending || ownsDispatch(sessionID, pending))
+          )
             scheduleKickoff(
               sessionID,
               goalId,
@@ -294,15 +308,33 @@ export function createKickoffWiring(args: {
               busyDeferDelayMs,
               deferrals + 1,
             );
-          return;
+        };
+        if (runtime.promptInFlightSessions.has(sessionID) || pending?.inFlight)
+          return deferBusy();
+
+        // Before a first token, the transcript can still match its baseline.
+        // A retained input may outlive assistant activity, never interrupt it.
+        let idleGuard: (() => boolean) | undefined;
+        if (runtime.prepareSessionIdle) {
+          idleGuard = await runtime.prepareSessionIdle(
+            sessionID,
+            pending ? 'retained-kickoff' : undefined,
+          );
+          if (!idleGuard?.()) {
+            if (pending) deferBusy();
+            return;
+          }
         }
-        // New assistant activity supersedes a generic kickoff, but can never
-        // stand in for an attachment payload the host has not admitted.
         if (!pending) {
+          if (initialIdle) {
+            const current = idleGuard;
+            idleGuard = () => initialIdle() && current?.() !== false;
+          }
           const [baseline, recent] = await Promise.all([
             baselinePromise,
             sessionApi.messages(sessionID, {limit: 5}).catch(() => null),
           ]);
+          if (idleGuard?.() === false) return;
           const fresh = lastAssistantIdOf(Array.isArray(recent) ? recent : []);
           if (
             baseline !== null &&
@@ -312,6 +344,8 @@ export function createKickoffWiring(args: {
           )
             return;
         }
+        while (runtime.pendingReplacements?.has(sessionID))
+          await runtime.pendingReplacements.get(sessionID)!.ready;
         machine = machineByGoalId(sessionID, goalId);
         snap = machine?.snapshot();
         if (
@@ -325,20 +359,8 @@ export function createKickoffWiring(args: {
         )
           return;
         pending = runtime.pendingKickoffDispatch?.get(sessionID)?.get(goalId);
-        if (
-          runtime.promptInFlightSessions.has(sessionID) ||
-          pending?.inFlight
-        ) {
-          if (deferrals < MAX_KICKOFF_RETRY_ATTEMPTS)
-            scheduleKickoff(
-              sessionID,
-              goalId,
-              runId,
-              busyDeferDelayMs,
-              deferrals + 1,
-            );
-          return;
-        }
+        if (runtime.promptInFlightSessions.has(sessionID) || pending?.inFlight)
+          return deferBusy();
         if (pending) {
           if (
             pending.runId !== runId ||
@@ -347,6 +369,10 @@ export function createKickoffWiring(args: {
           )
             return;
           const retained = pending;
+          const busy = new Error('Session became busy before kickoff');
+          const assertIdle = () => {
+            if (idleGuard?.() === false) throw busy;
+          };
           retained.inFlight = true;
           const releasePrompt = acquirePromptInFlight(runtime, sessionID);
           let admitted = false;
@@ -377,6 +403,7 @@ export function createKickoffWiring(args: {
                 scheduleKickoff(sessionID, goalId, runId);
               return;
             }
+            assertIdle();
             await runtime.retryPendingKickoffDispatch(
               sessionID,
               retained.dispatch,
@@ -387,6 +414,7 @@ export function createKickoffWiring(args: {
                 snap.revision,
                 interventionAtStart,
               ),
+              assertIdle,
             );
             admitted = true;
           } catch (error) {
@@ -424,6 +452,11 @@ export function createKickoffWiring(args: {
                 scheduleKickoff(sessionID, goalId, runId);
               return;
             }
+            if (error instanceof KickoffDeferredByReplacement) {
+              scheduleKickoff(sessionID, goalId, runId);
+              return;
+            }
+            if (error === busy) return deferBusy();
             retained.attempts = (retained.attempts ?? 0) + 1;
             if (retained.attempts >= MAX_KICKOFF_RETRY_ATTEMPTS) {
               retained.exhausted = true;
@@ -508,6 +541,7 @@ export function createKickoffWiring(args: {
         if (!kickoffSession) return;
         const scope = createGoalWorkScope(sessionID, kickoffSession, machine, {
           runtime,
+          idleGuard,
         });
         const releasePrompt = acquirePromptInFlight(runtime, sessionID);
         try {
@@ -546,22 +580,11 @@ export function createKickoffWiring(args: {
       (timer as {unref: () => void}).unref();
   };
 
-  const executeSlashCommand = async (
-    input: {sessionID?: string; command?: string; arguments?: string},
-    options?: {
-      skipKickoff?: boolean;
-      skipReplayRecord?: boolean;
-      clearKickoffOnSkip?: boolean;
-      preserveKickoffOnSkip?: boolean;
-      hasAttachments?: boolean;
-      userCommandStartedAt?: number;
-      source?: 'user-command' | 'goal-command';
-    },
-  ): Promise<SlashCommandResult> => {
+  const executeSlashCommand: NonNullable<
+    RuntimeState['executeSlashCommand']
+  > = async (input, options) => {
     const userCommandStartedAt = options?.userCommandStartedAt ?? Date.now();
-    const interventionAtStart = runtime.userInterventions.get(
-      input?.sessionID ?? '',
-    );
+    const observedTurn = runtime.userInterventions.get(input?.sessionID ?? '');
     const emptyResult = (
       overrides: Partial<SlashCommandResult>,
     ): SlashCommandResult => ({
@@ -628,6 +651,44 @@ export function createKickoffWiring(args: {
       });
     }
 
+    const command = parseGoalCommand(args);
+    const activationStops = [
+      'set',
+      'add',
+      'sequence',
+      'resume',
+      'edit',
+    ].includes(command.action)
+      ? new ActivationStops(runtime, sessionID)
+      : undefined;
+    // Reports can read the last committed view. A mutation must choose its
+    // target after the preceding replacement has committed or rolled back.
+    if (!command.readOnly) {
+      const acquiring = runtime.prepareMutation?.(session.sessionID);
+      const refusal = acquiring && (await acquiring);
+      if (refusal) {
+        activationStops?.release();
+        return emptyResult({
+          handled: true,
+          ok: false,
+          sessionID,
+          args,
+          subcmd: command.root ?? command.action,
+          text: refusal,
+          error: refusal,
+          rendered:
+            formatCommandHeader(runtime.hasTuiCompanion, commandName) +
+            '\n' +
+            refusal,
+        });
+      }
+      while (runtime.pendingReplacements?.has(sessionID))
+        await runtime.pendingReplacements.get(sessionID)!.ready;
+      if (runtime.disposed) {
+        activationStops?.release();
+        return emptyResult({});
+      }
+    }
     const beforeMachine = session.getMachine();
     const before = beforeMachine?.snapshot() ?? null;
     const beforeByGoal = new Map(
@@ -638,61 +699,56 @@ export function createKickoffWiring(args: {
         },
       ),
     );
-    // Mark slash dispatch so that v1 replaying the command as a chat message can be suppressed.
-    if (options?.source !== 'goal-command') markSlashDispatch(sessionID, args);
-
-    const subcmd = args.toLowerCase().split(/\s+/)[0] ?? '';
-    const {handleCommandOutcome, formatCommandHeader} =
-      await import('./commands.ts');
+    const {action, root} = command;
+    const subcmd = root ?? action;
+    const header = formatCommandHeader(
+      runtime.hasTuiCompanion,
+      root ? `${commandName} ${root}` : commandName,
+    );
     try {
       const outcome = await handleCommandOutcome(args, session, commandName, {
+        activationStops,
         hasAttachments: options?.hasAttachments,
+        kickoffPreparation: options?.kickoffPreparation,
         userCommandStartedAt,
       });
+      const canActivate =
+        !(action === 'set' && outcome.enteredActive === false) &&
+        !!activationStops;
       const intervention = runtime.userInterventions.get(sessionID);
+      const interventionAtStart = activationBaseline(
+        observedTurn,
+        intervention,
+        userCommandStartedAt,
+      );
       let stoppedRevision: number | undefined;
       if (
         outcome.ok &&
-        intervention !== interventionAtStart &&
-        intervention?.stopReason === 'explicit pause'
+        canActivate &&
+        activationStops?.received &&
+        outcome.targetGoalId
       ) {
-        const target = outcome.targetGoalId
-          ? session.getMachineById?.(outcome.targetGoalId)
-          : null;
-        const commanded = target?.snapshot();
+        const target = session.getMachineById?.(outcome.targetGoalId);
         if (
-          commanded?.status === 'active' &&
-          commanded.runId === outcome.targetRunId &&
-          commanded.revision === outcome.targetRevision
+          target &&
+          target.state.runId === outcome.targetRunId &&
+          outcome.targetRevision !== undefined
         ) {
-          const paused = await target!.transition('paused', {
-            source: 'chat-message',
-            expectedRevision: outcome.targetRevision,
-            stopReason: 'explicit pause',
-            detail:
-              'An explicit stop arrived while the goal command was being saved; kickoff cancelled.',
-          });
-          if (paused.ok) {
+          if (
+            target.state.status === 'active' &&
+            (await activationStops.apply([target], outcome.targetRevision))
+          )
             await session.persist();
-            outcome.text +=
-              '\nGoal paused because an explicit stop arrived before kickoff.';
+          const stopped = target.snapshot();
+          if (
+            stopped.runId === outcome.targetRunId &&
+            pausedAfterActivation(stopped, outcome.targetRevision)
+          ) {
+            stoppedRevision = stopped.revision;
+            outcome.text = 'Goal paused. The older kickoff was cancelled.';
           }
         }
-        const stopped = target?.snapshot();
-        if (
-          stopped?.status === 'paused' &&
-          stopped.stopReason === 'explicit pause' &&
-          stopped.runId === outcome.targetRunId &&
-          outcome.targetRevision !== undefined &&
-          stopped.revision === outcome.targetRevision + 1
-        ) {
-          // The command's accepted activation followed by exactly one explicit
-          // stop still owns its inputs. A later edit/resume/replacement does not.
-          stoppedRevision = stopped.revision;
-        }
       }
-      const text = outcome.text;
-      const header = formatCommandHeader(runtime.hasTuiCompanion, subcmd);
       // Activation is a property of the goal the command actually targeted,
       // not of the focused presentation goal. A named resume can activate a
       // background goal while focus stays elsewhere.
@@ -711,10 +767,6 @@ export function createKickoffWiring(args: {
       // `add`), prefer that goal over the first newly-active machine: two
       // concurrent `add` commands would otherwise both attach the first goal.
       const namedGoalId = outcome.targetGoalId;
-      const action = parseGoalCommand(args).action;
-      const canActivate = ['set', 'add', 'sequence', 'resume', 'edit'].includes(
-        action,
-      );
       const supersededHumanTurn = Boolean(
         outcome.ok &&
         canActivate &&
@@ -737,7 +789,10 @@ export function createKickoffWiring(args: {
         const prior = beforeByGoal.get(namedGoalId);
         if (
           named?.status === 'active' &&
-          (!prior || prior.status !== 'active' || prior.runId !== named.runId)
+          (outcome.enteredActive ??
+            (!prior ||
+              prior.status !== 'active' ||
+              prior.runId !== named.runId))
         )
           activatedGoal = named;
       }
@@ -833,22 +888,33 @@ export function createKickoffWiring(args: {
         activatedGoal.revision !== outcome.targetRevision
       )
         activatedGoal = null;
-      const after = activatedGoal ?? focusedAfter;
-      // Describe the state transition of the goal the command actually
-      // targeted, not the focused presentation goal. A named resume/edit can
-      // activate a background goal while focus stays elsewhere; comparing the
-      // focused goal would produce no receipt for the goal that changed.
-      const receiptGoalId = outcome.targetGoalId ?? after?.goalId;
+      // Pair both sides of a named command with its own goal. A removed
+      // target cannot transfer its receipt to whichever card has focus.
+      const after = namedGoalId
+        ? (afterByGoal.get(namedGoalId) ?? null)
+        : (activatedGoal ?? focusedAfter);
+      const receiptGoalId = namedGoalId ?? after?.goalId;
       const receiptBefore =
-        (receiptGoalId ? beforeByGoal.get(receiptGoalId) : null) ?? before;
-      const receiptAfter =
-        (receiptGoalId ? afterByGoal.get(receiptGoalId) : null) ?? after;
-      const {receipt, changed: dispatchChanged} = await transitionReceipt(
-        sessionID,
-        receiptBefore,
-        receiptAfter,
-        options?.source ?? 'user-command',
-      );
+        (receiptGoalId ? beforeByGoal.get(receiptGoalId) : null) ??
+        (namedGoalId ? null : before);
+      const superseded =
+        namedGoalId &&
+        after &&
+        (after.runId !== outcome.targetRunId ||
+          after.revision !== (stoppedRevision ?? outcome.targetRevision));
+      const text = superseded
+        ? `${outcome.text}\nThe goal changed again. Run /${commandName} status to check its current state.`
+        : outcome.text;
+      const {receipt, changed: dispatchChanged} =
+        outcome.ok && !superseded
+          ? await transitionReceipt(
+              sessionID,
+              receiptBefore,
+              after,
+              options?.source ?? 'user-command',
+              action === 'checkpoint',
+            )
+          : {receipt: '', changed: false};
       // Record dispatch to prevent duplicate mutations if the host also invokes the command template.
       // Native v2 commands are the only invocation (no duplicate template channel), so they must
       // not populate this cache: a later deliberate goal-command call would replay a stale receipt.
@@ -860,9 +926,10 @@ export function createKickoffWiring(args: {
       // Cancel only work whose own goal actually stopped or disappeared.
       // A rejected/unrelated command cannot cancel another goal's admission.
       if (outcome.ok) {
+        // Receipt persistence can yield to an unrelated new activation.
         for (const owner of [...timerOwners.values()]) {
           if (owner.sessionID !== sessionID) continue;
-          const current = afterByGoal.get(owner.goalId);
+          const current = machineByGoalId(sessionID, owner.goalId)?.snapshot();
           if (
             !current ||
             current.runId !== owner.runId ||
@@ -873,7 +940,10 @@ export function createKickoffWiring(args: {
         for (const pending of runtime.pendingKickoffDispatch
           ?.get(sessionID)
           ?.values() ?? []) {
-          const current = afterByGoal.get(pending.goalId);
+          const current = machineByGoalId(
+            sessionID,
+            pending.goalId,
+          )?.snapshot();
           if (
             !current ||
             current.runId !== pending.runId ||
@@ -905,7 +975,7 @@ export function createKickoffWiring(args: {
         text,
         receipt,
         rendered,
-        before,
+        before: receiptBefore,
         after,
         activatedGoal,
         enteredActive,
@@ -927,13 +997,15 @@ export function createKickoffWiring(args: {
         subcmd,
         text: message,
         receipt: '',
-        rendered: 'Goal command error: ' + message,
+        rendered: `${header}\nGoal command error: ${message}`,
         before,
         after: before,
         activatedGoal: null,
         enteredActive: false,
         error: message,
       };
+    } finally {
+      activationStops?.release();
     }
   };
 
@@ -945,7 +1017,14 @@ export function createKickoffWiring(args: {
     if (runtime.disposed) return;
     const res = await executeSlashCommand(input, {skipKickoff: false});
     if (!res.handled || !res.rendered) return;
-    output.parts = [{type: 'text', text: res.rendered}];
+    // 1.x retains this array. Only replace the command template at its
+    // front, keeping the file and agent parts the host already resolved.
+    const receipt = {type: 'text', text: res.rendered};
+    if (!Array.isArray(output.parts)) output.parts = [receipt];
+    else {
+      const first = output.parts[0] as {type?: string} | undefined;
+      output.parts.splice(0, first?.type === 'text' ? 1 : 0, receipt);
+    }
   };
 
   return {

@@ -4,8 +4,8 @@ import {createRecentKickoffTextTracker} from '../src/plugin-v2-command.ts';
 import {
   MAX_BACKGROUND_WAIT_MS,
   nextDeferralOnBlockedIdle,
-  shouldSuppressTrailingIdle,
-} from '../src/plugin-v2-helpers.ts';
+} from '../src/background-deferral.ts';
+import {shouldSuppressTrailingIdle} from '../src/plugin-v2-helpers.ts';
 import {GoalStateMachine, type GoalState} from '../src/state-machine.ts';
 import {
   capturePoller,
@@ -694,5 +694,121 @@ describe('background-pause durability and recovery budget', () => {
     expect(g.unchangedResults).toBe(2);
     expect(g.lastCandidate).toBe('candidate-1');
     expect(g.lastFingerprint).toBe('fingerprint-1');
+  });
+});
+
+describe('background wait follows the host work boundary', () => {
+  function expired(f: ReturnType<typeof createIdleStateFixture>) {
+    const sid = f.session.sessionID;
+    const since = Date.now() - MAX_BACKGROUND_WAIT_MS - 1;
+    f.runtime.backgroundDeferrals!.set(sid, {
+      jobKeys: ['subagent:held-child'],
+      jobSince: {'subagent:held-child': since},
+      since,
+      nextRecheckAt: since,
+      extensions: 0,
+    });
+    f.runtime.backgroundBlockedUntil.set(sid, since);
+    return sid;
+  }
+
+  test('an executing parent cannot be paused from an expired observation', async () => {
+    const f = createIdleStateFixture();
+    const sid = expired(f);
+    f.runtime.prepareSessionIdle = async () => undefined;
+    await f.runtime.escalateBackgroundDeferral!(sid);
+    expect(f.machine.snapshot().status).toBe('active');
+    expect(f.runtime.backgroundDeferrals!.has(sid)).toBe(true);
+    expect(f.announcements).toEqual([]);
+  });
+
+  test('primary work invalidates a pause waiting for the machine lock', async () => {
+    const f = createIdleStateFixture();
+    const sid = expired(f);
+    let waiting = true;
+    let invalidate!: () => void;
+    const prepared = new Promise<void>(resolve => {
+      invalidate = resolve;
+    });
+    f.runtime.prepareSessionIdle = async () => {
+      invalidate();
+      return () => waiting;
+    };
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const machine = new GoalStateMachine(f.machine.snapshot(), {
+      onCommit: async () => {
+        await gate;
+      },
+    });
+    f.session.getMachine = () => machine;
+    f.session.listMachines = () => [machine];
+    f.runtime.sessionGoals.set(sid, [machine]);
+    const before = machine.mutate(() => {}, {
+      source: 'chat-message',
+      detail: 'Earlier state update',
+    });
+    const escalation = f.runtime.escalateBackgroundDeferral!(sid);
+    await prepared;
+    waiting = false;
+    release();
+    await Promise.all([before, escalation]);
+    expect(machine.snapshot().status).toBe('active');
+    expect(machine.snapshot().pendingNotices).toEqual([]);
+    expect(f.announcements).toEqual([]);
+  });
+
+  test('primary work re-arms only a background wait, preserving its budget without a prompt', async () => {
+    const f = createIdleStateFixture({
+      status: 'paused',
+      stopReason: 'background completion unreported',
+      recoveryTurns: 12,
+      unchangedResults: 2,
+      lastCandidate: 'candidate',
+      lastFingerprint: 'fingerprint',
+    });
+    expect(f.runtime.resumeBackgroundPause).toBeDefined();
+    await f.runtime.resumeBackgroundPause!(f.session.sessionID, () => true);
+    const goal = f.machine.snapshot();
+    expect(goal.status).toBe('active');
+    expect(goal.stopReason).toBe('');
+    expect(goal.recoveryTurns).toBe(12);
+    expect(goal.unchangedResults).toBe(2);
+    expect(goal.lastCandidate).toBe('candidate');
+    expect(goal.lastFingerprint).toBe('fingerprint');
+    expect(f.prompts).toEqual([]);
+  });
+
+  test('a newer explicit stop defeats queued primary-work rearm', async () => {
+    const f = createIdleStateFixture({
+      status: 'paused',
+      stopReason: 'background completion unreported',
+    });
+    const stop = f.machine.pause({
+      source: 'slash-command',
+      stopReason: 'explicit pause',
+      detail: 'User requested a stop',
+      restate: {stopReasons: new Set(['background completion unreported'])},
+    });
+    expect(f.runtime.resumeBackgroundPause).toBeDefined();
+    const rearm = f.runtime.resumeBackgroundPause!(
+      f.session.sessionID,
+      () => true,
+    );
+    await Promise.all([stop, rearm]);
+    expect(f.machine.snapshot().stopReason).toBe('explicit pause');
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.prompts).toEqual([]);
+  });
+
+  test('native idle can expire a wait before the coordinator settles', async () => {
+    const f = createIdleStateFixture();
+    const sid = expired(f);
+    f.runtime.prepareSessionIdle = async () => undefined;
+    await f.runtime.escalateBackgroundDeferral!(sid, () => true);
+    expect(f.machine.snapshot().status).toBe('paused');
+    expect(f.announcements).toHaveLength(1);
   });
 });

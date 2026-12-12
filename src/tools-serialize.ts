@@ -3,6 +3,7 @@
  * Pure mapping functions with no session mutation.
  */
 
+import type {ActivationStops} from './activation-stops.ts';
 import type {
   FocusResult,
   GoalMode,
@@ -11,6 +12,8 @@ import type {
   GoalStateMachine,
   PendingIntent,
 } from './state-machine.ts';
+import type {GoalCreation} from './goal-creation.ts';
+import type {KickoffPreparation} from './kickoff-preparation.ts';
 import type {GoalResult} from './persistence.ts';
 import {chargedTokens} from './accounting.ts';
 
@@ -42,6 +45,10 @@ export interface GoalToolResponse {
 }
 
 export interface CreateGoalOptions {
+  activationStops?: ActivationStops;
+  creation?: GoalCreation;
+  /** A sequence replaces the whole session, even when it has just one step. */
+  orderedSuccessors?: readonly string[];
   tokenBudget?: number | null;
   maxTokens?: number;
   maxTurns?: number;
@@ -54,6 +61,8 @@ export interface CreateGoalOptions {
   constraints?: string;
   artifactPointers?: string[];
   mode?: GoalMode;
+  /** Start a sequence successor in its waiting state, including the first ledger entry. */
+  queued?: boolean;
   /** Completion-gate recovery bounds. */
   maxRecoveryTurns?: number;
   maxUnchangedResults?: number;
@@ -62,6 +71,7 @@ export interface CreateGoalOptions {
   languageTriage?: boolean;
   /** Internal command-admission state, persisted with the first creation record. */
   kickoffAdmissionPending?: boolean;
+  kickoffPreparation?: KickoffPreparation;
   /** Native command admission time, captured before any async replacement. */
   userCommandStartedAt?: number;
 }
@@ -71,6 +81,7 @@ export interface ToolSessionContext {
   getMachine: () => GoalStateMachine | null;
   listActiveGoals: () => GoalState[];
   listArchivedResults: () => GoalResult[];
+  prepareGoalUsage?: (budgeted: boolean) => Promise<void>;
   createGoal: (
     objective: string,
     options: CreateGoalOptions,

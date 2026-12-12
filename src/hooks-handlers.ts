@@ -5,36 +5,47 @@
  * call and returns the hook function for one event name.
  */
 
+import {pauseSession} from './activation-stops.ts';
 import type {GoalStateMachine, TransitionSource} from './state-machine.ts';
 import {TERMINAL_STATUSES} from './state-machine.ts';
+import {contextTokens} from './accounting.ts';
 import type {HookDeps, PluginHooks, SessionContext} from './hooks-types.ts';
 import {POLL_EVENT_PREFIX} from './hooks-types.ts';
 import {
   detectTerminalEvent,
   messageInfoFromEvent,
+  rememberSessionUsage,
   trackTokenUsage,
 } from './hooks-usage.ts';
-import {processIdleEvent} from './hooks-idle.ts';
+import {
+  orderRunnableGoals,
+  processIdleEvent,
+  scheduleSessionIdle,
+  settlementPending,
+} from './hooks-idle.ts';
 import {buildSystemBlock, goalPromptTag} from './steering.ts';
 import {
   isCommandTemplateEcho,
   isExplicitStopMessage,
-  matchSlashEcho,
   recordSlashEchoMessage,
 } from './command-dispatch.ts';
-import {USER_INTERVENTION_STOP_REASON} from './status-label.ts';
+import {
+  SELF_RESOLVING_STOP_REASONS,
+  USER_INTERVENTION_STOP_REASON,
+} from './status-label.ts';
 import {escapeGoalText} from './escape.ts';
-import {GOAL_TUI_METADATA_KEY} from './tui-state.ts';
-import {SERVER_MODE_HEADER, TUI_MODE_HEADER} from './commands.ts';
-import {BACKGROUND_PAUSE_STOP_REASON} from './plugin-v2-helpers.ts';
+import {isCommandReceipt} from './commands-format.ts';
+import {BACKGROUND_PAUSE_STOP_REASON} from './background-deferral.ts';
 import {captureRunBaseline} from './handback.ts';
-import {getTextFromParts} from './message-helpers.ts';
-import {recordHumanTurn} from './human-turn.ts';
+import {messageCreatedAt} from './message-helpers.ts';
+import {humanText} from './human-turn.ts';
+import {interruptForInput} from './hooks-human-input.ts';
 import {isInternalAgent} from './agent-resolve.ts';
 import {brakeCeiling, brakeCeilingFormatted} from './brake-format.ts';
 import {copyGoalsToForkedSession, extractForkParentID} from './fork-bind.ts';
 import {
   addToCappedIDSet,
+  canInterruptPrompt,
   recordEventInputDelivery,
   resolveInputDeliveryFields,
 } from './session-runtime.ts';
@@ -85,98 +96,59 @@ export function createChatParamsHook(
       // Capture the run-scoped baseline as soon as the working directory is known,
       // ensuring the handback diff reports only what this goal modified and
       // excludes preexisting in-flight modifications (HANDBACK-SCOPE-1).
+      const current = machine.snapshot();
       const captureCwd =
-        machine.snapshot().executionContext?.cwd ??
+        current.executionContext?.cwd ??
         deps.workspaceDirectory ??
         process.cwd();
-      const needsBaseline = machine.snapshot().baseline == null;
+      const needsBaseline = current.baseline == null;
       const baseline = needsBaseline
         ? await captureRunBaseline(captureCwd)
         : null;
-      await machine.mutate(
-        goal => {
-          if (!goal.executionContext?.cwd) {
-            // Exclude internal host agents: recording an internal name would resurface
-            // via executionContext fallbacks on subsequent dispatches.
-            const agent = isInternalAgent(input.agent)
-              ? goal.executionContext?.agent
-              : input.agent;
-            goal.executionContext = {
-              ...goal.executionContext,
-              agent,
-              model: input.model,
-              cwd: captureCwd,
-            };
-          }
-          if (goal.baseline == null && baseline) goal.baseline = baseline;
-        },
-        {
-          source: 'chat-message',
-          detail: 'Captured execution context',
-          skipRevision: true,
-        },
-      );
+      if (current.executionContext?.cwd && !baseline) return;
+      try {
+        await machine.mutate(
+          goal => {
+            if (!goal.executionContext?.cwd) {
+              // Exclude internal host agents: recording an internal name would resurface
+              // via executionContext fallbacks on subsequent dispatches.
+              const agent = isInternalAgent(input.agent)
+                ? goal.executionContext?.agent
+                : input.agent;
+              goal.executionContext = {
+                ...goal.executionContext,
+                agent,
+                model: input.model,
+                cwd: captureCwd,
+              };
+            }
+            if (goal.baseline == null && baseline) goal.baseline = baseline;
+          },
+          {
+            source: 'chat-message',
+            detail: 'Captured execution context',
+            skipRevision: true,
+            guard: goal => goal.runId === current.runId,
+          },
+        );
+      } catch (error) {
+        // This hook runs inside v1 model preparation. A storage error must
+        // not reject the user's turn, including a command reporting it.
+        await deps.logError('Could not save the goal execution context', error);
+      }
     }
   };
 }
 
-/**
- * Parks one goal for an explicit stop or terminal event with compare-and-swap
- * semantics under the machine lock. A snapshot may be stale: a background
- * escalation or an idle re-arm can win the lock between rounds, and each may
- * flip the goal once per round (active → paused → re-armed, or the reverse),
- * so the loop keeps retrying until the state settles — the result is always an
- * inert pause, never an active goal carrying a stop reason, and never an
- * auto-resumable background pause.
- */
-const BACKGROUND_PAUSE_REASONS: ReadonlySet<string> = new Set([
+// A host abort affects the current turn. A human stop applies to the queue too.
+const TERMINAL_PAUSE_REASONS = new Set([
   BACKGROUND_PAUSE_STOP_REASON,
+  'recovery',
 ]);
-const EXPLICIT_STOP_REASONS: ReadonlySet<string> = new Set([
+const EXPLICIT_STOP_REASONS = new Set([
   USER_INTERVENTION_STOP_REASON,
-  BACKGROUND_PAUSE_STOP_REASON,
+  ...SELF_RESOLVING_STOP_REASONS,
 ]);
-
-async function parkGoal(
-  machine: GoalStateMachine,
-  stopReason: string,
-  detail: string,
-  convertible: ReadonlySet<string>,
-): Promise<boolean> {
-  // Bound the retries: each round must make progress (a successful park or a
-  // failed attempt against a changed state); a fixed cap avoids spinning if a
-  // pathological interleaving keeps flipping the goal.
-  for (let round = 0; round < 8; round++) {
-    const snap = machine.snapshot();
-    if (snap.status === 'active' || snap.finalizing) {
-      const res = await machine.transition('paused', {
-        source: 'chat-message',
-        stopReason,
-        detail,
-      });
-      if (res.ok) return true;
-      continue;
-    }
-    if (snap.status === 'paused' && convertible.has(snap.stopReason)) {
-      const res = await machine.mutate(
-        goal => {
-          goal.stopReason = stopReason;
-          goal.stoppedAt = Date.now();
-        },
-        {
-          source: 'chat-message',
-          detail,
-          guard: goal =>
-            goal.status === 'paused' && convertible.has(goal.stopReason),
-        },
-      );
-      if (res.ok) return true;
-      continue;
-    }
-    return false;
-  }
-  return false;
-}
 
 export function createChatMessageHook(
   ctx: HookHandlerContext,
@@ -187,41 +159,20 @@ export function createChatMessageHook(
     if (deps.runtime?.disposed) return;
 
     const parts = Array.isArray(output?.parts) ? output.parts : [];
-    const isSynthetic = parts.some(p => {
-      const part = p as Record<string, unknown> | null;
-      return (
-        part?.synthetic === true ||
-        (part?.metadata as Record<string, unknown> | undefined)?.[
-          GOAL_TUI_METADATA_KEY
-        ]
-      );
-    });
+    const text = humanText(parts);
+    if (!text) return;
 
-    if (isSynthetic) return;
-
-    const text = getTextFromParts(output?.parts);
+    // v1 sends the rendered command parts through chat.message. The host
+    // may have minted the message ID after receiving the slash command.
     if (
-      !text ||
       text === `/${commandName}` ||
-      text.startsWith(`/${commandName} `)
-    )
-      return;
-
-    // Stock v1 replays command-hook output as chat messages where the slash command
-    // is replaced by rendered parts; detect our own echo via headers.
-    if (text.includes(SERVER_MODE_HEADER) || text.includes(TUI_MODE_HEADER))
-      return;
-
-    // When the host executes the command template as a chat turn, it echoes the
-    // template as a user message. Ignore this dispatch echo to avoid stalling
-    // newly created goals.
-    if (isCommandTemplateEcho(text)) return;
-
-    // Ignore bare arguments echoing a just-dispatched fingerprint within its time window.
-    if (matchSlashEcho(input.sessionID, text)) {
+      text.startsWith(`/${commandName} `) ||
+      isCommandReceipt(text) ||
+      isCommandTemplateEcho(text)
+    ) {
       recordSlashEchoMessage(
         input.sessionID,
-        (input as {messageID?: string}).messageID,
+        output?.message?.id ?? input.messageID,
       );
       return;
     }
@@ -234,38 +185,29 @@ export function createChatMessageHook(
     // kickoff admission and command dispatch against this turn.
     const explicitStop = isExplicitStopMessage(text);
     if (deps.runtime?.canDriveSession?.(input.sessionID) === false) return;
-    // Record before any await and before checking for machines. Replacement
-    // removes the old goal before persisting/creating the new one; a stop in
-    // that gap still cancels the older command's eventual activation.
-    if (deps.runtime) {
-      const messageID =
-        input.messageID ??
-        output.message?.id ??
-        parts
-          .map(p => (p as {metadata?: {inputID?: string}})?.metadata?.inputID)
-          .find(id => typeof id === 'string');
-      recordHumanTurn(deps.runtime, input.sessionID, {
-        text,
-        messageID,
-        explicitStop,
-      });
-    }
     const session = getSessionContext(input.sessionID);
-    const machines = sessionMachines(session);
-    let clearedPendingIntent = false;
-    for (const machine of machines) {
-      // A completed decision has already committed; finish its archival. All
-      // other outstanding work loses ownership before the first awaited write.
-      if (machine.snapshot().status === 'complete') continue;
-      machine.interruptWork();
-      if (session?.getPendingIntent(machine.snapshot().goalId))
-        clearedPendingIntent = true;
-      session?.setPendingIntent(machine.snapshot().goalId, null);
-    }
-    deps.runtime?.continuationControllers.get(input.sessionID)?.abort();
+    const all = sessionMachines(session);
+    // 1.x supplies the creation time on the message. 2.x supplies it on the event.
+    const eventCreatedAt =
+      input.eventCreatedAt ?? messageCreatedAt(output?.message) ?? undefined;
+    const messageID =
+      input.messageID ??
+      output.message?.id ??
+      parts
+        .map(p => (p as {metadata?: {inputID?: string}})?.metadata?.inputID)
+        .find(id => typeof id === 'string');
+    const {machines, sessionWide, accepts, clearRetries} = interruptForInput(
+      deps.runtime,
+      session,
+      input.sessionID,
+      all,
+      {text, messageID, explicitStop, eventCreatedAt},
+    );
     if (
+      sessionWide &&
       explicitStop &&
-      deps.runtime?.promptInFlightSessions.has(input.sessionID)
+      deps.runtime &&
+      canInterruptPrompt(deps.runtime, input.sessionID, eventCreatedAt)
     ) {
       // The host already steers ordinary input into its running turn. Interrupt
       // only an explicit stop: interrupting ordinary input can discard the
@@ -276,56 +218,18 @@ export function createChatMessageHook(
     }
 
     if (!explicitStop) {
-      // The control boundary cancels stale work without changing goal status.
-      // Pending terminal requests are persisted independently of revisions;
-      // durably remove them so recovery cannot restore the superseded claim.
-      // Also clear any pending attestation retry so pollTick honors normal
-      // grace/quiet windows while the human turn executes.
-      let clearedRetry = false;
-      for (const machine of machines) {
-        const g = machine.snapshot();
-        if (
-          (g.status === 'active' || g.finalizing) &&
-          (g.attestationRetryAt ?? 0) > 0
-        ) {
-          const res = await machine.mutate(
-            goal => {
-              goal.attestationRetryAt = 0;
-            },
-            {
-              source: 'chat-message',
-              detail: 'Cleared pending attestation retry on human steering',
-              skipRevision: true,
-              skipPersist: true,
-            },
-          );
-          if (res.ok) clearedRetry = true;
-        }
-      }
-      if (clearedPendingIntent || clearedRetry) await session?.persist();
+      if (await clearRetries()) await session?.persist();
       return;
     }
 
     if (!session) return;
-    if (machines.length === 0) return;
-    // Explicit stops park the goal until resumed. Mutate rather than transition
-    // for an already-paused goal since 'paused' -> 'paused' is not a valid
-    // transition. This converts a legacy `user intervention` pause and an
-    // automatic background-wait pause into an explicit one: neither may
-    // self-resume on a later idle, matching what the user just asked for.
-    let parkedAny = false;
-    for (const machine of machines) {
-      if (
-        await parkGoal(
-          machine,
-          'explicit pause',
-          'Paused by an explicit stop directive; run /goal resume to continue.',
-          EXPLICIT_STOP_REASONS,
-        )
-      )
-        parkedAny = true;
-    }
-    if (parkedAny) await session.persist();
+    await pauseSession(deps.runtime, session, machines, {
+      stopReason: 'explicit pause',
+      detail:
+        'Paused by an explicit stop directive. Run /goal resume to continue.',
+      stopReasons: EXPLICIT_STOP_REASONS,
+      applies: accepts,
+    });
   };
 }
 
@@ -357,7 +261,10 @@ export function createSystemTransformHook(
       );
     if (described.length === 0) return;
 
-    const systemBlocks = Array.isArray(output.system) ? [...output.system] : [];
+    // 1.x reads its original array after the hook returns.
+    const systemBlocks = Array.isArray(output.system)
+      ? output.system
+      : (output.system = []);
 
     // Preserve prompt prefix cache across turns by avoiding turn-volatile fields.
     const availability = deps.verifierAvailability ?? 'unavailable';
@@ -377,7 +284,6 @@ export function createSystemTransformHook(
         buildSystemBlock(m.snapshot(), commandName, availability),
       ),
     );
-    output.system = systemBlocks;
   };
 }
 
@@ -408,7 +314,7 @@ export function createCompactingHook(
         : '',
       `Status: ${goal.status}`,
       `Turns: ${goal.turnCount}/${brakeCeiling(goal.maxTurns)}`,
-      `Tokens: ${goal.totalTokens.toLocaleString()}/${brakeCeilingFormatted(goal.maxTokens, n => n.toLocaleString())}`,
+      `Tokens: ${contextTokens(goal).toLocaleString()}/${brakeCeilingFormatted(goal.maxTokens, n => n.toLocaleString())}`,
       goal.lastCheckpoint
         ? `Last checkpoint: ${escapeGoalText(goal.lastCheckpoint.summary)}`
         : '',
@@ -420,7 +326,9 @@ export function createCompactingHook(
       .filter(Boolean)
       .join('\n');
 
-    if (Array.isArray(output.parts)) {
+    if ('context' in output && Array.isArray(output.context)) {
+      output.context.push(summary);
+    } else if ('parts' in output && Array.isArray(output.parts)) {
       output.parts.push({type: 'text', text: summary});
     }
   };
@@ -439,7 +347,7 @@ export function createEventHook(
     forkedSessions,
     lastAuthenticIdleAt,
   } = ctx;
-  return async event => {
+  return async (event, idleGuard, terminalTarget) => {
     const eventType = event?.type;
     if (!eventType) return;
     if (deps.runtime?.disposed) return;
@@ -525,7 +433,9 @@ export function createEventHook(
         const session = getSessionContext(sessionID);
         const machines = sessionMachines(session);
         const targets = machines.filter(m => !m.isTerminal());
-        if (targets.length > 0) {
+        if (targets.length === 0 && runtime) {
+          rememberSessionUsage(runtime, sessionID, message);
+        } else if (targets.length > 0) {
           await trackTokenUsage(
             sessionID,
             message as Record<string, unknown>,
@@ -571,23 +481,15 @@ export function createEventHook(
     if (terminal?.sessionID) {
       try {
         const session = getSessionContext(terminal.sessionID);
-        const machines = sessionMachines(session);
-        let changed = false;
-        for (const machine of machines) {
-          // A host-reported terminal/abort event ends the turn; an automatic
-          // background-wait pause must become an inert explicit pause so the
-          // next idle cannot self-resume the goal.
-          if (
-            await parkGoal(
-              machine,
-              terminal.stopReason,
-              terminal.detail,
-              BACKGROUND_PAUSE_REASONS,
-            )
-          )
-            changed = true;
+        if (session) {
+          await pauseSession(runtime, session, sessionMachines(session), {
+            stopReason: terminal.stopReason,
+            detail: terminal.detail,
+            interrupted: terminal.interrupted,
+            stopReasons: TERMINAL_PAUSE_REASONS,
+            applies: terminalTarget,
+          });
         }
-        if (changed) await session!.persist();
       } catch (error) {
         await logError('Terminal event handler error', error);
       }
@@ -673,23 +575,50 @@ export function createEventHook(
         const machines = sessionMachines(session);
         let changed = false;
         for (const machine of machines) {
-          if (machine.state.status !== 'active' && !machine.state.finalizing)
-            continue;
-          await machine.mutate(
+          // The failure belongs to the activation that was running when
+          // the host settled. Either lock can yield to a newer user control.
+          const epoch = machine.currentControlEpoch;
+          const attempt = machine.state.lastContinueAt;
+          const ownsFailure = () =>
+            !runtime?.disposed &&
+            machine.currentControlEpoch === epoch &&
+            machine.state.lastContinueAt === attempt &&
+            runtime?.canDriveSession?.(sessionID) !== false &&
+            (machine.state.status === 'active' || machine.state.finalizing) &&
+            sessionMachines(session).includes(machine) &&
+            (!terminalTarget || terminalTarget(machine));
+          if (!ownsFailure()) continue;
+          const charged = await machine.mutate(
             g => {
               g.promptFailures += 1;
+              g.executionFailures = (g.executionFailures ?? 0) + 1;
+              // Preparation and auto-compaction can fail before a new
+              // assistant exists. The same turn must be retryable on idle.
+              if (g.continuationClaim?.runId === g.runId) {
+                g.continuationClaim = null;
+                g.finalizing = false;
+              }
               const errDetail =
                 (event?.properties?.error as {message?: string})?.message ||
                 'Stream execution failed';
               g.lastStatus = `Provider error: ${errDetail}`;
             },
-            {source: 'idle-handler', detail: 'Provider stream failed'},
+            {
+              source: 'idle-handler',
+              detail: 'Provider stream failed',
+              guard: ownsFailure,
+            },
           );
+          if (!charged.ok) continue;
           const snap = machine.snapshot();
           const maxFailures = deps.defaultOpts?.maxPromptFailures ?? 3;
           if (snap.promptFailures >= maxFailures) {
             await machine.transition('paused', {
               source: 'idle-handler',
+              expectedRevision: charged.revision,
+              guard: () =>
+                machine.currentControlEpoch === charged.controlEpoch &&
+                ownsFailure(),
               stopReason: 'execution failure',
               detail: `Paused after ${snap.promptFailures} consecutive provider stream failures.`,
             });
@@ -739,6 +668,9 @@ export function createEventHook(
             .filter(g => !TERMINAL_STATUSES.has(g.status));
           if (sourceGoals.length > 0) {
             try {
+              const acquiring = runtime?.prepareMutation?.(sessionID);
+              if (acquiring && (await acquiring)) return;
+              if (sessionMachines(fork).length) return;
               await copyGoalsToForkedSession({
                 sourceGoals,
                 target: fork,
@@ -756,7 +688,7 @@ export function createEventHook(
       return;
     }
 
-    if (!isIdleEvent) return;
+    if (!isIdleEvent || idleGuard?.() === false) return;
     if (!sessionID || typeof sessionID !== 'string') return;
 
     const eventID = event?.id;
@@ -799,14 +731,37 @@ export function createEventHook(
       lastAuthenticIdleAt.set(sessionID, Date.now());
     }
 
+    await scheduleSessionIdle(runtime, sessionID, idleGuard, () =>
+      driveGoals(
+        session,
+        sessionID,
+        eventType,
+        isSyntheticPollEvent,
+        idleGuard,
+      ),
+    );
+  };
+
+  async function driveGoals(
+    session: SessionContext,
+    sessionID: string,
+    eventType: string,
+    isSyntheticPollEvent: boolean,
+    idleGuard?: () => boolean,
+  ) {
+    const {runtime} = deps;
     // Drive all non-terminal goals upon idle; focus state is for presentation rather than execution gating.
-    const machines = sessionMachines(session);
+    // Keep a retiring card available for reports and control through
+    // commit, without running its work or spending its recovery registration.
+    const retiring = (m: GoalStateMachine) =>
+      runtime?.pendingReplacements?.get(sessionID)?.targets.includes(m);
+    const machines = sessionMachines(session).filter(m => !retiring(m));
     if (machines.length === 0) return;
 
     // Recovered active goals are paused during hydration to clear transient claims.
     // Only re-arm recovery-paused goals on the initial idle; user-paused or brake-paused goals remain paused.
     const sessionLive = deps.runtime?.liveSessions.has(sessionID) ?? false;
-    if (!sessionLive) {
+    if (!sessionLive && !runtime?.pendingReplacements?.has(sessionID)) {
       deps.runtime?.recoveryPendingSessions.delete(sessionID);
     }
     const recoveryPending =
@@ -818,6 +773,12 @@ export function createEventHook(
       ? 'the host reported no idle, so the poller inferred one from a quiet turn'
       : 'the host reported the turn idle';
 
+    const ownsIdle = (machine: GoalStateMachine) =>
+      !retiring(machine) &&
+      idleGuard?.() !== false &&
+      !runtime?.disposed &&
+      runtime?.canDriveSession?.(sessionID) !== false &&
+      sessionMachines(session).includes(machine);
     if (recoveryPending) {
       for (const machine of machines) {
         const g = machine.snapshot();
@@ -830,12 +791,20 @@ export function createEventHook(
             source: rearmSource,
             stopReason: '',
             detail: `Resumed automatically when the restored session became idle (${rearmOrigin}).`,
-            // A restart is not a user resume: the recovery budget carries over.
             keepRecoveryBudget: true,
+            guard: goal =>
+              ownsIdle(machine) &&
+              runtime?.recoveryPendingSessions.has(sessionID) === true &&
+              goal.status === 'paused' &&
+              goal.stopReason === 'recovery',
           });
         }
       }
-      deps.runtime?.recoveryPendingSessions.delete(sessionID);
+      if (idleGuard?.() === false) return;
+      if (
+        !sessionMachines(session).some(m => m.state.stopReason === 'recovery')
+      )
+        deps.runtime?.recoveryPendingSessions.delete(sessionID);
       await session.persist();
     }
 
@@ -868,6 +837,7 @@ export function createEventHook(
             // Re-check under the machine lock: an explicit stop or a new
             // deferral may have landed after the snapshot above.
             guard: g =>
+              ownsIdle(machine) &&
               g.status === 'paused' &&
               g.stopReason === BACKGROUND_PAUSE_STOP_REASON &&
               !(deps.runtime?.backgroundDeferrals?.has(sessionID) ?? false) &&
@@ -880,16 +850,27 @@ export function createEventHook(
       if (rearmedAny) await session.persist();
     }
 
+    // Retry the checkpoint before looking for runnable goals. Promotion
+    // checks the exact queued slot under lock. Never replay a wrap-up prompt.
+    if (
+      !runtime?.pendingReplacements?.has(sessionID) &&
+      settlementPending(machines, session)
+    ) {
+      try {
+        await session.recoverSettlements?.();
+      } catch (error) {
+        await logError('Failed to finish checkpointing a settled goal', error);
+      }
+    }
+
     // Only goals that are already runnable are driven on idle. A `paused` goal —
     // including a legacy `user intervention` pause from before the pause removal —
     // requires an explicit `/goal resume`; ordinary human messages no longer
     // create one, so nothing here has to re-arm it.
-    const runnable = machines.filter(m => {
-      const g = m.snapshot();
-      return g.status === 'active' || g.finalizing;
-    });
-    if (runnable.length === 0) return;
+    const runnable = orderRunnableGoals(machines, session, deps);
+    if (runnable.length === 0 || idleGuard?.() === false) return;
     await session.persist();
+    if (idleGuard?.() === false) return;
 
     // Compaction-loop brake: pause execution if the session has undergone repeated
     // compaction cycles within the configured time window to prevent token exhaustion loops.
@@ -902,13 +883,16 @@ export function createEventHook(
       for (const machine of machines) {
         const snap = machine.snapshot();
         if (snap.status !== 'active' && !snap.finalizing) continue;
-        await machine.transition('paused', {
+        const paused = await machine.transition('paused', {
           source: 'idle-handler',
+          guard: g =>
+            ownsIdle(machine) && (g.status === 'active' || g.finalizing),
           stopReason: COMPACTION_LOOP_STOP_REASON,
           detail:
             `Paused after ${COMPACTION_LOOP_THRESHOLD} compactions in ${minutes} minutes — ` +
             'the session appears stuck in a compaction loop. Interrupt the session, then run /goal resume.',
         });
+        if (!paused.ok) continue;
         await machine.addNotice(
           'compaction-loop',
           'Auto-continue paused: the session is compacting repeatedly without settling.',
@@ -928,22 +912,45 @@ export function createEventHook(
       return;
     }
 
-    if (runtime?.activeContinues.has(sessionID)) return;
-    runtime?.activeContinues.set(sessionID, eventID || sessionID);
-
-    try {
-      const policy = getLoopPolicy();
-      for (const machine of runnable) {
-        const snap = machine.snapshot();
-        if (snap.status !== 'active' && !snap.finalizing) continue;
-        try {
-          await processIdleEvent(sessionID, session, machine, policy, deps);
-        } catch (error) {
-          await logError(`Continuation loop error (${snap.goalId})`, error);
-        }
+    const controls = new Map(
+      machines.map(machine => [machine, machine.currentControlEpoch]),
+    );
+    const policy = getLoopPolicy();
+    for (const machine of runnable) {
+      const snap = machine.snapshot();
+      if (snap.status !== 'active' && !snap.finalizing) continue;
+      try {
+        if (!ownsIdle(machine)) continue;
+        await processIdleEvent(sessionID, session, machine, policy, {
+          ...deps,
+          idleGuard,
+        });
+        // Completion consumes no host turn. Use this idle for the exact
+        // promoted step, unless a newer command or host turn took over.
+        // Budget exhaustion sends a wrap-up and must await its own idle.
+        const {status, successorStepId} = machine.state;
+        if (
+          status !== 'complete' ||
+          !successorStepId ||
+          sessionMachines(session).includes(machine)
+        )
+          continue;
+        // Replacing a queued step during verification keeps its slot but
+        // changes the machine. A new machine starts at epoch zero, so a
+        // later user control still invalidates this idle.
+        const next = sessionMachines(session).find(
+          m => (m.state.sequenceStepId ?? m.state.goalId) === successorStepId,
+        );
+        if (
+          next &&
+          !runnable.includes(next) &&
+          next.state.status === 'active' &&
+          next.currentControlEpoch === (controls.get(next) ?? 0)
+        )
+          runnable.push(next);
+      } catch (error) {
+        await logError(`Continuation loop error (${snap.goalId})`, error);
       }
-    } finally {
-      runtime?.activeContinues.delete(sessionID);
     }
-  };
+  }
 }

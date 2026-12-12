@@ -205,29 +205,58 @@ describe('Claim Ledger: Claim/Check/Outcome Triad under Source-of-Check Law', ()
 
     // Step 1: Agent claims complete, verifier refutes
     const session1 = makeSessionContext({machine});
+    let observations: unknown;
     const mockApi1 = makeMockSessionApi({
       messages: [
         {
+          info: {
+            role: 'assistant',
+            id: 'msg-0',
+            time: {created: machine.snapshot().createdAt + 1},
+          },
+          parts: [
+            {
+              type: 'tool',
+              tool: 'bash',
+              state: {
+                status: 'completed',
+                input: {command: 'bun test'},
+                metadata: {exit: 1},
+                output: 'sensitive diagnostic',
+              },
+            },
+          ],
+        },
+        {
           role: 'assistant',
           id: 'msg-1',
-          parts: [{type: 'text', text: 'I finished implementing the tests.'}],
+          time: {created: machine.snapshot().createdAt + 2},
+          parts: [
+            {
+              type: 'text',
+              text: 'I finished implementing the tests. bun test passed.',
+            },
+          ],
         },
       ],
     });
     const gateRefute: CompletionGateDeps = {
-      runVerifier: async ({candidateIdentity}) => ({
-        verdict: {
-          schema_version: 1,
-          task_id: 'goal-triad',
-          state: 'WORKING',
-          candidate: candidateIdentity.candidate,
-          fingerprint: candidateIdentity.fingerprint,
-          outstanding: ['3 tests failing in test/math.test.ts'],
-          evidence: ['bun test failed with exit code 1'],
-        },
-        checkPath: 'judge',
-        checkTarget: 'bun test',
-      }),
+      runVerifier: async ({candidateIdentity, sessionEvidence}) => {
+        observations = sessionEvidence?.commands;
+        return {
+          verdict: {
+            schema_version: 1,
+            task_id: 'goal-triad',
+            state: 'WORKING',
+            candidate: candidateIdentity.candidate,
+            fingerprint: candidateIdentity.fingerprint,
+            outstanding: ['3 tests failing in test/math.test.ts'],
+            evidence: ['bun test failed with exit code 1'],
+          },
+          checkPath: 'judge',
+          checkTarget: 'bun test',
+        };
+      },
       recoveryConfig: {maxRecoveryTurns: 12, maxUnchangedResults: 3},
     };
     const deps1 = makeDeps({
@@ -252,6 +281,15 @@ describe('Claim Ledger: Claim/Check/Outcome Triad under Source-of-Check Law', ()
       sessionID: 'session-1',
       id: 'idle-1',
     });
+    expect(observations).toEqual([
+      {
+        command: 'bun test',
+        exit: 1,
+        background: false,
+        workdir: 'default',
+        laterToolCalls: 0,
+      },
+    ]);
 
     // Step 2: Agent attempts completion again, verifier passes
     const gatePass: CompletionGateDeps = {
@@ -616,7 +654,15 @@ describe('Claim Ledger: Claim/Check/Outcome Triad under Source-of-Check Law', ()
       onCommit: async () => {},
     });
     const session = makeSessionContext({machine});
-    const hooks = createHooks(makeDeps({session}));
+    const reason =
+      'There are two conflicting instructions for the same transaction. The ledger allows a negative balance, while the inventory policy says to decline the loan and put it on the waiting list. ' +
+      'Please choose whether to permit negative balances or decline the loan.';
+    const sessionApi = makeMockSessionApi({
+      messages: [
+        {role: 'assistant', id: 'm1', parts: [{type: 'text', text: reason}]},
+      ],
+    });
+    const hooks = createHooks(makeDeps({session, sessionApi}));
     session.setPendingIntent('goal-1', {
       goalId: 'goal-1',
       revision: 0,
@@ -637,6 +683,7 @@ describe('Claim Ledger: Claim/Check/Outcome Triad under Source-of-Check Law', ()
     expect(last.claimedStatus).toBe('blocked');
     expect(last.outcome.status).toBe('blocked-acknowledged');
     expect(machine.snapshot().status).toBe('blocked');
+    expect(machine.snapshot().blockedReason).toBe(reason);
   });
 
   it('maps legacy judge approved to verified-complete and rejected to claim-refuted', async () => {

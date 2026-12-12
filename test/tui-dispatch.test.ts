@@ -1,3 +1,5 @@
+import {checkTerminalBindings} from './fixtures/tui-bindings.ts';
+import {applyNativeGoalConfig} from '../src/native-agent-config.ts';
 // tui-dispatch.test.ts — Contract test for the TUI action dispatch.
 //
 // This is the regression test for H: the critical bug where
@@ -108,6 +110,7 @@ function createMockApi(): any {
   };
 
   const api = {
+    state: {config: applyNativeGoalConfig({})},
     client: {
       session: {
         command: async (params: {
@@ -447,55 +450,10 @@ describe('TUI dispatch: session.command call shape (H-B1 regression)', () => {
 // Chord Binding Scheme
 
 describe('TUI chord binding scheme', () => {
-  test('all bindings use the ctrl+shift+g prefix', async () => {
+  test('ordinary and extended terminal input dispatch every goal action', async () => {
     const {api} = createMockApi();
     await initTui(api, {directory: await noGoalsDirectory()});
-
-    for (const binding of api._layer!.bindings) {
-      expect(binding.key).toMatch(/^ctrl\+shift\+g \w$/);
-    }
-  });
-
-  test("dashboard binding uses 'd' not 's' (avoids host status collision)", async () => {
-    const {api} = createMockApi();
-    await initTui(api, {directory: await noGoalsDirectory()});
-
-    const dashboardBinding = api._layer!.bindings.find(
-      (b: MockLayerBinding) => b.cmd === 'fixate-on.dashboard',
-    );
-    expect(dashboardBinding).toBeDefined();
-    expect(dashboardBinding!.key).toBe('ctrl+shift+g d');
-    expect(dashboardBinding!.key).not.toContain(' s');
-  });
-
-  test("no binding uses 's' as the action key (host status collision)", async () => {
-    const {api} = createMockApi();
-    await initTui(api, {directory: await noGoalsDirectory()});
-
-    for (const binding of api._layer!.bindings) {
-      const actionKey = binding.key.split(' ')[1];
-      expect(actionKey).not.toBe('s');
-    }
-  });
-
-  test('all action keys are distinct', async () => {
-    const {api} = createMockApi();
-    await initTui(api, {directory: await noGoalsDirectory()});
-
-    const actionKeys = api._layer!.bindings.map(
-      (b: MockLayerBinding) => b.key.split(' ')[1],
-    );
-    expect(new Set(actionKeys).size).toBe(actionKeys.length);
-  });
-
-  test('no single-key bindings (all are two-key chords)', async () => {
-    const {api} = createMockApi();
-    await initTui(api, {directory: await noGoalsDirectory()});
-
-    for (const binding of api._layer!.bindings) {
-      expect(binding.key).toContain(' ');
-      expect(binding.key.split(' ')).toHaveLength(2);
-    }
+    checkTerminalBindings(1, api._layer!.bindings);
   });
 
   test("no 'status' command name (renamed to dashboard)", async () => {

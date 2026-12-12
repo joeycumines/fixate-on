@@ -29,6 +29,8 @@ export const TERMINAL_STATUSES: ReadonlySet<GoalStatus> = new Set([
  * 200 balances multi-goal ordered sequences against bounded memory.
  */
 export const MAX_LIVE_GOALS = 200;
+export const MAX_GOAL_OBJECTIVE_LENGTH = 4000;
+export const MAX_COMMAND_ARGUMENT_LENGTH = 10000;
 
 /**
  * The transition table. Terminal statuses have empty sets (no exits).
@@ -95,9 +97,7 @@ export type NoticeKind =
    */
   | 'compaction-loop'
   /**
-   * The host does not emit authentic session.idle events on stock v1, so the
-   * poller synthesizes one from a quiet window. Distinguished from idle-handler
-   * in the transition source to record which mechanism re-armed the goal.
+   * A fallback check observed a quiet session without a recent native idle.
    */
   | 'poll-idle';
 
@@ -115,6 +115,19 @@ export interface GoalProposal {
   constraints?: string;
   artifactPointers?: string[];
   reason: string;
+}
+
+/** Reject a contract that would be shortened by deserialization. */
+export function exceedsGoalTermLimit(terms: Partial<GoalProposal>): boolean {
+  const tooLong = (term: string | undefined) =>
+    term !== undefined && term.length > MAX_GOAL_OBJECTIVE_LENGTH;
+  return (
+    tooLong(terms.objective) ||
+    tooLong(terms.successCriteria) ||
+    tooLong(terms.constraints) ||
+    tooLong(terms.reason) ||
+    !!terms.artifactPointers?.some(tooLong)
+  );
 }
 
 export type ClaimActor = 'agent' | 'human' | 'slash-command';
@@ -180,9 +193,36 @@ export type TransitionSource =
   | 'recovery'
   | 'retraction'
   | 'completion-gate'
+  | 'session-clear'
+  | 'sequence-promote'
   | 'sequence-replace'
   | 'create_goal-rollback'
   | 'poll-idle';
+
+// Only a restart pause and its automatic rearm carry an existing step
+// barrier through a revision change. An explicit edit can reach the same
+// revision as a rearm while requesting entirely different work.
+export function carriesRecoveryIntent(
+  source: TransitionSource,
+  previousStopReason: string | undefined,
+  goal: Readonly<GoalState>,
+): boolean {
+  if (source === 'recovery')
+    return goal.status === 'paused' && goal.stopReason === 'recovery';
+  return (
+    (source === 'poll-idle' || source === 'idle-handler') &&
+    previousStopReason === 'recovery' &&
+    goal.status === 'active'
+  );
+}
+
+// A saved recovery pause names the revision expected at automatic rearm.
+// Live claims always follow the current revision, never a future one.
+export function savedIntentRevision(goal: Readonly<GoalState>): number {
+  return goal.status === 'paused' && goal.stopReason === 'recovery'
+    ? goal.revision + 1
+    : goal.revision;
+}
 
 export interface PendingIntent {
   goalId: string;
@@ -236,6 +276,12 @@ export type FocusResult =
  * Direct field mutations outside the state machine are prohibited.
  */
 export interface GoalState {
+  /** Orders tracking and accounting changes within a semantic revision on disk. */
+  trackingRevision?: number;
+  /** A queued replacement inherits the original step, even across a restart. */
+  sequenceStepId?: string;
+  /** Next step at terminal commit. Empty when there was none, absent on older records. */
+  successorStepId?: string;
   goalId: string;
   runId: string;
   revision: number;
@@ -266,7 +312,7 @@ export interface GoalState {
   /** Transient durable batch receipt, removed when its cumulative reading is charged. */
   pendingSessionUsage?: PendingSessionUsage;
   createdAt: number;
-  /** Native command admission time, before asynchronous goal replacement. */
+  /** Admission time of the latest explicit start, edit or resume. */
   userCommandStartedAt?: number;
   updatedAt: number;
   startedAt: number;
@@ -288,6 +334,8 @@ export interface GoalState {
   noProgressTurns: number;
   noToolCallTurns: number;
   promptFailures: number;
+  /** Portion of promptFailures awaiting a successful 2.x execution. */
+  executionFailures?: number;
   /** Number of forced continuation turns spent in completion-gate recovery. */
   recoveryTurns: number;
   /** Maximum forced continuation turns allowed before recovery aborts. */
@@ -384,7 +432,27 @@ export interface GoalState {
   executionContext: ExecutionContext | null;
 }
 
+/** Legacy snapshots retain only adjacency. Newer ones also identify the step. */
+export function awaitsPromotion(
+  previous?: Readonly<GoalState>,
+  next?: Readonly<GoalState>,
+): boolean {
+  return (
+    !!previous &&
+    TERMINAL_STATUSES.has(previous.status) &&
+    next?.status === 'paused' &&
+    next.stopReason === 'queued' &&
+    (previous.successorStepId === undefined ||
+      previous.successorStepId === (next.sequenceStepId ?? next.goalId))
+  );
+}
+
 export interface TransitionOptions {
+  successorStepId?: string;
+  /** The deciding observation belongs to the pause, even without a further recovery prompt. */
+  recoveryPause?: {unchangedResults: number; lastStatus: string};
+  /** Admission time of an explicit activation or edit, before any awaits. */
+  activationAt?: number;
   source: TransitionSource;
   /** Checked under the state lock; false leaves state and callbacks untouched. */
   guard?: (goal: Readonly<GoalState>) => boolean;
@@ -398,8 +466,8 @@ export interface TransitionOptions {
   skipPersist?: boolean;
   /** Reset the run window atomically with a successful transition to active. */
   restart?: {kickoffAdmissionPending?: boolean};
-  /** Require kickoff inputs atomically with activation, without restarting budgets. */
-  requireKickoffAdmission?: boolean;
+  /** Commit a changed objective and its input requirement with reactivation. */
+  edit?: {condition: string; kickoffAdmissionPending: boolean};
   /**
    * Keep the recovery budget (turns, unchanged streak, last candidate and
    * fingerprint) across an automatic resume that no user authorized.
@@ -415,7 +483,43 @@ export interface TransitionResult {
   controlEpoch?: number;
 }
 
+export interface PauseOptions {
+  /** Recheck a delayed host event under the control lock. */
+  guard?: () => boolean;
+  source: TransitionSource;
+  stopReason: string;
+  detail: string;
+  /** Only these existing pauses can be claimed by this control. */
+  restate?: {
+    stopReasons: ReadonlySet<string>;
+    stopReason?: string;
+    detail?: string;
+  };
+}
+
+export interface ResumeOptions {
+  /** Acknowledge a running goal under lock, after its tracking write succeeds. */
+  onAlreadyActive?: () => void;
+  /** Admission time of an explicit activation or edit, before any awaits. */
+  activationAt?: number;
+  source: TransitionSource;
+  detail: string;
+  restart?: TransitionOptions['restart'];
+  /** Reject atomically against the same state that would become active. */
+  validate?: (goal: Readonly<GoalState>) => string | undefined;
+}
+
+export interface ControlResult extends TransitionResult {
+  changed: boolean;
+  snapshot: Readonly<GoalState>;
+}
+
 export interface MutationOptions {
+  /** Stage until the ledger append succeeds. Apply any associated selection
+   * at publication, before taking the session checkpoint. */
+  publishAfterAppend?: true | (() => void);
+  /** Admission time of an explicit activation or edit, before any awaits. */
+  activationAt?: number;
   source: TransitionSource;
   detail: string;
   /** Checked under the state lock; false leaves state and callbacks untouched. */
@@ -430,6 +534,7 @@ export interface MutationOptions {
 
 /** Transition metadata passed to onCommit for WAL entries. */
 export interface CommitTransition {
+  previousStopReason?: string;
   source: TransitionSource;
   from: GoalStatus;
   to: GoalStatus;
@@ -445,6 +550,8 @@ export interface StateMachineCallbacks {
   onCommit?: (
     snapshot: Readonly<GoalState>,
     transition: CommitTransition,
+    /** Publish a staged change after appending and before checkpointing. */
+    publish?: () => void,
   ) => Promise<void>;
   /**
    * Invoked after usage updates (token and turn counts). Does not increment revision.

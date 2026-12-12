@@ -11,6 +11,8 @@ test('the shipped JSX compilation updates rendered state, theme and receipt view
     const built = await buildPluginBundles(directory, [
       join(root, 'src', 'tui-dashboard-route.tsx'),
       join(root, 'src', 'tui-v2-receipt-dialog.tsx'),
+      join(root, 'src', 'tui-v1-goal-detail.tsx'),
+      join(root, 'src', 'tui-v1.ts'),
     ]);
     expect(built.success, built.logs.map(String).join('\n')).toBe(true);
     symlinkSync(
@@ -27,8 +29,10 @@ test('the shipped JSX compilation updates rendered state, theme and receipt view
         join(import.meta.dir, 'fixtures', 'tui-compiled-renderer.ts'),
         join(directory, 'tui-dashboard-route.js'),
         join(directory, 'tui-v2-receipt-dialog.js'),
+        join(directory, 'tui-v1-goal-detail.js'),
+        join(directory, 'tui-v1.js'),
       ],
-      {stdout: 'pipe', stderr: 'pipe'},
+      {cwd: directory, stdout: 'pipe', stderr: 'pipe'},
     );
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(child.stdout).text(),

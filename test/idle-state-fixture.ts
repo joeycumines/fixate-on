@@ -104,26 +104,20 @@ export function createIdleStateFixture(seed: Partial<GoalState> = {}) {
 }
 
 /** Capture the real poller callback; all fixture persistence completes in memory. */
-export function capturePoller(deps: HookDeps): () => Promise<void> {
+export function capturePoller(deps: HookDeps) {
   const original = globalThis.setInterval;
-  let tick: (() => void) | undefined;
-  globalThis.setInterval = ((callback: () => void) => {
+  let tick: (() => Promise<void>) | undefined;
+  globalThis.setInterval = ((callback: () => Promise<void>) => {
     tick = callback;
     return {unref: () => {}};
   }) as typeof setInterval;
   try {
-    createHooks({...deps, idlePoller: true});
+    const hooks = createHooks({...deps, idlePoller: true});
+    if (!tick) throw new Error('The idle poller was not registered');
+    return Object.assign(tick as () => Promise<void>, {hooks});
   } finally {
     globalThis.setInterval = original;
   }
-  if (!tick) throw new Error('The idle poller was not registered');
-  const run = tick;
-  return async () => {
-    run();
-    // A macrotask boundary drains the actual asynchronous tick and its in-memory
-    // commits. There is no assumed elapsed duration or real polling timer.
-    await new Promise<void>(resolve => setImmediate(resolve));
-  };
 }
 
 export function idleAssistant(

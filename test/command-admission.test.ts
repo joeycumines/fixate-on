@@ -530,6 +530,27 @@ for (const command of ['edit replacement objective', 'resume']) {
   });
 }
 
+test('a failed activation checkpoint releases its claim for a fresh submission', async () => {
+  const h = await harness();
+  const m = h.context.createGoal('reconcile the two inputs', {});
+  await h.execute('pause');
+  const persist = h.context.persist;
+  h.context.persist = async () => {
+    throw new Error('checkpoint failed');
+  };
+  await expect(h.execute('resume', [{path: 'first.md'}])).rejects.toThrow(
+    'checkpoint failed',
+  );
+  expect(h.prompts).toHaveLength(0);
+  expect(h.runtime.promptInFlightSessions.has(sessionID)).toBe(false);
+  expect(m.snapshot().kickoffAdmissionPending).toBe(true);
+  h.context.persist = persist;
+  await expect(h.execute('resume')).rejects.toThrow('original kickoff inputs');
+  await h.execute('resume', [{path: 'replacement.md'}]);
+  expect(h.prompts.map(p => p.files)).toEqual([[{path: 'replacement.md'}]]);
+  expect(m.snapshot().kickoffAdmissionPending).toBe(false);
+});
+
 test('resume refuses a persisted kickoff pause whose original payload was lost', async () => {
   const h = await harness();
   const machine = h.context.createGoal('objective with required inputs', {});

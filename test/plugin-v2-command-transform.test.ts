@@ -1,14 +1,23 @@
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {expect, test} from 'bun:test';
+import {expect, spyOn, test} from 'bun:test';
 import {setup} from '../src/plugin-v2.ts';
 import {dispatchV2Kickoff} from '../src/plugin-v2-command.ts';
 import {markCommandDispatch} from '../src/hooks.ts';
 import {createGoalState} from '../src/state-machine.ts';
 import {hydrateStoreFromDisk} from '../src/tui-disk-state.ts';
 import {createTuiStateStore} from '../src/tui-state.ts';
-import {waitFor} from './wait-for.ts';
+import {sessionStatePaths} from '../src/session-paths.ts';
+import {MAX_BACKGROUND_WAIT_MS} from '../src/background-deferral.ts';
+import {captureTimeout} from './controlled-timeout.ts';
+import {deferred, waitFor} from './wait-for.ts';
 import {
   GOAL_OUTPUT_RPC,
   type GoalCommandOutput,
@@ -118,6 +127,7 @@ function createV2CommandTestCtx(opts: {
       }),
       get: async (input: Record<string, unknown>) => ({
         id: input.sessionID,
+        time: {created: 1, updated: 3, idle: 3},
         cost: 0,
         tokens: {
           input: 0,
@@ -460,9 +470,15 @@ test('v2 command.transform surfaces validation errors, attachment guards, fenced
     await expect(
       goalCmd.execute!({
         sessionID: 's-err',
-        prompt: {text: 'Test --token-budget nope'},
+        prompt: {text: 'Test --budget nope'},
       }),
     ).rejects.toThrow(/--budget/i);
+    await expect(
+      goalCmd.execute!({
+        sessionID: 's-err',
+        prompt: {text: 'Test --token-budget nope'},
+      }),
+    ).rejects.toThrow(/--token-budget/i);
     await expect(
       goalCmd.execute!({
         sessionID: 's-err',
@@ -725,44 +741,42 @@ test('v2 initial synthetic admission failure re-arms a retryable kickoff', async
   const ws = join(root, 'ws');
   mkdirSync(ws, {recursive: true});
   let attempts = 0;
+  const retried = deferred<void>();
   const harness = createV2CommandTestCtx({
     directory: ws,
     options: {kickoffDelayMs: 5000, idlePoller: false},
     onSynthetic: () => {
       attempts++;
       if (attempts === 1) throw new Error('admission rejected');
+      retried.resolve();
       return {id: 'syn-retry', type: 'synthetic'};
     },
   });
   const dispose = await setup(harness.ctx);
+  const scheduled = captureTimeout(5000);
   try {
     const goalCmd = harness.registeredByAdd.get('goal')!;
-    // Observe the scheduling DECISION: on admission failure the plugin must
-    // arm a delayed retry kickoff instead of dropping the active goal's intent.
-    const armedDelays: number[] = [];
-    const realSetTimeout = globalThis.setTimeout;
-    globalThis.setTimeout = ((fn: () => void, delay?: number) => {
-      armedDelays.push(Number(delay ?? 0));
-      return realSetTimeout(fn, 0);
-    }) as typeof globalThis.setTimeout;
-    try {
-      await expect(
-        goalCmd.execute!({
-          sessionID: 's-kickfail',
-          prompt: {text: 'Build the retry goal'},
-        }),
-      ).rejects.toThrow(/admission rejected/i);
-    } finally {
-      globalThis.setTimeout = realSetTimeout;
-    }
-    expect(armedDelays.filter(d => d >= 5000)).toHaveLength(1);
-
-    // The retry kickoff re-attempts the synthetic admission and succeeds.
-    await waitFor(() => attempts === 2, 'the retry kickoff to fire');
+    await expect(
+      goalCmd.execute!({
+        sessionID: 's-kickfail',
+        prompt: {text: 'Build the retry goal'},
+      }),
+    ).rejects.toThrow(/admission rejected/i);
+    expect(attempts).toBe(1);
+    expect(scheduled.delays.filter(delay => (delay ?? 0) >= 5000)).toEqual([
+      5000,
+    ]);
+    scheduled.fire();
+    await retried.promise;
+    expect(attempts).toBe(2);
   } finally {
-    harness.closeEvents();
-    await dispose();
-    rmSync(root, {recursive: true, force: true});
+    try {
+      harness.closeEvents();
+      await dispose();
+    } finally {
+      scheduled.restore();
+      rmSync(root, {recursive: true, force: true});
+    }
   }
 });
 
@@ -894,6 +908,7 @@ test('v2 admission retry preserves the full dispatch and survives a status comma
   const ws = join(root, 'ws');
   mkdirSync(ws, {recursive: true});
   const promptCalls: Array<Record<string, unknown>> = [];
+  const retried = deferred<void>();
   const harness = createV2CommandTestCtx({
     directory: ws,
     options: {kickoffDelayMs: 5000},
@@ -901,15 +916,11 @@ test('v2 admission retry preserves the full dispatch and survives a status comma
   harness.ctx.session.prompt = async (input: Record<string, unknown>) => {
     promptCalls.push(input);
     if (promptCalls.length === 1) throw new Error('admission rejected');
+    retried.resolve();
     return {id: 'retried-prompt', type: 'user'};
   };
   const dispose = await setup(harness.ctx);
-  const realSetTimeout = globalThis.setTimeout;
-  globalThis.setTimeout = ((fn: () => void, delay?: number) =>
-    realSetTimeout(
-      fn,
-      delay === 5000 ? 0 : delay,
-    )) as typeof globalThis.setTimeout;
+  const scheduled = captureTimeout(5000);
   try {
     const goalCmd = harness.registeredByAdd.get('goal')!;
     const files = [{path: 'must-read.md'}];
@@ -931,10 +942,13 @@ test('v2 admission retry preserves the full dispatch and survives a status comma
       sessionID: 's-retry-payload',
       prompt: {text: 'status'},
     });
-    await waitFor(
-      () => promptCalls.length === 2,
-      'the original dispatch to be retried',
-    );
+    expect(promptCalls).toHaveLength(1);
+    expect(scheduled.delays.filter(delay => (delay ?? 0) >= 5000)).toEqual([
+      5000,
+    ]);
+    scheduled.fire();
+    await retried.promise;
+    expect(promptCalls).toHaveLength(2);
     expect(promptCalls[1]?.files).toEqual(files);
     expect(promptCalls[1]?.agents).toEqual(agents);
     expect(promptCalls[1]?.skills).toEqual(skills);
@@ -944,10 +958,13 @@ test('v2 admission retry preserves the full dispatch and survives a status comma
     expect(harness.syntheticCalls).toHaveLength(0);
     expect(harness.commandOutputs).toHaveLength(1);
   } finally {
-    globalThis.setTimeout = realSetTimeout;
-    harness.closeEvents();
-    await dispose();
-    rmSync(root, {recursive: true, force: true});
+    try {
+      harness.closeEvents();
+      await dispose();
+    } finally {
+      scheduled.restore();
+      rmSync(root, {recursive: true, force: true});
+    }
   }
 });
 
@@ -1112,7 +1129,7 @@ test('v2 native read-only command output uses the passive receipt channel', asyn
   }
 });
 
-test('v2 repeated blocked idles with the same job key preserve the escalation clock', async () => {
+test('v2 repeated blocked idles preserve a job clock and full turnover starts a new clock', async () => {
   const root = mkdtempSync(join(tmpdir(), 'fixate-v2-defer-clock-'));
   const ws = join(root, 'ws');
   mkdirSync(ws, {recursive: true});
@@ -1121,6 +1138,14 @@ test('v2 repeated blocked idles with the same job key preserve the escalation cl
     options: {idlePoller: false},
   });
   const dispose = await setup(harness.ctx);
+  const realNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  const read = async () => {
+    const store = createTuiStateStore();
+    await hydrateStoreFromDisk(store, ws);
+    return store.getFocused('s-defer')!;
+  };
   try {
     const goalCmd = harness.registeredByAdd.get('goal')!;
     await goalCmd.execute!({
@@ -1131,30 +1156,37 @@ test('v2 repeated blocked idles with the same job key preserve the escalation cl
     const job = [
       {kind: 'subagent', sessionID: 's-defer', childSessionID: 'c1'},
     ];
-    const firstAt = Date.now();
     await idleHook!({sessionID: 's-defer', background: job});
-    // Re-report the same stuck job shortly afterwards: the deferral must keep
-    // the original `since`, not reset the 15-minute escalation clock.
+    now += MAX_BACKGROUND_WAIT_MS - 1;
     await idleHook!({sessionID: 's-defer', background: job});
-    // A different job set starts a fresh clock (no overlap).
+    expect((await read()).status).toBe('active');
+    now += 1;
+    await idleHook!({sessionID: 's-defer', background: job});
+    expect((await read()).stopReason).toBe('background completion unreported');
+    await idleHook!({sessionID: 's-defer', background: []});
+    expect((await read()).status).toBe('active');
+
+    now += 1;
+    await idleHook!({sessionID: 's-defer', background: job});
+    now += MAX_BACKGROUND_WAIT_MS - 1;
     const otherJob = [
       {kind: 'image', sessionID: 's-defer', childSessionID: 'img-9'},
     ];
     await idleHook!({sessionID: 's-defer', background: otherJob});
-    // An empty-background idle is the authoritative clear: it must drive the
-    // goal (synthesize the idle event) and release the deferral.
+    now += 1;
+    await idleHook!({sessionID: 's-defer', background: otherJob});
+    expect((await read()).status).toBe('active');
+    now += MAX_BACKGROUND_WAIT_MS - 1;
+    await idleHook!({sessionID: 's-defer', background: otherJob});
+    expect((await read()).stopReason).toBe('background completion unreported');
     const syntheticsBefore = harness.syntheticCalls.length;
     await idleHook!({sessionID: 's-defer', background: []});
-    const store = createTuiStateStore();
-    await hydrateStoreFromDisk(store, ws);
-    expect(store.getFocused('s-defer')?.status).toBe('active');
-    // The empty idle routes through the v1 event hook; any extra synthetic
-    // call is the initial goal-set kickoff, not a new dispatch.
+    expect((await read()).status).toBe('active');
     expect(harness.syntheticCalls.length).toBeLessThanOrEqual(
       syntheticsBefore + 1,
     );
-    expect(firstAt).toBeLessThanOrEqual(Date.now());
   } finally {
+    Date.now = realNow;
     harness.closeEvents();
     await dispose();
     rmSync(root, {recursive: true, force: true});
@@ -1164,7 +1196,6 @@ test('v2 repeated blocked idles with the same job key preserve the escalation cl
 test('v2 experimental.idle escalates after MAX_BACKGROUND_WAIT_MS even when idlePoller is false', async () => {
   const realNow = Date.now;
   let now = 1_000_000;
-  Date.now = () => now;
   const root = mkdtempSync(join(tmpdir(), 'fixate-v2-defer-no-poller-'));
   const ws = join(root, 'ws');
   mkdirSync(ws, {recursive: true});
@@ -1174,6 +1205,7 @@ test('v2 experimental.idle escalates after MAX_BACKGROUND_WAIT_MS even when idle
   });
   const dispose = await setup(harness.ctx);
   try {
+    Date.now = () => now;
     const goalCmd = harness.registeredByAdd.get('goal')!;
     await goalCmd.execute!({
       sessionID: 's-escalate',
@@ -1184,7 +1216,7 @@ test('v2 experimental.idle escalates after MAX_BACKGROUND_WAIT_MS even when idle
       {kind: 'subagent', sessionID: 's-escalate', childSessionID: 'c1'},
     ];
     await idleHook!({sessionID: 's-escalate', background: job});
-    now += 15 * 60 * 1000 + 1;
+    now += MAX_BACKGROUND_WAIT_MS;
     await idleHook!({sessionID: 's-escalate', background: job});
     const store = createTuiStateStore();
     await hydrateStoreFromDisk(store, ws);
@@ -1193,8 +1225,11 @@ test('v2 experimental.idle escalates after MAX_BACKGROUND_WAIT_MS even when idle
       'background completion unreported',
     );
     expect(
-      harness.commandOutputs.some(o =>
-        o.text.includes('did not report completion within the wait bound'),
+      harness.commandOutputs.some(
+        o =>
+          o.text.includes(
+            'Background job completion was not reported within 15 minutes',
+          ) && o.text.includes('automatic continuation was paused'),
       ),
     ).toBe(true);
   } finally {
@@ -1204,3 +1239,242 @@ test('v2 experimental.idle escalates after MAX_BACKGROUND_WAIT_MS even when idle
     rmSync(root, {recursive: true, force: true});
   }
 });
+
+test('v2 primary work resumes a background wait without dispatching another prompt', async () => {
+  const realNow = Date.now;
+  let now = 1_000_000;
+  const root = mkdtempSync(join(tmpdir(), 'fixate-v2-primary-work-'));
+  const ws = join(root, 'ws');
+  mkdirSync(ws, {recursive: true});
+  const harness = createV2CommandTestCtx({
+    directory: ws,
+    options: {idlePoller: false},
+  });
+  const dispose = await setup(harness.ctx);
+  Date.now = () => now;
+  const sid = 's-primary-work';
+  const read = async () => {
+    const store = createTuiStateStore();
+    await hydrateStoreFromDisk(store, ws);
+    return store.getFocused(sid)!;
+  };
+  try {
+    const command = harness.registeredByAdd.get('goal')!.execute!;
+    await command({
+      sessionID: sid,
+      prompt: {text: 'Continue the existing host work'},
+    });
+    const idle = harness.hooksByName.get('experimental.idle')!;
+    const background = [
+      {kind: 'subagent', sessionID: sid, childSessionID: 'c1'},
+    ];
+    await idle({sessionID: sid, background});
+    now += MAX_BACKGROUND_WAIT_MS;
+    await idle({sessionID: sid, background});
+    expect((await read()).stopReason).toBe('background completion unreported');
+    const promptsBefore = harness.promptCalls.length;
+    const syntheticsBefore = harness.syntheticCalls.length;
+    const input = () => ({
+      sessionID: sid,
+      agent: 'goal',
+      model: 'test-model',
+      messages: [
+        {role: 'user', content: 'work'},
+        {role: 'assistant', content: 'working'},
+      ],
+      system: [{type: 'text', text: 'native system'}],
+      tools: {},
+    });
+    await harness.hooksByName.get('generate')!(input());
+    expect((await read()).stopReason).toBe('background completion unreported');
+    await harness.hooksByName.get('title')!(input());
+    expect((await read()).stopReason).toBe('background completion unreported');
+    await harness.hooksByName.get('compaction')!(input());
+    expect((await read()).stopReason).toBe('background completion unreported');
+    await harness.hooksByName.get('context')!(input());
+    expect((await read()).status).toBe('active');
+    expect((await read()).stopReason).toBe('');
+    expect(harness.promptCalls).toHaveLength(promptsBefore);
+    expect(harness.syntheticCalls).toHaveLength(syntheticsBefore);
+    await command({sessionID: sid, prompt: {text: 'pause'}});
+    await harness.hooksByName.get('context')!(input());
+    expect((await read()).status).toBe('paused');
+    expect((await read()).stopReason).toBe('paused');
+    expect(harness.promptCalls).toHaveLength(promptsBefore);
+    expect(harness.syntheticCalls).toHaveLength(syntheticsBefore);
+  } finally {
+    Date.now = realNow;
+    harness.closeEvents();
+    await dispose();
+    rmSync(root, {recursive: true, force: true});
+  }
+});
+
+test('a background re-arm WAL failure cannot fail an existing native primary request', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'fixate-v2-primary-wal-fault-'));
+  const ws = join(root, 'ws');
+  mkdirSync(ws, {recursive: true});
+  const harness = createV2CommandTestCtx({
+    directory: ws,
+    options: {idlePoller: false},
+  });
+  const dispose = await setup(harness.ctx);
+  const realNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  const sid = 's-primary-wal-fault';
+  const {ledgerPath} = sessionStatePaths(join(ws, '.opencode', 'goals'), sid);
+  const errors = spyOn(console, 'error').mockImplementation(() => {});
+  let damaged = false;
+  try {
+    await harness.registeredByAdd.get('goal')!.execute!({
+      sessionID: sid,
+      prompt: {text: 'Continue the requested work'},
+    });
+    const idle = harness.hooksByName.get('experimental.idle')!;
+    const background = [
+      {kind: 'subagent', sessionID: sid, childSessionID: 'c1'},
+    ];
+    await idle({sessionID: sid, background});
+    now += MAX_BACKGROUND_WAIT_MS;
+    await idle({sessionID: sid, background});
+    renameSync(ledgerPath, `${ledgerPath}.saved`);
+    mkdirSync(ledgerPath);
+    damaged = true;
+    const input = {
+      sessionID: sid,
+      agent: 'goal',
+      messages: [{role: 'user', content: 'Continue the requested work'}],
+      system: [{type: 'text', text: 'native system'}],
+    };
+    await expect(
+      harness.hooksByName.get('context')!(input),
+    ).resolves.toBeUndefined();
+    expect(JSON.stringify(input.system)).toContain(
+      'Continue the requested work',
+    );
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(errors.mock.calls[0]?.[0]).toContain(
+      'Failed to resume background-paused goals',
+    );
+  } finally {
+    Date.now = realNow;
+    if (damaged) {
+      rmSync(ledgerPath, {recursive: true});
+      renameSync(`${ledgerPath}.saved`, ledgerPath);
+    }
+    harness.closeEvents();
+    await dispose();
+    errors.mockRestore();
+    rmSync(root, {recursive: true, force: true});
+  }
+});
+
+for (const phase of ['busy', 'before submission', 'first input']) {
+  test(`retained kickoff waits for the host and keeps the original file at ${phase}`, async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'fixate-retained-activity-'));
+    const sid = 's-retained-activity';
+    const harness = createV2CommandTestCtx({
+      directory: ws,
+      options: {kickoffDelayMs: 4591, idlePoller: false},
+    });
+    const files = [{path: 'requirements.md'}];
+    const calls: Record<string, unknown>[] = [];
+    let blocked = phase === 'busy',
+      competing = phase === 'before submission';
+    const waiting = deferred<void>();
+    let waits = 0;
+    harness.ctx.session.wait = async () => {
+      waits++;
+      if (blocked) await waiting.promise;
+    };
+    const get = harness.ctx.session.get;
+    harness.ctx.session.get = async input => ({
+      ...((await get(input)) as object),
+      time:
+        phase === 'first input'
+          ? {created: 1, updated: 1}
+          : {created: 1, busy: 3, idle: blocked ? 2 : 4},
+    });
+    const primary = () =>
+      harness.hooksByName.get('context')!({
+        sessionID: sid,
+        agent: 'goal',
+        model: 'test-model',
+        messages: [{role: 'user', content: 'work'}],
+        system: [],
+        tools: {},
+      });
+    harness.ctx.session.context = async () => {
+      if (calls.length && competing) {
+        competing = false;
+        blocked = true;
+        await primary();
+      }
+      return [];
+    };
+    harness.ctx.session.prompt = async input => {
+      calls.push(input);
+      if (calls.length === 1) throw new Error('admission rejected');
+      // Host activity after transport starts may be this very input.
+      await primary();
+      return {id: input.id, type: 'user'};
+    };
+    const dispose = await setup(harness.ctx);
+    const scheduled = captureTimeout(4591);
+    const tick = async () => {
+      scheduled.fire();
+      await waitFor(
+        () => calls.length > 1 || scheduled.pendingCount > 0,
+        'host submission or deferred kickoff',
+      );
+    };
+    try {
+      await expect(
+        harness.registeredByAdd.get('goal')!.execute!({
+          sessionID: sid,
+          prompt: {text: 'Use the attached requirements', files},
+          delivery: 'steer',
+        }),
+      ).rejects.toThrow(/admission rejected/i);
+      if (blocked) await primary();
+      if (phase !== 'first input') {
+        for (
+          let i = 0;
+          i < 3 && calls.length === 1 && (!blocked || !waits);
+          i++
+        )
+          await tick();
+        expect(calls).toHaveLength(1);
+        expect(waits).toBeGreaterThan(0);
+        expect(blocked).toBe(true);
+        // A drained coordinator alone cannot overrule a newer busy projection.
+        waiting.resolve();
+        await tick();
+        expect(calls).toHaveLength(1);
+        blocked = false;
+      }
+      for (let i = 0; i < 3 && calls.length === 1; i++) await tick();
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({files, delivery: 'steer'});
+      await waitFor(async () => {
+        const {statePath} = sessionStatePaths(
+          join(ws, '.opencode', 'goals'),
+          sid,
+        );
+        const {goals} = await Bun.file(statePath).json();
+        return (
+          goals[0]?.status === 'active' &&
+          goals[0].kickoffAdmissionPending === false &&
+          !scheduled.pendingCount
+        );
+      }, 'successful retained admission');
+    } finally {
+      waiting.resolve();
+      harness.closeEvents();
+      await dispose();
+      scheduled.restore();
+      rmSync(ws, {recursive: true, force: true});
+    }
+  });
+}

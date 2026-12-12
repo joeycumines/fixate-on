@@ -8,6 +8,8 @@
  * - State file snapshot writing (`writeStateFile`)
  */
 
+import type {Hash} from 'node:crypto';
+import {carriesRecoveryIntent, savedIntentRevision} from './goal-types.ts';
 import {type GoalState, TERMINAL_STATUSES} from './state-machine.ts';
 import {
   MAX_STATE_FILE_BYTES,
@@ -21,7 +23,11 @@ import {
   rename as fsRename,
   unlink as fsUnlink,
 } from 'node:fs/promises';
-import {toNonNegativeInteger} from './accounting.ts';
+import {
+  chargedTokens,
+  contextTokens,
+  toNonNegativeInteger,
+} from './accounting.ts';
 import {SESSION_ID_PATTERN} from './session-paths.ts';
 import {
   capString,
@@ -34,6 +40,7 @@ import {
   parseWalEntry,
   type PersistedState,
   readBoundedText,
+  removedGoalResult,
   safeFileExists,
   type SerializedPendingIntent,
   serializeGoal,
@@ -172,6 +179,7 @@ export async function rotateLedgerIfNeeded(
  */
 async function readWalGeneration(
   ledgerPath: string,
+  version?: Hash,
 ): Promise<{entries: WalEntry[]; truncated: boolean}> {
   if (!(await safeFileExists(ledgerPath)))
     return {entries: [], truncated: false};
@@ -179,7 +187,7 @@ async function readWalGeneration(
   let truncated = false;
   try {
     // If the file exceeds the read ceiling, bounded reading returns the prefix and flags truncation.
-    ({text, truncated} = await readBoundedText(ledgerPath));
+    ({text, truncated} = await readBoundedText(ledgerPath, version));
   } catch {
     // Non-regular file (e.g. symlink) or unreadable — treat as no ledger.
     return {entries: [], truncated: false};
@@ -204,14 +212,18 @@ async function readWalGeneration(
 async function readWalWindow(
   ledgerPath: string,
   retentionFiles: number,
+  version?: Hash,
 ): Promise<{entries: WalEntry[]; truncated: boolean}> {
-  const first = await readWalGeneration(ledgerPath);
+  const first = await readWalGeneration(ledgerPath, version);
   // Bound generations read to prevent unbounded disk lookups.
   const generations = Math.max(0, Math.min(Math.floor(retentionFiles), 100));
   const entries = first.entries;
   let truncated = first.truncated;
   for (let generation = 1; generation <= generations; generation++) {
-    const rotated = await readWalGeneration(`${ledgerPath}.${generation}`);
+    const rotated = await readWalGeneration(
+      `${ledgerPath}.${generation}`,
+      version,
+    );
     // Continue through missing generations to recover from interrupted rotations.
     entries.push(...rotated.entries);
     if (rotated.truncated) truncated = true;
@@ -230,6 +242,8 @@ export async function readWalEntries(
  * Recovered session state yielded from snapshot and WAL replay.
  */
 export interface RecoveredState {
+  /** Unremoved records in execution order, for startup settlement only. */
+  settlementOrder?: GoalState[];
   goals: GoalState[];
   results: GoalResult[];
   sessionOrdered: string[];
@@ -270,6 +284,7 @@ export async function recoverState(
   statePath: string,
   ledgerPath: string,
   retentionFiles = 3,
+  sourceVersion?: Hash,
 ): Promise<RecoveredState> {
   const exists = await safeFileExists(statePath);
   let snapshot: PersistedState = {
@@ -286,7 +301,7 @@ export async function recoverState(
   let snapshotReadable = false;
   if (exists) {
     try {
-      const {text, truncated} = await readBoundedText(statePath);
+      const {text, truncated} = await readBoundedText(statePath, sourceVersion);
       if (truncated) {
         snapshotOverCeiling = true;
         throw new Error(
@@ -394,13 +409,13 @@ export async function recoverState(
     }
   }
 
-  const wal = await readWalWindow(ledgerPath, retentionFiles);
+  const wal = await readWalWindow(ledgerPath, retentionFiles, sourceVersion);
   const walEntries = wal.entries;
 
   // Keep snapshot high-water marks separate from the live map. Terminal goals
   // are omitted from the active set, but their revisions must still fence off
   // older retained WAL entries during replay.
-  const goalsById = new Map<string, GoalState>();
+  let goalsById = new Map<string, GoalState>();
   const snapshotHighWater = new Map<
     string,
     {revision: number; terminal: boolean}
@@ -411,16 +426,54 @@ export async function recoverState(
     const goal = deserializeGoal(serialized);
     const terminal = TERMINAL_STATUSES.has(goal.status);
     snapshotHighWater.set(goal.goalId, {revision: goal.revision, terminal});
-    if (terminal || invalidatedGoalIds.has(goal.goalId)) continue;
+    if (invalidatedGoalIds.has(goal.goalId)) continue;
     goalsById.set(goal.goalId, goal);
   }
 
+  // Bind each claim to its checkpoint before replay. A newer WAL entry may
+  // be a user edit at the very revision forecast for the next idle.
+  const intents = new Map<string, SerializedPendingIntent>();
+  for (const intent of snapshot.pendingIntents ?? []) {
+    const goal = goalsById.get(intent.goalId);
+    if (
+      goal &&
+      goal.sessionID === intent.sessionID &&
+      goal.runId === intent.runId &&
+      savedIntentRevision(goal) === intent.revision
+    )
+      intents.set(goal.goalId, {...intent, revision: goal.revision});
+  }
+
+  const groups = new Map<string, Set<string>>();
+  const rolledBack = new Set<string>();
+  const sessionOrdered = new Set(snapshot.sessionOrdered);
   const committedGoalIds = new Set<string>();
   const proposedCreateGoalIds = new Set<string>();
   for (const entry of walEntries) {
     const goalId = entry.transition.goalId;
-    if (entry.phase === 'committed') committedGoalIds.add(goalId);
-    else if (
+    if (entry.phase === 'committed') {
+      committedGoalIds.add(goalId);
+      if (entry.removed && entry.transition.source === 'create_goal-rollback')
+        rolledBack.add(goalId);
+      const group = entry.transition.creation;
+      if (
+        group &&
+        entry.snapshot.goalId === goalId &&
+        (entry.removed || entry.transition.source === 'create_goal')
+      ) {
+        const members = groups.get(group.head) ?? new Set<string>();
+        members.add(goalId);
+        groups.set(group.head, members);
+        // An append can report failure after reaching disk. A checkpoint
+        // retaining the original and fencing the new head is also a rollback.
+        if (
+          entry.removed &&
+          goalsById.has(goalId) &&
+          invalidatedGoalIds.has(group.head)
+        )
+          rolledBack.add(group.head);
+      }
+    } else if (
       entry.phase === 'proposed' &&
       entry.transition.source === 'create_goal'
     ) {
@@ -433,11 +486,55 @@ export async function recoverState(
     if (!committedGoalIds.has(id)) goalsById.delete(id);
   }
 
-  const terminalGoalIds = new Set<string>();
+  const results = snapshot.results.map(deserializeResult);
+  const pendingArchives = new Map(
+    snapshot.settlementReceipts
+      ?.filter(
+        r => r.completedAt === undefined && r.targetStatus === 'complete',
+      )
+      .map(r => [r.goalId, r]),
+  );
+  const focused = new Map(
+    (snapshot.focusedGoalIds ?? []).map(({sessionID, goalId}) => [
+      sessionID,
+      goalId,
+    ]),
+  );
   const removedGoalIds = new Set<string>();
   for (const entry of walEntries) {
     if (entry.phase === 'committed') {
+      // A valid JSONL prefix must neither retire a prior card nor start an
+      // incomplete sequence. Rotation waits for the whole group to settle.
+      const group = entry.transition.creation;
+      if (group) {
+        const members = groups.get(group.head);
+        if (
+          members?.size !== group.size ||
+          !members.has(group.head) ||
+          rolledBack.has(group.head)
+        )
+          continue;
+      }
       if (entry.removed) {
+        // The removal is durable before its result reaches the snapshot.
+        // Repair only an interrupted completion, never an expired archive.
+        const id = entry.transition.goalId;
+        const pending = pendingArchives.get(id);
+        if (
+          pending &&
+          !invalidatedGoalIds.has(id) &&
+          entry.snapshot.status === 'complete' &&
+          entry.snapshot.goalId === id &&
+          entry.snapshot.sessionID === pending.sessionID &&
+          entry.snapshot.revision === pending.revision &&
+          !results.some(
+            result =>
+              result.goalId === id && result.sessionID === pending.sessionID,
+          )
+        )
+          results.push(removedGoalResult(deserializeGoal(entry.snapshot)));
+        if (group && goalsById.has(id) && !results.some(r => r.goalId === id))
+          results.push(removedGoalResult(deserializeGoal(entry.snapshot)));
         removedGoalIds.add(entry.transition.goalId);
         invalidatedGoalIds.add(entry.transition.goalId);
         continue;
@@ -451,59 +548,127 @@ export async function recoverState(
       if (highWater && goal.revision < highWater.revision) continue;
       if (current && goal.revision < current.revision) continue;
 
-      // For entries at equal revisions (e.g. skipRevision transitions), chronological
-      // sequence order determines the winning state.
+      // Usage and other snapshot-only updates do not invalidate decisions.
+      // Keep them ahead of older commits, including across ledger rotation.
+      // For records predating tracking revisions, spend is monotone within a
+      // revision. Otherwise ties follow ledger order (e.g. a later receipt).
+      if (current && current.revision === goal.revision) {
+        const saved = current.trackingRevision ?? 0;
+        const incoming = goal.trackingRevision ?? 0;
+        if (incoming < saved) continue;
+        if (
+          !incoming &&
+          !saved &&
+          (contextTokens(goal) < contextTokens(current) ||
+            chargedTokens(goal.usage) < chargedTokens(current.usage) ||
+            goal.usage.cost < current.usage.cost)
+        )
+          continue;
+      }
       if (highWater?.terminal) continue;
-      goalsById.set(goal.goalId, goal);
+      const intent = intents.get(goal.goalId);
+      if (intent && current && goal.revision > current.revision) {
+        if (
+          goal.revision === current.revision + 1 &&
+          goal.runId === intent.runId &&
+          carriesRecoveryIntent(
+            entry.transition.source,
+            current.stopReason,
+            goal,
+          )
+        )
+          intent.revision = goal.revision;
+        else intents.delete(goal.goalId);
+      }
+
+      // A promotion moves focus as part of the status commit. Replay a
+      // selection only when newer than the checkpoint so an older create
+      // or promotion cannot undo a later user choice.
+      const newer =
+        !current ||
+        goal.revision > current.revision ||
+        (goal.trackingRevision ?? 0) > (current.trackingRevision ?? 0);
+      if (
+        (newer &&
+          (entry.transition.source === 'focus_goal' ||
+            entry.transition.source === 'sequence-promote')) ||
+        (!current &&
+          entry.transition.source === 'create_goal' &&
+          (goal.stopReason !== 'queued' || goal.sequenceStepId))
+      )
+        focused.set(goal.sessionID, goal.goalId);
+      if (!current && group && group.head === goal.goalId) {
+        if (group.ordered) sessionOrdered.add(goal.sessionID);
+        else sessionOrdered.delete(goal.sessionID);
+      }
+      const {beforeGoalId} = entry.transition;
+      if (
+        !current &&
+        entry.transition.source === 'create_goal' &&
+        beforeGoalId &&
+        goalsById.get(beforeGoalId)?.sessionID === goal.sessionID
+      ) {
+        // A stale snapshot may contain only the queued successors. Replay
+        // the insertion once. Later updates keep their existing Map order.
+        const ordered = [...goalsById];
+        ordered.splice(
+          ordered.findIndex(([id]) => id === beforeGoalId),
+          0,
+          [goal.goalId, goal],
+        );
+        goalsById = new Map(ordered);
+      } else {
+        goalsById.set(goal.goalId, goal);
+      }
       snapshotHighWater.set(goal.goalId, {
         revision: goal.revision,
         terminal: TERMINAL_STATUSES.has(goal.status),
       });
-      if (TERMINAL_STATUSES.has(entry.snapshot.status)) {
-        terminalGoalIds.add(goal.goalId);
-      }
     }
     // Discard uncommitted 'proposed' and 'aborted' entries.
   }
 
-  for (const id of terminalGoalIds) {
-    goalsById.delete(id);
-  }
-  for (const id of removedGoalIds) {
-    goalsById.delete(id);
+  for (const id of removedGoalIds) goalsById.delete(id);
+  const settlementOrder = [...goalsById.values()];
+  for (const goal of settlementOrder) {
+    if (TERMINAL_STATUSES.has(goal.status)) goalsById.delete(goal.goalId);
   }
 
-  const results = snapshot.results.map(deserializeResult);
+  // An ordered create can be in the ledger before focus reaches the
+  // snapshot. A queued step establishes ordering. A standalone --mode
+  // ordered goal does not. Preserve any surviving explicit focus.
+  for (const goal of goalsById.values()) {
+    if (goal.status === 'paused' && goal.stopReason === 'queued')
+      sessionOrdered.add(goal.sessionID);
+  }
 
-  // Pending intents are stored only in the snapshot. Filter to active goals and bounds,
-  // dropping terminal or invalidated references so archived goals never resurrect intents.
-  const rawPending = (snapshot.pendingIntents ?? []).slice(
-    0,
-    MAX_PERSISTED_ENTRIES,
-  );
   const pendingIntents: SerializedPendingIntent[] = [];
-  for (const raw of rawPending) {
-    const p = normalizePendingIntent(raw);
-    if (!p) continue;
-    if (invalidatedGoalIds.has(p.goalId)) continue;
-    const liveGoal = goalsById.get(p.goalId);
-    const highWater = snapshotHighWater.get(p.goalId);
-    if (highWater?.terminal) continue;
-    if (liveGoal && TERMINAL_STATUSES.has(liveGoal.status)) continue;
-    pendingIntents.push(p);
+  for (const intent of intents.values()) {
+    const goal = goalsById.get(intent.goalId);
+    if (
+      goal &&
+      goal.revision === intent.revision &&
+      goal.sessionID === intent.sessionID &&
+      goal.runId === intent.runId
+    )
+      pendingIntents.push({...intent, revision: savedIntentRevision(goal)});
   }
 
   return {
     goals: [...goalsById.values()],
+    settlementOrder,
     results,
-    sessionOrdered: snapshot.sessionOrdered,
+    sessionOrdered: [...sessionOrdered],
     invalidatedGoalIds: [...invalidatedGoalIds],
     pendingIntents,
     unconfirmedKickoffInputs: snapshot.unconfirmedKickoffInputs ?? [],
     kickoffInputHistoryKnown:
       snapshotReadable && snapshot.kickoffInputHistoryKnown !== false,
     settlementReceipts: snapshot.settlementReceipts ?? [],
-    focusedGoalIds: snapshot.focusedGoalIds ?? [],
+    focusedGoalIds: Array.from(focused, ([sessionID, goalId]) => ({
+      sessionID,
+      goalId,
+    })),
     snapshotOverCeiling,
     snapshotReadable,
     snapshotUnreadable:
@@ -586,8 +751,13 @@ export function nextWalSeq(ledgerPath: string): number {
 export async function initWalSeqFromLedger(
   ledgerPath: string,
   retentionFiles = 3,
+  sourceVersion?: Hash,
 ): Promise<boolean> {
-  const {entries, truncated} = await readWalWindow(ledgerPath, retentionFiles);
+  const {entries, truncated} = await readWalWindow(
+    ledgerPath,
+    retentionFiles,
+    sourceVersion,
+  );
   if (truncated) return true;
   if (entries.length === 0) return false;
 

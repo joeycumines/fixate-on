@@ -177,6 +177,15 @@ describe('Invariant harness: core invariants and the product prompt surface', ()
       persist: async () => true,
     };
 
+    // An unavailable attestation also occurs during an active retry. Only
+    // settlement at the fault bound authorizes a completion message.
+    const retry = await handleCommand('status', session);
+    expect(retry).toContain('no attestation could be obtained');
+    expect(retry).not.toContain('Done');
+    await machine.transition('complete', {
+      source: 'update_goal',
+      stopReason: 'completed (no attestation could be obtained)',
+    });
     const statusOutput = await handleCommand('status', session);
     expect(statusOutput).not.toContain('Verified Complete');
     // F8a: the default surface carries the PLAIN sentence; the raw enum is

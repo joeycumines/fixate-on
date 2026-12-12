@@ -9,15 +9,38 @@ import {createGoalState} from '../src/state-machine.ts';
 import {createV2ClientShim} from '../src/plugin-v2.ts';
 import {createOpencodeClient} from '@opencode-ai/sdk/client';
 import {verifierSessionID, verifierSessionInfo} from './verifier-fixtures.ts';
+import {captureTimeout} from './controlled-timeout.ts';
+import {deferred} from './wait-for.ts';
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return {promise, resolve, reject};
+// A host operation can cross its monotonic deadline synchronously, before
+// the timer gets a turn. Test that separately from an actual timer firing.
+function controlDeadline(timeoutMs: number) {
+  const base = 1000;
+  const clock = spyOn(performance, 'now').mockReturnValue(base);
+  const timer = captureTimeout(timeoutMs);
+  const advance = (elapsed = timeoutMs) =>
+    clock.mockReturnValue(base + elapsed);
+  return {
+    timer,
+    advance,
+    async expireAt(entered: Promise<void>, running: Promise<unknown>) {
+      await Promise.race([
+        entered,
+        running.then(() => {
+          throw new Error(
+            'Operation finished before the expected timeout point',
+          );
+        }),
+      ]);
+      expect(timer.delays).toEqual([timeoutMs]);
+      advance();
+      timer.fire();
+    },
+    restore() {
+      clock.mockRestore();
+      timer.restore();
+    },
+  };
 }
 
 const goal = createGoalState('cleanup-parent', 'Finish the task', {
@@ -391,177 +414,72 @@ describe('verifier child cleanup is part of the outcome', () => {
 });
 
 describe('timeout and cleanup ownership', () => {
-  test('timeoutMs 0 disables the deadline: a slow prompt resolves normally and is never aborted', async () => {
-    const {client, calls} = host();
-    const promptEntered = deferred<unknown>();
-    client.session.prompt = async () => {
-      calls.prompt++;
-      // Far beyond any old default deadline; with timeoutMs 0 this must NOT
-      // fault or abort the child.
-      promptEntered.resolve(undefined);
-      await new Promise<unknown>(resolve => {
-        resolvePrompt = resolve;
+  for (const factory of ['verifier', 'judge'] as const) {
+    for (const timeoutMs of [0, undefined] as const) {
+      test(`${factory} with ${timeoutMs === 0 ? 'disabled' : 'default'} timeout cleans up a slow prompt`, async () => {
+        expect(DEFAULT_CHILD_SESSION_TIMEOUT_MS).toBe(1_800_000);
+        const {client, calls} = host();
+        const entered = deferred<void>();
+        const release = deferred<void>();
+        client.session.prompt = async () => {
+          calls.prompt++;
+          entered.resolve();
+          await release.promise;
+          return factory === 'verifier'
+            ? reply
+            : {parts: [{type: 'text', text: '[judge:approved]'}]};
+        };
+        const deadline = controlDeadline(DEFAULT_CHILD_SESSION_TIMEOUT_MS);
+        try {
+          const options = timeoutMs === undefined ? undefined : {timeoutMs};
+          const running =
+            factory === 'verifier'
+              ? createChildSessionVerifier(
+                  client,
+                  options,
+                )(input).then(v => v.state === 'COMPLETE')
+              : createChildSessionJudge(
+                  client,
+                  options,
+                )({goal, sessionID: goal.sessionID, latestText: 'Done'}).then(
+                  v => v.approved,
+                );
+          await entered.promise;
+          expect(calls.prompt).toBe(1);
+          const expected = timeoutMs === 0 ? [] : [1_800_000];
+          expect(deadline.timer.delays).toEqual(expected);
+          expect(deadline.timer.pendingCount).toBe(expected.length);
+          deadline.advance(timeoutMs === 0 ? Number.MAX_SAFE_INTEGER : 125_000);
+          release.resolve();
+          expect(await running).toBe(true);
+          expect(deadline.timer.delays).toEqual(expected);
+          expect(deadline.timer.pendingCount).toBe(0);
+          expect(calls.abort).toBe(0);
+          expect(calls.delete).toBe(1);
+        } finally {
+          release.resolve();
+          deadline.restore();
+        }
       });
-      return reply;
-    };
-    let resolvePrompt: ((value: unknown) => void) | undefined;
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout');
-    const running = createChildSessionVerifier(client, {timeoutMs: 0})(input);
-    // Wait for the prompt to actually be entered (no fixed sleep): the latch
-    // proves the run reached the host call before we release it.
-    await promptEntered.promise;
-    expect(calls.prompt).toBe(1);
-    // timeoutMs 0 arms zero deadline timers, so even a huge monotonic jump
-    // cannot trip checkActive.
-    const nowSpy = spyOn(performance, 'now').mockReturnValue(
-      Number.MAX_SAFE_INTEGER,
-    );
-    try {
-      resolvePrompt?.(reply);
-      const verdict = await running;
-      expect(verdict.state).toBe('COMPLETE');
-    } finally {
-      nowSpy.mockRestore();
-      setTimeoutSpy.mockRestore();
     }
-    expect(setTimeoutSpy).not.toHaveBeenCalled();
-    expect(calls.abort).toBe(0);
-    expect(calls.delete).toBe(1);
-  });
+  }
 
-  test('timeoutMs 0 disables the deadline for the legacy judge too', async () => {
+  test('the default deadline faults a prompt crossing 1_800_000 ms before the timer runs', async () => {
     const {client, calls} = host();
-    const promptEntered = deferred<unknown>();
-    let resolvePrompt: ((value: unknown) => void) | undefined;
+    const deadline = controlDeadline(DEFAULT_CHILD_SESSION_TIMEOUT_MS);
     client.session.prompt = async () => {
-      calls.prompt++;
-      promptEntered.resolve(undefined);
-      await new Promise<unknown>(resolve => {
-        resolvePrompt = resolve;
-      });
-      return {parts: [{type: 'text', text: '[judge:approved]'}]};
-    };
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout');
-    const running = createChildSessionJudge(client, {timeoutMs: 0})({
-      goal,
-      sessionID: goal.sessionID,
-      latestText: 'Done',
-    });
-    await promptEntered.promise;
-    expect(calls.prompt).toBe(1);
-    const nowSpy = spyOn(performance, 'now').mockReturnValue(
-      Number.MAX_SAFE_INTEGER,
-    );
-    try {
-      resolvePrompt?.({});
-      const verdict = await running;
-      expect(verdict.approved).toBe(true);
-    } finally {
-      nowSpy.mockRestore();
-      setTimeoutSpy.mockRestore();
-    }
-    expect(setTimeoutSpy).not.toHaveBeenCalled();
-    expect(calls.abort).toBe(0);
-    expect(calls.delete).toBe(1);
-  });
-
-  test('default timeout arms exactly one timer at 1_800_000 ms and survives a monotonic jump short of it', async () => {
-    expect(DEFAULT_CHILD_SESSION_TIMEOUT_MS).toBe(1_800_000);
-    const {client, calls} = host();
-    const promptEntered = deferred<unknown>();
-    let resolvePrompt: ((value: unknown) => void) | undefined;
-    client.session.prompt = async () => {
-      calls.prompt++;
-      promptEntered.resolve(undefined);
-      await new Promise<unknown>(resolve => {
-        resolvePrompt = resolve;
-      });
+      deadline.advance(1_800_001);
       return reply;
     };
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout');
-    const baseNow = performance.now();
-    const nowSpy = spyOn(performance, 'now').mockReturnValue(baseNow);
-    const running = createChildSessionVerifier(client)(input);
-    await promptEntered.promise;
-    // The default (no timeoutMs option) arms one deadline timer at 30 minutes.
-    const armed = setTimeoutSpy.mock.calls
-      .map(call => call[1])
-      .filter((delay): delay is number => typeof delay === 'number');
-    expect(armed).toContain(1_800_000);
-    // A +125s monotonic jump is still short of the deadline: the run must not
-    // fault. (The old 120s default would have aborted here.)
-    nowSpy.mockReturnValue(baseNow + 125_000);
-    resolvePrompt?.(reply);
-    const verdict = await running;
-    nowSpy.mockRestore();
-    setTimeoutSpy.mockRestore();
-    expect(verdict.state).toBe('COMPLETE');
-    expect(calls.abort).toBe(0);
-    expect(calls.delete).toBe(1);
-  });
-
-  test('the default deadline faults a prompt that crosses 1_800_000 ms of monotonic time', async () => {
-    const {client, calls} = host();
-    const promptEntered = deferred<unknown>();
-    let resolvePrompt: ((value: unknown) => void) | undefined;
-    client.session.prompt = async () => {
-      calls.prompt++;
-      promptEntered.resolve(undefined);
-      await new Promise<unknown>(resolve => {
-        resolvePrompt = resolve;
-      });
-      return reply;
-    };
-    const baseNow = performance.now();
-    const nowSpy = spyOn(performance, 'now').mockReturnValue(baseNow);
-    const realSetTimeout = globalThis.setTimeout;
     try {
-      const running = createChildSessionVerifier(client)(input);
-      await promptEntered.promise;
-      // Jump the clock past the deadline, then release the prompt so the run
-      // path's own checkActive observes the crossed deadline (the 30-minute
-      // timer callback cannot fire in test time).
-      nowSpy.mockReturnValue(baseNow + 1_800_001);
-      resolvePrompt?.(reply);
-      // The run rejects on its own; the 30-minute deadline timer is still
-      // pending, so unref it via a real short timer to let the process exit.
-      await expect(running).rejects.toThrow('timed out');
-      // The run path's own checkActive faults on the crossed deadline; the
-      // session.abort call belongs to the timer callback, which cannot fire in
-      // test time, so only the deletion is asserted here.
+      await expect(createChildSessionVerifier(client)(input)).rejects.toThrow(
+        'timed out',
+      );
+      expect(deadline.timer.pendingCount).toBe(0);
+      expect(calls.abort).toBe(0);
       expect(calls.delete).toBe(1);
     } finally {
-      nowSpy.mockRestore();
-      void realSetTimeout;
-    }
-  });
-
-  test('the default deadline is armed by the legacy judge factory too', async () => {
-    const {client} = host();
-    const promptEntered = deferred<unknown>();
-    client.session.prompt = async () => {
-      promptEntered.resolve(undefined);
-      await new Promise<unknown>(resolve => {
-        setTimeout(resolve, 50);
-      });
-      return {parts: [{type: 'text', text: '[judge:approved]'}]};
-    };
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout');
-    try {
-      const running = createChildSessionJudge(client)({
-        goal,
-        sessionID: goal.sessionID,
-        latestText: 'Done',
-      });
-      await promptEntered.promise;
-      const armed = setTimeoutSpy.mock.calls
-        .map(call => call[1])
-        .filter((delay): delay is number => typeof delay === 'number');
-      expect(armed).toContain(1_800_000);
-      const verdict = await running;
-      expect(verdict.approved).toBe(true);
-    } finally {
-      setTimeoutSpy.mockRestore();
+      deadline.restore();
     }
   });
 
@@ -613,72 +531,134 @@ describe('timeout and cleanup ownership', () => {
   for (const blockedOperation of ['prompt', 'delete'] as const) {
     test(`a synchronous ${blockedOperation} cannot escape the deadline before its timer runs`, async () => {
       const {client, calls} = host();
+      const deadline = controlDeadline(10);
       const original = client.session[blockedOperation];
       client.session[blockedOperation] = async () => {
-        // A host can block the event loop, then settle in microtasks before a
-        // queued deadline callback gets its turn. This exceeds the deadline
-        // deliberately; the result must still be a fault after cleanup.
-        Bun.sleepSync(25);
+        deadline.advance();
         return original();
       };
-      await expect(
-        createChildSessionVerifier(client, {timeoutMs: 10})(input),
-      ).rejects.toThrow('timed out');
-      expect(calls.delete).toBe(1);
+      try {
+        await expect(
+          createChildSessionVerifier(client, {timeoutMs: 10})(input),
+        ).rejects.toThrow('timed out');
+        expect(calls.abort).toBe(0);
+        expect(calls.delete).toBe(1);
+      } finally {
+        deadline.restore();
+      }
     });
   }
 
   test('late creation with the wrong parent still deletes once and never reads or prompts', async () => {
     const created = deferred<unknown>();
+    const createEntered = deferred<void>();
     const deleted = deferred<void>();
     const {client, calls} = host();
-    client.session.create = () => created.promise;
+    client.session.create = () => {
+      calls.create++;
+      createEntered.resolve();
+      return created.promise;
+    };
     client.session.delete = async () => {
       calls.delete++;
       deleted.resolve();
     };
-    await expect(
-      createChildSessionVerifier(client, {timeoutMs: 5})(input),
-    ).rejects.toThrow('timed out');
-    created.resolve({...child, parentID: 'wrong-parent'});
-    await deleted.promise;
-    await nextTick();
-    expect(calls.delete).toBe(1);
-    // The one lookup is the parent policy read; the late child is cleaned by
-    // its retained ID, never by a get that could still be in flight.
-    expect(calls.get).toBe(1);
-    expect(calls.prompt).toBe(0);
+    const deadline = controlDeadline(5);
+    try {
+      const running = createChildSessionVerifier(client, {timeoutMs: 5})(input);
+      await deadline.expireAt(createEntered.promise, running);
+      expect(calls.create).toBe(1);
+      await expect(running).rejects.toThrow('timed out');
+      created.resolve({...child, parentID: 'wrong-parent'});
+      await deleted.promise;
+      await nextTick();
+      expect(calls.delete).toBe(1);
+      // Only the parent policy is read; the late child's retained ID owns
+      // cleanup even when its reported parent is wrong.
+      expect(calls.get).toBe(1);
+      expect(calls.prompt).toBe(0);
+      expect(calls.messages).toBe(0);
+    } finally {
+      created.resolve({...child, parentID: 'wrong-parent'});
+      deadline.restore();
+    }
+  });
+
+  test('a deadline crossed during the parent lookup creates and deletes no child', async () => {
+    const {client, calls} = host();
+    const get = client.session.get;
+    const deadline = controlDeadline(5);
+    client.session.get = async arg => {
+      const parent = await get(arg);
+      deadline.advance();
+      return parent;
+    };
+    try {
+      await expect(
+        createChildSessionVerifier(client, {timeoutMs: 5})(input),
+      ).rejects.toThrow('timed out');
+      expect(calls.get).toBe(1);
+      expect(calls.create).toBe(0);
+      expect(calls.delete).toBe(0);
+      expect(calls.prompt).toBe(0);
+      expect(calls.messages).toBe(0);
+    } finally {
+      deadline.restore();
+    }
   });
 
   test('timing out during get starts one delete and prevents a late prompt', async () => {
     const lookup = deferred<unknown>();
+    const lookupEntered = deferred<void>();
     const {client, calls} = host();
-    client.session.get = (arg: unknown) =>
-      verifierSessionID(arg) === goal.sessionID
-        ? Promise.resolve(verifierSessionInfo(arg, input.cwd))
-        : lookup.promise;
-    await expect(
-      createChildSessionVerifier(client, {timeoutMs: 5})(input),
-    ).rejects.toThrow('timed out');
-    lookup.resolve({...child, location: {directory: input.cwd}});
-    await nextTick();
-    expect(calls.abort).toBe(1);
-    expect(calls.delete).toBe(1);
-    expect(calls.prompt).toBe(0);
+    client.session.get = (arg: unknown) => {
+      if (verifierSessionID(arg) === goal.sessionID)
+        return Promise.resolve(verifierSessionInfo(arg, input.cwd));
+      lookupEntered.resolve();
+      return lookup.promise;
+    };
+    const deadline = controlDeadline(5);
+    const running = createChildSessionVerifier(client, {timeoutMs: 5})(input);
+    try {
+      await deadline.expireAt(lookupEntered.promise, running);
+      await expect(running).rejects.toThrow('timed out');
+      lookup.resolve({...child, location: {directory: input.cwd}});
+      await nextTick();
+      expect(calls.abort).toBe(1);
+      expect(calls.delete).toBe(1);
+      expect(calls.prompt).toBe(0);
+    } finally {
+      lookup.resolve({...child, location: {directory: input.cwd}});
+      await running.catch(() => {});
+      await nextTick();
+      deadline.restore();
+    }
   });
 
   test('timing out during prompt never reads fallback messages after deletion', async () => {
     const prompt = deferred<unknown>();
+    const promptEntered = deferred<void>();
     const {client, calls} = host();
-    client.session.prompt = () => prompt.promise;
-    await expect(
-      createChildSessionVerifier(client, {timeoutMs: 5})(input),
-    ).rejects.toThrow('timed out');
-    prompt.resolve({});
-    await nextTick();
-    expect(calls.abort).toBe(1);
-    expect(calls.delete).toBe(1);
-    expect(calls.messages).toBe(0);
+    client.session.prompt = () => {
+      promptEntered.resolve();
+      return prompt.promise;
+    };
+    const deadline = controlDeadline(5);
+    const running = createChildSessionVerifier(client, {timeoutMs: 5})(input);
+    try {
+      await deadline.expireAt(promptEntered.promise, running);
+      await expect(running).rejects.toThrow('timed out');
+      prompt.resolve({});
+      await nextTick();
+      expect(calls.abort).toBe(1);
+      expect(calls.delete).toBe(1);
+      expect(calls.messages).toBe(0);
+    } finally {
+      prompt.resolve({});
+      await running.catch(() => {});
+      await nextTick();
+      deadline.restore();
+    }
   });
 
   test('timing out during v2 prompt agent selection prevents a late host prompt', async () => {
@@ -714,97 +694,148 @@ describe('timeout and cleanup ownership', () => {
       } as never,
       {bySession: new Map()},
     );
+    const deadline = controlDeadline(20);
     const running = createChildSessionVerifier(shim, {timeoutMs: 20})(input);
-    const assertion = expect(running).rejects.toThrow('timed out');
-    await started.promise;
-    await assertion;
-    selection.resolve();
-    await nextTick();
-    expect(calls.prompt).toBe(0);
-    expect(calls.delete).toBe(1);
-    expect(calls.abort).toBe(1);
+    try {
+      await deadline.expireAt(started.promise, running);
+      await expect(running).rejects.toThrow('timed out');
+      selection.resolve();
+      await nextTick();
+      expect(calls.prompt).toBe(0);
+      expect(calls.delete).toBe(1);
+      expect(calls.abort).toBe(1);
+    } finally {
+      selection.resolve();
+      await running.catch(() => {});
+      await nextTick();
+      deadline.restore();
+    }
   });
 
   test('cleanup is inside the deadline and its in-flight deletion is never duplicated', async () => {
     const deletion = deferred<unknown>();
+    const deleteEntered = deferred<void>();
     const {client, calls} = host();
     client.session.delete = () => {
       calls.delete++;
+      deleteEntered.resolve();
       return deletion.promise;
     };
+    const deadline = controlDeadline(5);
     const running = createChildSessionVerifier(client, {timeoutMs: 5})(input);
-    // A pending deletion must not defeat the configured deadline. The host
-    // operation remains in flight and may finish after the caller gets a fault.
-    let guard: ReturnType<typeof setTimeout> | undefined;
-    const outcome = await Promise.race([
-      running.then(
-        () => 'complete',
-        () => 'fault',
-      ),
-      new Promise<string>(resolve => {
-        guard = setTimeout(() => resolve('hung'), 100);
-      }),
-    ]);
-    clearTimeout(guard);
-    deletion.resolve({});
-    await running.catch(() => {});
-    expect(outcome).toBe('fault');
-    expect(calls.delete).toBe(1);
+    try {
+      await deadline.expireAt(deleteEntered.promise, running);
+      await expect(running).rejects.toThrow('timed out');
+      deletion.resolve({});
+      await nextTick();
+      expect(calls.delete).toBe(1);
+    } finally {
+      deletion.resolve({});
+      await running.catch(() => {});
+      await nextTick();
+      deadline.restore();
+    }
   });
 
   test('a cleanup deadline keeps the earlier prompt fault in the receipt', async () => {
     const deletion = deferred<unknown>();
+    const deleteEntered = deferred<void>();
     const {client} = host();
     client.session.prompt = async () => {
       throw new Error('prompt unavailable');
     };
-    client.session.delete = () => deletion.promise;
-    const verdict = await createChildSessionVerifier(client, {
+    client.session.delete = () => {
+      deleteEntered.resolve();
+      return deletion.promise;
+    };
+    const deadline = controlDeadline(5);
+    const running = createChildSessionVerifier(client, {
       timeoutMs: 5,
       failurePolicy: 'approve',
     })(input);
-    deletion.resolve({});
-    expect(verdict.state).toBe('WORKING');
-    expect(verdict.outstanding.join(' ')).toContain('prompt unavailable');
-    expect(verdict.outstanding.join(' ')).toContain('timed out');
+    try {
+      await deadline.expireAt(deleteEntered.promise, running);
+      const verdict = await running;
+      expect(verdict.state).toBe('WORKING');
+      expect(verdict.outstanding.join(' ')).toContain('prompt unavailable');
+      expect(verdict.outstanding.join(' ')).toContain('timed out');
+    } finally {
+      deletion.resolve({});
+      await running.catch(() => {});
+      await nextTick();
+      deadline.restore();
+    }
   });
 
   test('legacy judge also cleans a late-created child with a wrong parent', async () => {
     const created = deferred<unknown>();
+    const createEntered = deferred<void>();
+    const deleted = deferred<void>();
     const {client, calls} = host();
-    client.session.create = () => created.promise;
-    const result = await createChildSessionJudge(client, {timeoutMs: 5})({
+    client.session.create = () => {
+      createEntered.resolve();
+      return created.promise;
+    };
+    client.session.delete = async () => {
+      calls.delete++;
+      deleted.resolve();
+    };
+    const deadline = controlDeadline(5);
+    const running = createChildSessionJudge(client, {timeoutMs: 5})({
       goal,
       sessionID: goal.sessionID,
       latestText: 'Done',
     });
-    expect(result.approved).toBe(false);
-    expect(result.reason).toContain('timed out');
-    created.resolve({...child, parentID: 'wrong-parent'});
-    await nextTick();
-    expect(calls.delete).toBe(1);
-    expect(calls.prompt).toBe(0);
+    try {
+      await deadline.expireAt(createEntered.promise, running);
+      const result = await running;
+      expect(result.approved).toBe(false);
+      expect(result.reason).toContain('timed out');
+      created.resolve({...child, parentID: 'wrong-parent'});
+      await deleted.promise;
+      await nextTick();
+      expect(calls.delete).toBe(1);
+      expect(calls.prompt).toBe(0);
+    } finally {
+      created.resolve({...child, parentID: 'wrong-parent'});
+      await running.catch(() => {});
+      await nextTick();
+      deadline.restore();
+    }
   });
 
   test('late cleanup failure is reported once after the timeout receipt', async () => {
     const created = deferred<unknown>();
+    const createEntered = deferred<void>();
+    const logged = deferred<void>();
     const {client, calls} = host();
-    client.session.create = () => created.promise;
+    client.session.create = () => {
+      createEntered.resolve();
+      return created.promise;
+    };
     client.session.delete = async () => {
       calls.delete++;
       throw new Error('late storage failure');
     };
-    const log = spyOn(console, 'error').mockImplementation(() => {});
+    const log = spyOn(console, 'error').mockImplementation(() => {
+      logged.resolve();
+    });
+    const deadline = controlDeadline(5);
+    const running = createChildSessionVerifier(client, {timeoutMs: 5})(input);
     try {
-      await expect(
-        createChildSessionVerifier(client, {timeoutMs: 5})(input),
-      ).rejects.toThrow('timed out');
+      await deadline.expireAt(createEntered.promise, running);
+      await expect(running).rejects.toThrow('timed out');
       created.resolve(child);
+      await logged.promise;
       await nextTick();
       expect(calls.delete).toBe(1);
       expect(log).toHaveBeenCalledTimes(1);
       expect(String(log.mock.calls[0])).toContain('late storage failure');
     } finally {
+      created.resolve(child);
+      await running.catch(() => {});
+      await nextTick();
+      deadline.restore();
       log.mockRestore();
     }
   });

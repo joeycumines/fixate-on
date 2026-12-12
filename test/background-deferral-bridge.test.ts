@@ -1,10 +1,11 @@
 import {describe, expect, test} from 'bun:test';
+import {deferred} from './wait-for.ts';
 import {
   bridgeExperimentalIdle,
   mapV2EventToHandlers,
 } from '../src/plugin-v2-event-bridge.ts';
 import {createRecentKickoffTextTracker} from '../src/plugin-v2-command.ts';
-import {MAX_BACKGROUND_WAIT_MS} from '../src/plugin-v2-helpers.ts';
+import {MAX_BACKGROUND_WAIT_MS} from '../src/background-deferral.ts';
 import {GoalStateMachine} from '../src/state-machine.ts';
 import {createIdleStateFixture, idleAssistant} from './idle-state-fixture.ts';
 
@@ -171,16 +172,15 @@ describe('v2 experimental.idle bridge lifecycle', () => {
     const gate = new Promise<void>(resolve => {
       release = resolve;
     });
+    const entered = deferred<void>();
     const addNotice = f.machine.addNotice.bind(f.machine);
     f.machine.addNotice = async (...args) => {
+      entered.resolve();
       await gate;
       return addNotice(...args);
     };
     const escalation = f.runtime.escalateBackgroundDeferral!(sid);
-    // Let the escalation reach the gated notice await.
-    for (let i = 0; i < 20; i++) {
-      await new Promise<void>(resolve => setImmediate(resolve));
-    }
+    await entered.promise;
     // An identical repeat report arrives while the escalation is mid-loop.
     const repeat = bridgeExperimentalIdle(sid, background('child-1'), deps);
     // The record keeps its identity so the escalation's reference check still
@@ -236,4 +236,22 @@ describe('v2 experimental.idle bridge lifecycle', () => {
       Date.now = originalNow;
     }
   });
+});
+
+test('host shutdown keeps work recoverable while a user interruption parks it', async () => {
+  const f = createIdleStateFixture();
+  const deps = bridgeDeps(f);
+  const interrupt = (reason: string) =>
+    mapV2EventToHandlers(
+      {
+        type: 'session.execution.interrupted',
+        data: {sessionID: f.session.sessionID, reason},
+      },
+      deps,
+    );
+  await interrupt('shutdown');
+  expect(f.machine.state.status).toBe('active');
+  await interrupt('user');
+  expect(f.machine.state.status).toBe('paused');
+  expect(f.machine.state.stopReason).toBe('execution interrupted');
 });

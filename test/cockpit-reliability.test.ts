@@ -14,11 +14,14 @@ import {join} from 'node:path';
 import {
   createTuiStateStore,
   encodeGoalToolMetadata,
-  type GoalTuiSnapshot,
+  createGoalBroadcaster,
+  createBufferingTransport,
 } from '../src/tui-state.ts';
 import {hydrateStoreFromDisk} from '../src/tui-disk-state.ts';
 import {GoalTuiPluginV2} from '../src/tui-v2.ts';
 import {writeSessionState} from './tui-fixture.ts';
+import {createGoalState, GoalStateMachine} from '../src/state-machine.ts';
+import {captureTimeout} from './controlled-timeout.ts';
 
 interface MockToast {
   variant?: string;
@@ -568,25 +571,36 @@ describe('Cockpit Reliability & Truthfulness: Effective-or-Visibly-Failed + Hydr
 
     await seedSessionWithGoal('session-xyz', 'goal-watchdog');
     const cleanup = await GoalTuiPluginV2.setup(mockContext);
-    await waitForCompanionGoal(toasts, 'goal-watchdog');
-    expect(typeof cleanup).toBe('function');
-    expect(layerFn).not.toBeNull();
+    const timer = captureTimeout(15000);
+    try {
+      await waitForCompanionGoal(toasts, 'goal-watchdog');
+      expect(typeof cleanup).toBe('function');
+      expect(layerFn).not.toBeNull();
 
-    const layer = layerFn!();
-    const pauseCmd = layer.commands?.find(c => c.id === 'fixate-on.pause');
-    expect(pauseCmd).toBeDefined();
+      const layer = layerFn!();
+      const pauseCmd = layer.commands?.find(c => c.id === 'fixate-on.pause');
+      expect(pauseCmd).toBeDefined();
 
-    // Execute pause command
-    await pauseCmd!.run();
+      // Execute pause command
+      await pauseCmd!.run();
 
-    // 1. Emits initial outcome-neutral requested toast
-    expect(
-      toasts.some(
-        t => t.message === 'Goal requested: pause' && t.variant === 'info',
-      ),
-    ).toBe(true);
+      // 1. Emits initial outcome-neutral requested toast
+      expect(
+        toasts.some(
+          t => t.message === 'Goal requested: pause' && t.variant === 'info',
+        ),
+      ).toBe(true);
 
-    cleanup();
+      timer.fire();
+      expect(toasts.at(-1)).toMatchObject({
+        variant: 'warning',
+        message: expect.stringMatching(/check|retry/i),
+      });
+      expect(timer.pendingCount).toBe(0);
+    } finally {
+      cleanup();
+      timer.restore();
+    }
   });
 
   it('disarms watchdog when tool.success confirmation event arrives', async () => {
@@ -607,62 +621,67 @@ describe('Cockpit Reliability & Truthfulness: Effective-or-Visibly-Failed + Hydr
       },
     });
 
+    await seedSessionWithGoal('session-xyz', 'goal-1');
     const cleanup = await GoalTuiPluginV2.setup(mockContext);
-    const layer = layerFn!();
-    const resumeCmd = layer.commands?.find(c => c.id === 'fixate-on.resume');
-    expect(resumeCmd).toBeDefined();
+    const timer = captureTimeout(15000);
+    try {
+      await waitForCompanionGoal(toasts, 'goal-1');
+      const dispatchStart = toasts.length;
+      const layer = layerFn!();
+      const resumeCmd = layer.commands?.find(c => c.id === 'fixate-on.resume');
+      expect(resumeCmd).toBeDefined();
 
-    await resumeCmd!.run();
+      await resumeCmd!.run();
+      expect(toasts.at(-1)).toMatchObject({
+        variant: 'info',
+        message: 'Goal requested: resume',
+      });
+      expect(timer.pendingCount).toBe(1);
 
-    // Confirm execution via tool.success event
-    const snapshot: GoalTuiSnapshot = {
-      goalId: 'goal-1',
-      sessionID: 'session-xyz',
-      condition: 'Test goal',
-      status: 'active',
-      revision: 2,
-      turnCount: 1,
-      totalTokens: 100,
-      maxTokens: 200000,
-      maxTurns: 10,
-      tokenBudget: null,
-      usage: {
-        input: 80,
-        output: 20,
-        reasoning: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        cost: 0,
-        costKnown: false,
-      },
-      stopReason: '',
-      blockedReason: '',
-      pausedAt: 0,
-      stoppedAt: 0,
-      createdAt: 1000,
-      updatedAt: 2000,
-      finishedAt: null,
-      lastCheckpoint: null,
-      history: [],
-    };
+      // Use the event produced by the server's commit path, including the
+      // transition record required by decodeGoalToolMetadata.
+      const state = createGoalState('session-xyz', 'Test goal', {
+        goalId: 'goal-1',
+      });
+      const transport = createBufferingTransport();
+      const broadcaster = createGoalBroadcaster(transport);
+      const machine = new GoalStateMachine(state, {
+        onCommit: broadcaster.onCommit,
+      });
+      await machine.transition('paused', {
+        source: 'slash-command',
+        stopReason: 'paused',
+      });
+      transport.drain(state.sessionID);
+      await machine.transition('active', {
+        source: 'slash-command',
+        detail: 'Resumed',
+      });
+      const meta = encodeGoalToolMetadata(transport.drain(state.sessionID));
+      expect(meta).toBeDefined();
+      expect(toolSuccessHandler).not.toBeNull();
+      toolSuccessHandler!({
+        data: {sessionID: 'session-xyz', executed: true, metadata: {}},
+      });
+      expect(timer.pendingCount).toBe(1);
+      toolSuccessHandler!({
+        data: {sessionID: 'other-session', executed: true, metadata: meta},
+      });
+      expect(timer.pendingCount).toBe(1);
+      toolSuccessHandler!({
+        data: {sessionID: 'session-xyz', executed: true, metadata: meta},
+      });
+      expect(timer.pendingCount).toBe(0);
 
-    const meta = encodeGoalToolMetadata([
-      {
-        kind: 'transition',
-        sessionID: 'session-xyz',
-        timestamp: Date.now(),
-        snapshot,
-      },
-    ]);
-
-    expect(toolSuccessHandler).not.toBeNull();
-    toolSuccessHandler!({data: {metadata: meta}});
-
-    // No warning toast should be logged
-    const warningToasts = toasts.filter(t => t.variant === 'warning');
-    expect(warningToasts.length).toBe(0);
-
-    cleanup();
+      // No warning toast should be logged
+      const warningToasts = toasts
+        .slice(dispatchStart)
+        .filter(t => t.variant === 'warning');
+      expect(warningToasts.length).toBe(0);
+    } finally {
+      cleanup();
+      timer.restore();
+    }
   });
 
   // 3. Hydrated Dashboard & Truthful Displays

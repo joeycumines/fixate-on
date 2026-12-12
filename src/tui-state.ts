@@ -26,7 +26,7 @@ import type {
   GoalState,
   GoalStatus,
 } from './state-machine.ts';
-import type {UsageSnapshot} from './accounting.ts';
+import {contextTokens, type UsageSnapshot} from './accounting.ts';
 import {
   copyClaimRecord,
   copyGoalProposal,
@@ -124,7 +124,7 @@ export function serializeGoalForTui(
     status: state.status,
     revision: state.revision,
     turnCount: state.turnCount,
-    totalTokens: state.totalTokens,
+    totalTokens: contextTokens(state),
     maxTokens: state.maxTokens,
     maxTurns: state.maxTurns,
     tokenBudget: state.tokenBudget,
@@ -429,6 +429,7 @@ export interface TuiStateStore {
   getSnapshot(sessionID: string, goalId: string): GoalTuiSnapshot | undefined;
   getFocused(sessionID: string): GoalTuiSnapshot | undefined;
   setFocused(sessionID: string, goalId: string | null): void;
+  restoreOrder(snapshots: readonly GoalTuiSnapshot[]): void;
   subscribe(fn: TuiSubscriber): () => void;
   clear(): void;
 }
@@ -531,6 +532,38 @@ export function createTuiStateStore(): TuiStateStore {
     return session.goals.get(session.focusedId);
   }
 
+  // A replacement gets a new ID in the same numbered slot. Follow the
+  // saved order and keep entries that have only arrived via live delivery.
+  function restoreOrder(snapshots: readonly GoalTuiSnapshot[]): void {
+    const saved = new Map<string, Map<string, number>>();
+    for (const {sessionID, goalId} of snapshots) {
+      if (!sessions.get(sessionID)?.goals.has(goalId)) continue;
+      let ids = saved.get(sessionID);
+      if (!ids) saved.set(sessionID, (ids = new Map()));
+      if (!ids.has(goalId)) ids.set(goalId, ids.size);
+    }
+    for (const [sessionID, ids] of saved) {
+      const session = sessions.get(sessionID);
+      if (!session) continue;
+      const persisted = [...ids.keys()];
+      const order: string[] = [];
+      let next = 0;
+      // Insert any missing predecessors before each known card. Live-only
+      // cards keep their place relative to the entries already in order.
+      for (const id of session.order) {
+        const index = ids.get(id);
+        if (index === undefined) order.push(id);
+        else while (next <= index) order.push(persisted[next++]);
+      }
+      if (order.every((id, index) => id === session.order[index])) continue;
+      session.order = order;
+      notifyView(
+        sessionID,
+        getFocused(sessionID) ?? session.goals.get(order[0])!,
+      );
+    }
+  }
+
   function setFocused(sessionID: string, goalId: string | null): void {
     const session = sessions.get(sessionID);
     if (!session) return;
@@ -541,12 +574,15 @@ export function createTuiStateStore(): TuiStateStore {
     }
     if (!session.goals.has(goalId) || session.focusedId === goalId) return;
     session.focusedId = goalId;
-    const snap = session.goals.get(goalId)!;
+    notifyView(sessionID, session.goals.get(goalId)!);
+  }
+
+  function notifyView(sessionID: string, snapshot: GoalTuiSnapshot): void {
     notify({
       kind: 'usage',
       sessionID,
-      goalId,
-      snapshot: snap,
+      goalId: snapshot.goalId,
+      snapshot,
       timestamp: Date.now(),
     });
   }
@@ -568,6 +604,7 @@ export function createTuiStateStore(): TuiStateStore {
     getSnapshot,
     getFocused,
     setFocused,
+    restoreOrder,
     subscribe,
     clear,
   };

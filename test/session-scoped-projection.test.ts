@@ -14,9 +14,11 @@
 // field nobody looked at.
 
 import {describe, expect, test} from 'bun:test';
-import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rename, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {deferred} from './wait-for.ts';
+import {open} from './fixtures/sequence-session.ts';
 import {GoalsPlugin} from '../src/plugin.ts';
 import {
   createRuntimeState,
@@ -493,4 +495,65 @@ function makeGoal(
     messageIDs: [],
     executionContext: null,
   };
+}
+
+for (const [failure, next] of [
+  ['pause', 'pause'],
+  ['pause', 'clear'],
+  ['clear', 'add Calculate totals'],
+]) {
+  test(`a failed ${failure} cannot reject a queued ${next} in another session`, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'independent-ledgers-'));
+    const f = await open(root);
+    const command = (sessionID: string, args: string) =>
+      f.runtime.executeSlashCommand!(
+        {sessionID, command: 'goal', arguments: args},
+        {skipReplayRecord: true, skipKickoff: true},
+      );
+    const write = SessionStateManager.prototype.writeWalEntry;
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    try {
+      expect((await command('broken', 'Record prices')).ok).toBe(true);
+      expect((await command('healthy', 'Measure units')).ok).toBe(true);
+      const {ledgerPath} = sessionStatePaths(root, 'broken');
+      await rename(ledgerPath, ledgerPath + '.bak');
+      await mkdir(ledgerPath);
+      SessionStateManager.prototype.writeWalEntry = async function (
+        snapshot,
+        ...args
+      ) {
+        if (snapshot.sessionID === 'broken') {
+          entered.resolve();
+          await release.promise;
+        }
+        return write.call(this, snapshot, ...args);
+      };
+      const failed = command('broken', failure);
+      await entered.promise;
+      const healthy = command('healthy', next);
+      release.resolve();
+      const [first, second] = await Promise.all([failed, healthy]);
+      expect(first.ok).toBe(false);
+      expect(first.error).toBeTruthy();
+      const paths = sessionStatePaths(root, 'healthy');
+      const state = await recoverState(paths.statePath, paths.ledgerPath);
+      const expected =
+        next === 'clear'
+          ? []
+          : next === 'pause'
+            ? [['Measure units', 'paused']]
+            : [
+                ['Measure units', 'active'],
+                ['Calculate totals', 'active'],
+              ];
+      expect(state.goals.map(g => [g.condition, g.status])).toEqual(expected);
+      expect(second.ok).toBe(true);
+    } finally {
+      release.resolve();
+      SessionStateManager.prototype.writeWalEntry = write;
+      await f.hooks.dispose?.();
+      await rm(root, {recursive: true, force: true});
+    }
+  });
 }

@@ -427,28 +427,10 @@ test('handleUpdateGoal rejects blocked transition when completion intent is pend
   expect(session.getPendingIntent('goal-1')?.targetStatus).toBe('complete');
 });
 
-// The SAME rule, one arm over. `update_goal(blocked)` already refuses when a completion
-// intent is pending; `update_goal(complete)` — the arm that IS the step barrier for
-// settling a goal — compared revisions with `===` while the other two copies of this
-// predicate in the same file used `>=`.
-//
-// Equality is the wrong operator because a startup that finds a valid intent re-pins it
-// to the revision the goal WILL carry once the pending terminal transition is applied:
-// the recovery pause (+1) and the re-arm (+1), so `snapshotRevision + 2`
-// (plugin-runtime.ts). Until that idle arrives the intent sits ABOVE the live goal, so
-// `===` never held after a restart and both guards were skipped exactly when they
-// mattered — `update_goal complete` overwrote a durably recorded completion claim and
-// answered `error: undefined` rather than "a completion is already pending".
-describe('a pending intent AHEAD of the goal is still pending — the shape a restart produces', () => {
-  /**
-   * An intent as a RESTART leaves it: the same goal and run, at the revision the goal
-   * will carry once the recovery pause (+1) and the re-arm (+1) have been applied.
-   *
-   * Derived from the live goal rather than written out, because `runId` is a generated
-   * uuid and `revision` starts at 0 — a fixture with literal values for either compares
-   * unequal for a reason that has nothing to do with the rule, which is the fixture bug
-   * this repository has now hit four times.
-   */
+// A recovery checkpoint can name the revision expected at automatic
+// rearm. Even a caller that supplies that future revision to the tool
+// must not be able to overwrite an existing barrier.
+describe('a pending intent ahead of the live revision still prevents supersession', () => {
   const intentAhead = (
     goal: GoalState,
     over: Partial<PendingIntent> = {},
@@ -1078,6 +1060,29 @@ test('handleUpdateGoal accepts status with whitespace ( blocked )', async () => 
   expect(session.getPendingIntent('goal-1')?.targetStatus).toBe('blocked');
 });
 
+test('focus can return to the running step after an attempted claim on a queued step', async () => {
+  const active = new GoalStateMachine(makeGoal());
+  const queued = new GoalStateMachine(
+    makeGoal({goalId: 'next', status: 'paused', stopReason: 'queued'}),
+  );
+  const session = makeSessionContext({
+    machine: queued,
+    activeGoals: [active.snapshot(), queued.snapshot()],
+    focusedGoal: active,
+  });
+  for (const status of ['complete', 'blocked'] as const) {
+    const reply = JSON.parse(await handleUpdateGoal(session, {status}));
+    expect(reply.error).toContain('queued');
+    expect(reply.pendingCompletion).toBe(false);
+    expect(session.getAllPendingIntents()).toEqual([]);
+  }
+  const result = JSON.parse(
+    await handleFocusGoal(session, {goal_id: active.state.goalId}),
+  );
+  expect(result.goal.goalId).toBe(active.state.goalId);
+  expect(queued.state.stopReason).toBe('queued');
+});
+
 test('handleUpdateGoal complete on paused goal sets pending intent', async () => {
   const pausedGoal = makeGoal({status: 'paused', pausedAt: Date.now() - 1000});
   const machine = new GoalStateMachine(pausedGoal, {
@@ -1501,4 +1506,20 @@ test('a genuinely DIFFERENT blocker still restarts the streak', async () => {
   );
   await handleUpdateGoal(session, {status: 'blocked'});
   expect(machine.snapshot().blockedTurns).toBe(1); // a new obstacle restarts
+});
+
+test('a create request cannot silently shorten an artifact pointer', async () => {
+  const session = makeSessionContext({
+    machine: null,
+    activeGoals: [],
+    createdGoal: new GoalStateMachine(makeGoal()),
+  });
+  const response = JSON.parse(
+    await handleCreateGoal(session, {
+      objective: 'Collect receipts',
+      artifact_pointers: ['first', 'x'.repeat(4001)],
+    }),
+  );
+  expect(response.error).toContain('4000');
+  expect(response.goal).toBeNull();
 });

@@ -1,21 +1,10 @@
-// tui-v2-dispatch.test.ts — Regression test for the v2 TUI palette "does
-// nothing" bug.
-//
-// opencode v2 dropped the `command.execute.before` hook (v1-only). The old
-// dispatch in src/tui-v2.ts called `client.session.command({command:"goal",
-// arguments})`, which on v2 only resolves the config `/goal` template into an
-// agent prompt — the plugin subcommand handler never runs, so goals are never
-// created/persisted: "appears in the palette but does nothing".
-//
-// The fixed contract: every goal palette action MUST issue
-// `client.session.synthetic` (NOT `session.command`) with a deterministic
-// directive telling the active agent to call the registered `goal-command`
-// tool with the exact subcommand (the same handleCommand dispatcher the v1
-// `/goal` hook used). A synthetic steer is the only v2-native channel that
-// actually reaches goal state; the tool makes the agent turn deterministic.
+import {checkTerminalBindings} from './fixtures/tui-bindings.ts';
+import {GOAL_COMMAND_DESCRIPTION} from '../src/plugin-v2-command-output.ts';
+// Native command catalogs distinguish fixate-on from built-in or configured
+// commands. Embedders without that capability use the goal-command tool.
 
-import {describe, expect, test} from 'bun:test';
-import {mkdtemp} from 'node:fs/promises';
+import {afterEach, describe, expect, test} from 'bun:test';
+import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 // Type-only import: erased at runtime, so the test never loads @opentui/core's
@@ -25,7 +14,12 @@ import GoalTuiPluginV2 from '../src/tui-v2.ts';
 import {createGoalState} from '../src/state-machine.ts';
 import {writeStateFile} from '../src/persistence-wal.ts';
 
-/** The goal the seeded workspace holds, named so the dispatch assertions can be exact. */
+const directories: string[] = [];
+afterEach(async () => {
+  await Promise.all(
+    directories.splice(0).map(dir => rm(dir, {recursive: true, force: true})),
+  );
+});
 const SESSION = 'test-session-123';
 const GOAL_ID = 'goal-the-keys-name';
 
@@ -44,13 +38,18 @@ const GOAL_ID_ADDED = 'goal-added-after-baseline';
  * now been bitten by that five times — so the fixture goes through `writeStateFile`, which
  * is the only writer whose output is known to be readable by the thing under test.
  */
-async function makeGoalFixture(condition: string): Promise<string> {
+async function makeGoalFixture(
+  condition: string,
+  status: 'active' | 'budgetLimited' | 'complete' = 'active',
+): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'tui-v2-dispatch-'));
+  directories.push(dir);
   const goal = createGoalState(SESSION, condition, {
     goalId: GOAL_ID,
     maxTokens: 200_000,
     maxTurns: 25,
   });
+  goal.status = status;
   await writeStateFile(
     join(dir, '.opencode', 'goals', 'sessions', SESSION, 'state.json'),
     [goal],
@@ -68,49 +67,15 @@ async function makeGoalFixture(condition: string): Promise<string> {
  * none — are built the same way and differ only in what they contain.
  */
 async function makeEmptyWorkspace(): Promise<string> {
-  return mkdtemp(join(tmpdir(), 'tui-v2-empty-'));
+  const dir = await mkdtemp(join(tmpdir(), 'tui-v2-empty-'));
+  directories.push(dir);
+  return dir;
 }
 
-/**
- * Wait for the companion's startup hydration to finish.
- *
- * `setup` subscribes to the host's `data.on` and hydrates from disk on a later tick, so a
- * test that presses a key immediately would find an empty store — and would then be
- * measuring a race rather than the rule. This waits on the CONDITION (the goal has landed)
- * rather than on a duration, which is the discipline `theMandatoryGateWasMostlyBroken`
- * records: a fixed settle is a race wearing a timeout.
- */
-async function waitForHydration(workspace: string): Promise<void> {
-  const {readDiskGoalSnapshots} = await import('../src/tui-disk-state.ts');
-  const deadline = Date.now() + 2000;
-  while (Date.now() < deadline) {
-    const read = await readDiskGoalSnapshots(workspace);
-    if (read.snapshots.some(s => s.goalId === GOAL_ID)) return;
-    await new Promise(r => setTimeout(r, 10));
-  }
-  throw new Error(`the companion never hydrated ${GOAL_ID} from ${workspace}`);
-}
-
-/**
- * How long `startDiskLoop` may spend resolving a workspace before giving up: 12 attempts
- * at a 500ms sleep. A test that adds a goal before the loop exists would measure nothing,
- * so it waits on the CONDITION that the loop has had a chance to start — bounded, and long
- * enough to cover the worst case, rather than a guess tuned to a fast machine.
- */
-const DISK_LOOP_START_BUDGET_MS = 12 * 500;
-
-/**
- * Wait until the companion's disk loop has had time to resolve a directory and start.
- *
- * The loop is created asynchronously (`void startDiskLoop`), and its baseline read is
- * SILENT by design — a pre-existing goal must not toast as new. There is no callback that
- * reports "the loop is up" to a caller outside the plugin, so this bounds the wait at the
- * loop's own retry budget rather than pretending to observe a condition it cannot see. What
- * the test then asserts is the loop's OUTPUT (a toast for a goal added after this point),
- * which is the thing that was actually broken.
- */
-async function waitForLoopReady(): Promise<void> {
-  await new Promise(r => setTimeout(r, DISK_LOOP_START_BUDGET_MS));
+// Opening the dashboard awaits the companion's initial disk scan.
+async function openDashboard(h: ReturnType<typeof createMockContext>) {
+  await h.find('fixate-on.dashboard')!.run();
+  expect(h.getLastDialogRender()).toBeDefined();
 }
 
 /**
@@ -176,6 +141,8 @@ interface CreateCall {
 }
 
 interface V2Command {
+  palette?: boolean;
+  bind?: string;
   id: string;
   run: (input?: string, event?: unknown) => void | boolean | Promise<void>;
 }
@@ -269,7 +236,12 @@ function createMockContext() {
           location: {directory: string; workspaceID?: string};
         }) => {
           creates.push({params: params as Record<string, unknown>});
-          return {id: 'created-session-abc'};
+          return {
+            id:
+              creates.length === 1
+                ? 'created-session-abc'
+                : 'created-session-' + creates.length,
+          };
         },
       },
     },
@@ -277,7 +249,7 @@ function createMockContext() {
       layer: (make: () => V2Layer) => {
         const layer = make();
         capturedLayers.push(layer);
-        if (layer.mode !== 'modal') {
+        if (layer.mode === 'global') {
           capturedCommands = layer.commands;
           capturedLayerMode = layer.mode;
         }
@@ -302,13 +274,20 @@ function createMockContext() {
             registeredRoute = null;
           };
         },
-        navigate: () => {},
+        navigate: (dest: {type: string; sessionID?: string}) => {
+          route = dest;
+        },
         current: () => route,
       },
       tabs: {
         enabled: () => tabsEnabled,
         open: (sessionID: string) => {
           openedTabs.push(sessionID);
+          return true;
+        },
+        focus: (sessionID: string) => {
+          if (!openedTabs.includes(sessionID)) return false;
+          route = {type: 'session', sessionID};
           return true;
         },
       },
@@ -330,6 +309,7 @@ function createMockContext() {
   const stub = ctx as unknown as Parameters<typeof GoalTuiPluginV2.setup>[0];
   return {
     stub,
+    dialog,
     getCommands: () => capturedCommands,
     getLayerMode: () => capturedLayerMode,
     getLayers: () => capturedLayers,
@@ -404,6 +384,22 @@ test('the v2 keymap layer is global so palette entries survive the palette mode'
     ]) {
       expect(ids).toContain(id);
     }
+  } finally {
+    await dispose();
+  }
+});
+
+test('ordinary and extended terminal input dispatch every goal action', async () => {
+  const h = createMockContext();
+  h.setLocation({directory: await makeGoalFixture('a keyboard goal')});
+  const dispose = await GoalTuiPluginV2.setup(h.stub);
+  try {
+    checkTerminalBindings(
+      2,
+      h
+        .getCommands()
+        .flatMap(c => (c.palette && c.bind ? [{cmd: c.id, key: c.bind}] : [])),
+    );
   } finally {
     await dispose();
   }
@@ -722,6 +718,70 @@ test('goalCardBoxStyle gives focused card accent rounded border and unfocused ca
   expect(unfocused.backgroundColor).toBeUndefined();
 });
 
+for (const status of ['budgetLimited', 'complete'] as const) {
+  test(`2.x shows only usable controls on the ${status} card and still clears it by ID`, async () => {
+    const {spyOn} = await import('bun:test');
+    const routeMod = await import('../src/tui-dashboard-route.tsx');
+    let props: Parameters<typeof routeMod.DashboardRoute>[0] | undefined;
+    const spy = spyOn(routeMod, 'DashboardRoute').mockImplementation(p => {
+      props = p;
+      return null as never;
+    });
+    const h = createMockContext();
+    h.setLocation({
+      directory: await makeGoalFixture('Finished objective', status),
+    });
+    Object.assign(h.stub.data, {
+      location: {
+        command: {
+          list: () => [{name: 'goal', description: GOAL_COMMAND_DESCRIPTION}],
+        },
+      },
+    });
+    const dispose = await GoalTuiPluginV2.setup(h.stub);
+    try {
+      await openDashboard(h);
+      const {createRoot} = await import('solid-js');
+      createRoot(teardown => {
+        h.getRoute()!.render();
+        teardown();
+      });
+      expect(props!.focusedGoalId()).toBe(GOAL_ID);
+      expect(props!.footer).not.toContain('pause');
+      expect(props!.footer).not.toContain('resume');
+      expect(props!.footer).toContain('clear');
+      props!.onPause();
+      props!.onResume();
+      props!.onSelectGoal(GOAL_ID);
+      for (const verb of ['pause', 'resume', 'edit', 'checkpoint', 'focus'])
+        await h.find('fixate-on.' + verb)!.run();
+      expect(
+        h.toasts.filter(
+          t =>
+            t.variant === 'warning' &&
+            t.message.includes('/goal clear ' + GOAL_ID),
+        ),
+      ).toHaveLength(4);
+      expect(
+        h.toasts.some(
+          t =>
+            t.variant === 'warning' &&
+            t.message.includes('No active goals to focus'),
+        ),
+      ).toBe(true);
+      expect(h.synthetics).toHaveLength(0);
+      expect(h.commands).toHaveLength(0);
+      expect(h.dialogs).toHaveLength(0);
+      await h.find('fixate-on.clear')!.run();
+      expect(h.synthetics).toHaveLength(1);
+      expect(h.synthetics[0].text).toContain('clear ' + GOAL_ID);
+    } finally {
+      spy.mockRestore();
+      await dispose();
+    }
+  });
+}
+
 test('empty v2 dashboard omits redundant Fixate/Hydration sections alongside hydrationText', async () => {
   const {spyOn} = await import('bun:test');
   const routeMod = await import('../src/tui-dashboard-route.tsx');
@@ -812,7 +872,111 @@ test('dashboard dialog registers modal scroll layer (beating session PageUp/Page
   }
 });
 
-test('palette actions dispatch via session.synthetic, NOT session.command', async () => {
+test('a command catalog routes palette actions to the native goal command and displayed session', async () => {
+  const h = createMockContext();
+  const workspace = await makeGoalFixture(
+    'controlled from a separate dashboard route',
+  );
+  h.setLocation({directory: workspace, workspaceID: 'wrk_one'});
+  const catalogs: unknown[] = [];
+  const sent: unknown[] = [];
+  const name = 'objective';
+  const description =
+    'Set or manage the persistent thread goal [status|pause|resume|clear|list|history]';
+  Object.assign(h.stub.client, {
+    command: {
+      async list(input: unknown) {
+        catalogs.push(input);
+        return {
+          location: {directory: workspace},
+          data: [
+            {
+              name: 'goal',
+              description:
+                'keep working until an objective is met [pause|resume|clear]',
+            },
+            {name, description},
+          ],
+        };
+      },
+    },
+  });
+  h.stub.client.session.command = async input => {
+    sent.push(input);
+  };
+  const dispose = await GoalTuiPluginV2.setup(h.stub);
+  try {
+    await h.find('fixate-on.dashboard')!.run();
+    h.setRoute({type: 'plugin', name: 'goal-dashboard'} as never);
+    for (const [id, text] of [
+      ['pause', `pause ${GOAL_ID}`],
+      ['resume', `resume ${GOAL_ID}`],
+      ['checkpoint', `checkpoint ${GOAL_ID} fix the tests`],
+      ['edit', `edit ${GOAL_ID} fix the tests`],
+      ['list', 'list'],
+      ['history', 'history'],
+      ['handback', 'handback'],
+      ['review-payload', 'review-payload'],
+      ['clear', `clear ${GOAL_ID}`],
+      ['add', 'add fix the tests'],
+      ['sequence', 'sequence fix the tests'],
+    ]) {
+      await h.find('fixate-on.' + id)!.run();
+      expect(sent.splice(0)).toEqual([
+        {sessionID: SESSION, name, command: name, text},
+      ]);
+      expect(catalogs.at(-1)).toEqual({
+        location: {directory: workspace, workspace: 'wrk_one'},
+      });
+    }
+    expect(h.synthetics).toEqual([]);
+    expect(h.creates).toEqual([]);
+  } finally {
+    dispose();
+  }
+});
+
+test('a missing, ambiguous or failed native command cannot fall through to the built-in goal or a model turn', async () => {
+  const h = createMockContext();
+  const directory = await makeGoalFixture('preserve me');
+  h.setLocation({directory});
+  const description =
+    'Set or manage the persistent thread goal [status|pause|resume|clear|list|history]';
+  const data = [
+    {
+      name: 'goal',
+      description:
+        'keep working until an objective is met [pause|resume|clear]',
+    },
+  ];
+  Object.assign(h.stub.client, {
+    command: {list: async () => ({location: {directory}, data})},
+  });
+  let calls = 0;
+  h.stub.client.session.command = async () => {
+    calls++;
+    throw new Error('server refused');
+  };
+  const dispose = await GoalTuiPluginV2.setup(h.stub);
+  try {
+    const run = () => h.find('fixate-on.list')!.run();
+    await run();
+    expect(calls).toBe(0);
+    expect(h.toasts.at(-1)?.variant).toBe('error');
+    data.push({name: 'one', description}, {name: 'two', description});
+    await run();
+    expect(calls).toBe(0);
+    data.pop();
+    await run();
+    expect(calls).toBe(1);
+    expect(h.toasts.at(-1)?.message).toContain('server refused');
+    expect(h.synthetics).toEqual([]);
+  } finally {
+    dispose();
+  }
+});
+
+test('without a catalog, palette actions use the goal-command tool and avoid unknown slash commands', async () => {
   const h = createMockContext();
   // A REAL workspace holding a real goal, because the subject of this test changed when
   // landed: the keys now NAME their goal rather than sending a bare verb, so a
@@ -823,7 +987,6 @@ test('palette actions dispatch via session.synthetic, NOT session.command', asyn
   const workspace = await makeGoalFixture('a goal the keys can name');
   h.setLocation({directory: workspace});
   const dispose = await GoalTuiPluginV2.setup(h.stub);
-  await waitForHydration(workspace);
   try {
     const cases: Array<[string, string]> = [
       ['fixate-on.pause', 'pause'],
@@ -949,15 +1112,38 @@ test('a palette action creates a session even when tabs are unsupported', async 
   // tabs stay disabled (the returned handle only enables them on demand)
   const dispose = await GoalTuiPluginV2.setup(h.stub);
   try {
-    const pause = h.find('fixate-on.pause')!;
-    await pause.run();
+    await h.find('fixate-on.add')!.run();
     await flush();
     expect(h.creates.length).toBe(1);
+    expect(h.stub.ui.router.current().sessionID).toBe('created-session-abc');
     expect(h.synthetics[0].sessionID).toBe('created-session-abc');
     expect(h.openedTabs.length).toBe(0);
     expect(h.toasts.some(t => t.message.includes('Open a session'))).toBe(
       false,
     );
+  } finally {
+    dispose();
+  }
+});
+
+test('a failed Home navigation leaves the created session empty', async () => {
+  const h = createMockContext();
+  h.setRoute({type: 'home'});
+  h.setLocation({directory: await makeGoalFixture('Other session')});
+  h.stub.ui.router.navigate = () => {
+    throw new Error('navigation failed');
+  };
+  const dispose = await GoalTuiPluginV2.setup(h.stub);
+  try {
+    await h.find('fixate-on.sequence')!.run();
+    expect(h.creates).toHaveLength(1);
+    expect(h.synthetics).toHaveLength(0);
+    expect(h.commands).toHaveLength(0);
+    expect(
+      h.toasts.some(
+        t => t.variant === 'error' && t.message.includes('navigation failed'),
+      ),
+    ).toBe(true);
   } finally {
     dispose();
   }
@@ -978,44 +1164,88 @@ test('focus with no active goals warns instead of dispatching an empty command',
   }
 });
 
-test('a failed dispatch to an auto-created session clears the cache so the next action creates a fresh session', async () => {
+test('returning to Home releases the previous session and its goals', async () => {
   const h = createMockContext();
   h.setRoute({type: 'home'});
-  h.setLocation({directory: '/work/dir'});
+  const directory = await makeGoalFixture('Other session goal');
+  h.setLocation({directory, workspaceID: 'wrk_one'});
+  h.enableTabs();
+  Object.assign(h.stub.ui, {
+    model: {
+      current: () => ({
+        providerID: 'local',
+        modelID: 'runner',
+        variant: 'none',
+      }),
+    },
+  });
+  const dispose = await GoalTuiPluginV2.setup(h.stub);
+  try {
+    await h.find('fixate-on.add')!.run();
+    expect(h.stub.ui.router.current().sessionID).toBe('created-session-abc');
+    h.setRoute({type: 'home'});
+    const promptCount = h.dialogs.length;
+    for (const verb of [
+      'pause',
+      'resume',
+      'clear',
+      'edit',
+      'checkpoint',
+      'history',
+      'list',
+      'handback',
+      'review-payload',
+    ]) {
+      await h.find('fixate-on.' + verb)!.run();
+    }
+    expect(h.dialogs.length).toBe(promptCount);
+    expect(h.creates).toHaveLength(1);
+    expect(h.synthetics).toHaveLength(1);
+    expect(h.commands).toHaveLength(0);
+    expect(h.toasts.some(t => t.message.includes('Open a session'))).toBe(true);
+    await h.find('fixate-on.sequence')!.run();
+    expect(h.creates).toHaveLength(2);
+    expect(h.synthetics[1].sessionID).toBe('created-session-2');
+    expect(h.synthetics[1].text).toContain('sequence fix the tests');
+    expect(h.openedTabs).toEqual(['created-session-abc', 'created-session-2']);
+    for (const create of h.creates)
+      expect(create.params).toMatchObject({
+        location: {directory, workspaceID: 'wrk_one'},
+        model: {providerID: 'local', id: 'runner', variant: 'none'},
+      });
+  } finally {
+    dispose();
+  }
+});
+
+test('only simultaneous Home starts share a creation, and failure is never silently retried', async () => {
+  const h = createMockContext();
+  h.setRoute({type: 'home'});
+  h.setLocation({directory: await makeGoalFixture('Unrelated')});
   h.enableTabs();
   const dispose = await GoalTuiPluginV2.setup(h.stub);
   try {
-    // First action creates + caches session S1 and dispatches there.
-    await h.find('fixate-on.add')!.run();
-    await flush();
-    expect(h.creates.length).toBe(1);
-    expect(h.synthetics[0].sessionID).toBe('created-session-abc');
-
-    // Second action while still home reuses the cached S1 (no second create).
-    await h.find('fixate-on.pause')!.run();
-    await flush();
-    expect(h.creates.length).toBe(1);
-    expect(h.synthetics[1].sessionID).toBe('created-session-abc');
-
-    // Now the dispatch to the cached S1 fails: the cache must be invalidated so
-    // the NEXT action creates a fresh session instead of pinning a dead one.
+    const add = h.find('fixate-on.add')!;
+    await Promise.all([add.run(), add.run()]);
+    expect(h.creates).toHaveLength(1);
+    expect(h.synthetics.map(s => s.sessionID)).toEqual([
+      'created-session-abc',
+      'created-session-abc',
+    ]);
+    h.setRoute({type: 'home'});
     h.failSynthetic();
-    await h.find('fixate-on.pause')!.run();
-    await flush();
-    expect(h.creates.length).toBe(1); // still the cached S1 — create isn't retried mid-failure
+    await add.run();
+    expect(h.creates).toHaveLength(2);
+    expect(h.synthetics).toHaveLength(2);
     expect(
       h.toasts.some(
         t => t.variant === 'error' && t.message.includes('Command failed'),
       ),
     ).toBe(true);
-
-    // The cache was cleared; the next action creates a brand-new session.
-    await h.find('fixate-on.pause')!.run();
-    await flush();
-    expect(h.creates.length).toBe(2);
-    expect(h.synthetics[h.synthetics.length - 1].sessionID).toBe(
-      'created-session-abc',
-    );
+    h.setRoute({type: 'home'});
+    await add.run();
+    expect(h.creates).toHaveLength(3);
+    expect(h.synthetics.at(-1)?.sessionID).toBe('created-session-3');
   } finally {
     dispose();
   }
@@ -1078,7 +1308,7 @@ describe('a key with no goal of this session steers nothing', () => {
     const {dashboardFooterText} = await import('../src/tui-views.ts');
     const render = (target: string | null): string =>
       dashboardFooterText(
-        target,
+        target ? {status: 'active'} : null,
         'ctrl+shift+g d',
         'ctrl+shift+g p',
         'ctrl+shift+g r',
@@ -1130,7 +1360,6 @@ describe('a key pressed while the DASHBOARD ROUTE is current', () => {
     const workspace = await makeGoalFixture('a goal on the dashboard');
     h.setLocation({directory: workspace});
     const dispose = await GoalTuiPluginV2.setup(h.stub);
-    await waitForHydration(workspace);
     try {
       // The dashboard is open, so the companion is showing this goal and the footer is
       // advertising the three keys for it.
@@ -1161,12 +1390,36 @@ describe('a key pressed while the DASHBOARD ROUTE is current', () => {
     }
   }, 30_000);
 
+  test('no requests are sent for blank goal prompts', async () => {
+    const h = createMockContext();
+    h.setLocation({directory: await makeGoalFixture('Stationary card')});
+    const dispose = await GoalTuiPluginV2.setup(h.stub);
+    try {
+      await h.find('fixate-on.dashboard')!.run();
+      await flush();
+      onRoute(h);
+      const prompts: string[] = [];
+      h.dialog.prompt = async ({title}) => {
+        prompts.push(title);
+        return '   \t ';
+      };
+      for (const verb of ['edit', 'checkpoint', 'sequence', 'add'])
+        await h.find('fixate-on.' + verb)!.run();
+      await flush();
+      expect(prompts).toHaveLength(4);
+      expect(h.commands).toHaveLength(0);
+      expect(h.synthetics).toHaveLength(0);
+      expect(h.creates).toHaveLength(0);
+    } finally {
+      await dispose();
+    }
+  });
+
   test('edit and checkpoint name it too, rather than opening a prompt into a new session', async () => {
     const h = createMockContext();
     const workspace = await makeGoalFixture('a goal to edit from the route');
     h.setLocation({directory: workspace});
     const dispose = await GoalTuiPluginV2.setup(h.stub);
-    await waitForHydration(workspace);
     try {
       await h.find('fixate-on.dashboard')!.run();
       await flush();
@@ -1257,9 +1510,7 @@ describe('v2 companion reads the configured workspaceDirectory', () => {
 
     const dispose = await GoalTuiPluginV2.setup(h.stub);
     try {
-      // The baseline read is SILENT by design — pre-existing goals must not toast as new.
-      // Wait for it on the CONDITION (the loop's directory resolved), then add a goal.
-      await waitForLoopReady();
+      await openDashboard(h);
       await addGoalToWorkspace(
         configured,
         'a goal added after the loop baselined',
@@ -1290,7 +1541,7 @@ describe('v2 companion reads the configured workspaceDirectory', () => {
 
     const dispose = await GoalTuiPluginV2.setup(h.stub);
     try {
-      await waitForLoopReady();
+      await openDashboard(h);
       await addGoalToWorkspace(
         workspace,
         'a goal added after the loop baselined',
@@ -1304,4 +1555,87 @@ describe('v2 companion reads the configured workspaceDirectory', () => {
       await dispose();
     }
   }, 30_000);
+});
+
+for (const current of ['objective', null]) {
+  test(`a terminal shortcut uses only the matching workspace command (${current ?? 'unavailable'})`, async () => {
+    const h = createMockContext();
+    const directory = await makeGoalFixture('Finished', 'budgetLimited');
+    h.setLocation({directory, workspaceID: 'wrk_current'});
+    const lookups: unknown[] = [];
+    Object.assign(h.stub.data, {
+      location: {
+        command: {
+          list: (location: unknown) => {
+            lookups.push(location);
+            return [
+              {name: 'goal', description: 'Built-in'},
+              ...(current
+                ? [{name: current, description: GOAL_COMMAND_DESCRIPTION}]
+                : []),
+            ];
+          },
+        },
+      },
+    });
+    const dispose = await GoalTuiPluginV2.setup(h.stub);
+    try {
+      await h.find('fixate-on.resume')!.run();
+      const hint = h.toasts.find(
+        t => t.variant === 'warning' && t.message.includes('goal has ended'),
+      )?.message;
+      expect(hint).not.toContain('/goal');
+      expect(hint).toContain(current ? '/objective clear ' + GOAL_ID : 'Clear');
+      expect(lookups).toContainEqual({directory, workspaceID: 'wrk_current'});
+      expect(h.commands).toHaveLength(0);
+      expect(h.synthetics).toHaveLength(0);
+    } finally {
+      await dispose();
+    }
+  });
+}
+
+test('the full dashboard page scrolls and exits to Home without opening a modal first', async () => {
+  const {createRoot} = await import('solid-js');
+  const routeMod = await import('../src/tui-dashboard-route.tsx');
+  const {spyOn} = await import('bun:test');
+  const actions: string[] = [];
+  const spy = spyOn(routeMod, 'DashboardRoute').mockImplementation(props => {
+    props.registerScrollCommands?.({
+      up: () => actions.push('up'),
+      down: () => actions.push('down'),
+      pageUp: () => actions.push('pgup'),
+      pageDown: () => actions.push('pgdn'),
+    });
+    return null as never;
+  });
+  const h = createMockContext();
+  h.setLocation({directory: await makeEmptyWorkspace()});
+  h.setRoute({type: 'plugin', name: 'goal-dashboard'} as never);
+  const dispose = await GoalTuiPluginV2.setup(h.stub);
+  try {
+    createRoot(unmount => {
+      try {
+        h.getRoute()!.render();
+        const down = h.find('fixate-on.scroll.down') as V2Command & {
+          enabled: () => boolean;
+        };
+        expect(down.enabled()).toBe(true);
+        down.run();
+        expect(actions).toEqual(['down']);
+        const close = h
+          .getLayers()
+          .flatMap(layer => layer.commands)
+          .find(cmd => cmd.bind === 'escape');
+        expect(close).toBeDefined();
+        close!.run();
+        expect(h.stub.ui.router.current().type).toBe('home');
+      } finally {
+        unmount();
+      }
+    });
+  } finally {
+    spy.mockRestore();
+    dispose();
+  }
 });

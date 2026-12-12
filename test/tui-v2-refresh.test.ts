@@ -5,7 +5,11 @@ import * as disk from '../src/tui-disk-state.ts';
 import type {DiskGoalRead} from '../src/tui-disk-state.ts';
 import {createGoalState} from '../src/state-machine.ts';
 import {GOAL_STATE_ROOT_CHANGED} from '../src/state-root-rpc.ts';
-import {createTuiStateStore, serializeGoalForTui} from '../src/tui-state.ts';
+import {
+  createTuiStateStore,
+  serializeGoalForTui,
+  encodeGoalToolMetadata,
+} from '../src/tui-state.ts';
 import {wireV2Events} from '../src/tui-v2-events.ts';
 import {createStateRootResolver} from '../src/tui-v2-state-root.ts';
 import {deferred, waitFor} from './wait-for.ts';
@@ -81,8 +85,8 @@ function fixture() {
     source,
     store,
     wiring,
-    emit: (type: string) => {
-      for (const handler of handlers.get(type) ?? []) handler({});
+    emit: (type: string, event: unknown = {}) => {
+      for (const handler of handlers.get(type) ?? []) handler(event);
     },
     listeners: () => [...handlers.values()].reduce((n, set) => n + set.size, 0),
   };
@@ -190,4 +194,35 @@ describe('v2 refresh binding', () => {
     expect(store.getAllSnapshots()).toEqual([]);
     expect(listeners()).toBe(0);
   });
+});
+
+test('a shared server cannot add a foreign worktree to the active dashboard', async () => {
+  const {directory, requests, source, store, wiring, emit} = fixture();
+  source.mockResolvedValue(readable('on disk'));
+  const refresh = wiring.refresh();
+  await waitFor(() => requests.length === 1, 'root request');
+  requests[0].reply.resolve({stateRoot: join(directory, 'goals')});
+  await refresh;
+  const send = (path: string, sessionID: string, description: string) => {
+    const snapshot = serializeGoalForTui(
+      createGoalState(sessionID, description),
+    );
+    emit('session.tool.success', {
+      location: {directory: path},
+      data: {
+        sessionID,
+        metadata: encodeGoalToolMetadata([
+          {kind: 'create', timestamp: Date.now(), sessionID, snapshot},
+        ]),
+      },
+    });
+  };
+  send(directory + '-other', 'ses_ignored', 'foreign worktree');
+  send(directory, 'ses_nearby', 'same worktree');
+  expect(
+    store
+      .getAllSnapshots()
+      .map(s => s.condition)
+      .sort(),
+  ).toEqual(['on disk', 'same worktree']);
 });

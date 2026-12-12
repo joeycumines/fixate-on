@@ -7,7 +7,7 @@
 import {readFileSync} from 'node:fs';
 import {isAbsolute, resolve} from 'node:path';
 import type {GoalState} from './state-machine.ts';
-import {chargedTokens} from './accounting.ts';
+import {chargedTokens, contextTokens} from './accounting.ts';
 import {escapeGoalText, escapeXmlAttribute} from './escape.ts';
 
 const CONTINUATION_TEMPLATE = `Continue working toward the active thread goal.
@@ -243,10 +243,7 @@ export function buildContinueMessage(
       : '';
   const continuationSteering = !budgetLimit ? renderContinuation(goal) : '';
 
-  const remainingTokens = Math.max(
-    0,
-    goal.maxTokens - goal.totalTokens - goal.compactionBaselineTokens,
-  );
+  const remainingTokens = Math.max(0, goal.maxTokens - contextTokens(goal));
   const remainingTurns = Math.max(0, goal.maxTurns - goal.turnCount);
   const elapsedSeconds = Math.max(
     0,

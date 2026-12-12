@@ -21,6 +21,13 @@ import type {
   TuiPluginMeta,
 } from '@opencode-ai/plugin/tui';
 import type {PluginOptions} from '@opencode-ai/plugin';
+import {createComputed, createRoot, on} from 'solid-js';
+import {registerHomeSubmit} from './tui-v1-home.tsx';
+import {createV1Dashboard} from './tui-v1-dashboard.ts';
+import {goalBinding} from './tui-chords.ts';
+import {TERMINAL_STATUSES} from './goal-types.ts';
+import {GOAL_COMMAND_TEMPLATE_PREFIX} from './native-agent-config.ts';
+import {v1SessionSelection} from './v1-selection.ts';
 import {
   createTuiStateStore,
   GOAL_TUI_EVENT_TITLE,
@@ -38,12 +45,13 @@ import {
 import {
   BRIEFING_SESSION_KEY,
   summarizeGoalsNeedingYou,
+  shouldToast,
   ToastCoalescer,
 } from './tui-toast-policy.ts';
 import {
-  formatGoalStatusDashboard,
-  goalListRow,
-  resolveFocusedGoalId,
+  focusGoalOption,
+  resolveFocusedGoal,
+  terminalCardHint,
 } from './tui-views.ts';
 import {soundForEvent} from './tui-sound.ts';
 
@@ -68,8 +76,7 @@ export interface GoalTuiPluginOptions {
   /**
    * Workspace directory to scan for persisted goal state, as
    * `<directory>/<stateRoot>/sessions/<sessionID>/state.json`. Defaults to the
-   * TUI process's working directory, which matches where opencode is normally
-   * launched.
+   * open session's directory or the current TUI workspace on Home.
    */
   directory?: string;
 
@@ -81,21 +88,6 @@ export interface GoalTuiPluginOptions {
    * @default ".opencode/goals"
    */
   stateRoot?: string;
-}
-
-/**
- * The chord prefix for all fixate-on keybindings (`g` = goal). A target-less
- * layer (no `target` field) stays active even when the text-area prompt is
- * focused. Prefix and continuation key are captured via `preventDefault` +
- * `stopPropagation` so the text input never sees them.
- */
-const GOAL_PREFIX = 'ctrl+shift+g';
-
-/**
- * Builds a chord binding string: prefix + space + action key.
- */
-function chord(actionKey: string): string {
-  return `${GOAL_PREFIX} ${actionKey}`;
 }
 
 /**
@@ -122,6 +114,7 @@ export const GoalTuiPlugin: TuiPlugin = async (
   };
 
   const store = createTuiStateStore();
+  let disposed = false;
 
   const activeSessionID = (): string | null => {
     const route = api.route.current;
@@ -159,68 +152,107 @@ export const GoalTuiPlugin: TuiPlugin = async (
 
   // Every mutating dispatch arms the watchdog; a store event for the same
   // session disarms it. Read-only commands are never armed.
+  // The 1.x TUI shares the server config, including our generated main
+  // template and subcommands. Never dispatch a same-named unrelated command.
+  const commandName = (): string | null => {
+    const registered = Object.entries(api.state?.config?.command ?? {}).filter(
+      ([name, entry]) =>
+        name.trim() &&
+        entry?.template?.startsWith(
+          `${GOAL_COMMAND_TEMPLATE_PREFIX} $ARGUMENTS\n`,
+        ),
+    );
+    return registered.length === 1 ? registered[0][0] : null;
+  };
   const degraded = createDegradedModeDetector();
-  const watchdogs = createGoalWatchdogs('v1', message => {
-    api.ui.toast({
-      variant: 'warning',
-      title: PRODUCT_DISPLAY_NAME,
-      message: degraded.checkDispatch() ?? message,
-      duration: 8000,
-    });
-  });
+  const watchdogs = createGoalWatchdogs(
+    'v1',
+    message => {
+      api.ui.toast({
+        variant: 'warning',
+        title: PRODUCT_DISPLAY_NAME,
+        message: degraded.checkDispatch() ?? message,
+        duration: 8000,
+      });
+    },
+    undefined,
+    commandName,
+  );
   store.subscribe(event => {
     degraded.noteSurfaceAlive();
     watchdogs.disarmSession(event.sessionID);
   });
 
-  /**
-   * Dispatches a goal subcommand to the active session via `session.command`.
-   * Automatically creates a new session if none is currently active.
-   */
-  const sendGoalCommand = async (command: string): Promise<void> => {
-    let sessionID = activeSessionID();
-    if (!sessionID) {
-      try {
-        const created = await api.client.session.create(
-          {} as Record<string, unknown>,
-        );
-        const data = (created as {data?: {id?: unknown}; id?: unknown}) ?? {};
-        const newID =
-          typeof data.data?.id === 'string'
-            ? data.data.id
-            : typeof data.id === 'string'
-              ? data.id
-              : '';
-        if (newID) {
-          sessionID = newID;
-          api.ui.toast({
-            variant: 'info',
-            title: PRODUCT_DISPLAY_NAME,
-            message: 'Started a new session for the goal.',
-          });
-        }
-      } catch {
-        // Session creation failed; proceed to prompt the user.
-      }
+  // A read from Home must never create an empty conversation. Only Add
+  // and Sequence can start one, and only once the route can show it.
+  const home = registerHomeSubmit(api);
+  let creating: Promise<string | null> | undefined;
+  const openSession = async (): Promise<string | null> => {
+    if (creating) return creating;
+    creating = (async () => {
+      const {data} = await api.client.session.create({}, {throwOnError: true});
+      if (disposed) return null;
+      if (api.route.current.name !== 'home')
+        throw new Error('The open session changed. Start the goal again.');
+      if (!data?.id) throw new Error('Could not create the session.');
+      api.route.navigate('session', {sessionID: data.id});
+      return data.id;
+    })();
+    try {
+      return await creating;
+    } finally {
+      creating = undefined;
     }
-    if (!sessionID) {
-      api.ui.toast({
-        variant: 'warning',
-        title: PRODUCT_DISPLAY_NAME,
-        message: 'Open a session before controlling a goal.',
-      });
+  };
+
+  // Keep the session selected when the dialog opened, even after navigation.
+  const sendGoalCommand = async (
+    command: string,
+    sessionID: string | null,
+    start = false,
+  ): Promise<void> => {
+    if (disposed) return;
+    if (!sessionID && (!start || api.route.current.name !== 'home')) {
+      refuseWithReason('Open a session before controlling a goal.');
       return;
     }
     try {
-      await api.client.session.command({
-        sessionID,
-        command: 'goal',
-        arguments: command,
-      });
+      const name = commandName();
+      if (!name)
+        throw new Error(
+          'Cannot identify the Fixate command. Check the server plugin and command configuration.',
+        );
+      if (!sessionID && home) {
+        await home.start(name, command);
+        return;
+      }
+      sessionID ??= await openSession();
+      if (!sessionID || disposed) return;
       if (isMutatingGoalCommand(command)) {
         watchdogs.arm(sessionID, command);
+        api.ui.toast({
+          variant: 'info',
+          title: PRODUCT_DISPLAY_NAME,
+          message: outcomeNeutralLabel(command),
+        });
       }
+      const {model, ...selection} = v1SessionSelection(
+        sessionID,
+        api.state?.session?.get?.(sessionID),
+      );
+      await api.client.session.command(
+        {
+          sessionID,
+          command: name,
+          arguments: command,
+          ...selection,
+          ...(model ? {model: `${model.providerID}/${model.modelID}`} : {}),
+        },
+        {throwOnError: true},
+      );
     } catch (error) {
+      if (sessionID) watchdogs.cancel(sessionID, command);
+      if (disposed) return;
       api.ui.toast({
         variant: 'error',
         title: PRODUCT_DISPLAY_NAME,
@@ -229,295 +261,29 @@ export const GoalTuiPlugin: TuiPlugin = async (
     }
   };
 
-  // The cockpit is a DialogSelect → DialogAlert → DialogSelect navigation flow
-  // using the host's built-in arrow/enter support.
-  const getCockpitSnapshots = (): GoalTuiSnapshot[] => {
-    const sessionID = activeSessionID();
-    let snaps = sessionID ? store.getSnapshots(sessionID) : [];
-    if (snaps.length === 0) {
-      snaps = store.getAllSnapshots().filter(s => s.origin === 'disk');
-    }
-    return snaps;
-  };
+  function requestChange(sessionID: string | null, command: string) {
+    void sendGoalCommand(command, sessionID);
+  }
 
-  const dashboardSections = (): {title: string; text: string}[] => {
-    return formatGoalStatusDashboard(getCockpitSnapshots(), activeSessionID());
-  };
-
-  const dashboardMessage = (): string => {
-    return dashboardSections()
-      .map(section => `${section.title}\n${section.text}`)
-      .join('\n\n');
-  };
-
-  const formatGoalDetail = (snap: GoalTuiSnapshot): string => {
-    // Provide the active session ID so cross-session goals retain their origin label in details.
-    const sections = formatGoalStatusDashboard([snap], activeSessionID());
-    return sections.map(s => `${s.title}\n${s.text}`).join('\n\n');
-  };
-
-  let dashboardUnsubscribe: (() => void) | null = null;
-  let cockpitGeneration = 0;
-
-  const cleanupCockpit = (): void => {
-    if (dashboardUnsubscribe) {
-      try {
-        dashboardUnsubscribe();
-      } catch {
-        // Best-effort cleanup.
-      }
-      dashboardUnsubscribe = null;
-    }
-  };
-
-  // On v1, DialogAlert Enter triggers onConfirm right before the host auto-clears
-  // the dialog. A synchronous dialog replacement inside onConfirm would be destroyed
-  // by that auto-clear, so we defer replacement past the clear cycle.
-  const CHAIN_REOPEN_MS = 30;
-  const chainReplace: typeof api.ui.dialog.replace = (render, onClose) => {
-    api.ui.dialog.clear();
-    setTimeout(() => {
-      api.ui.dialog.replace(render, onClose);
-    }, CHAIN_REOPEN_MS);
-  };
-
-  const showGoalActions = (goalId: string, gen: number): void => {
-    if (gen !== cockpitGeneration) return;
-    const actions = [
-      {title: 'Pause', value: 'pause', description: 'Pause this goal'},
-      {title: 'Resume', value: 'resume', description: 'Resume this goal'},
-      {title: 'Focus', value: 'focus', description: 'Focus this goal'},
-      {
-        title: 'Edit Objective',
-        value: 'edit',
-        description: 'Change the objective',
-      },
-      {
-        title: 'Checkpoint',
-        value: 'checkpoint',
-        description: 'Save a checkpoint',
-      },
-      {title: 'Clear', value: 'clear', description: 'Clear this goal'},
-      {
-        title: '← Back to Goals',
-        value: 'back',
-        description: 'Return to goal list',
-      },
-    ];
-    chainReplace(
-      () =>
-        api.ui.DialogSelect({
-          title: `Actions: ${goalId.substring(0, 8)}`,
-          options: actions,
-          onSelect: option => {
-            if (gen !== cockpitGeneration) return;
-            switch (option.value) {
-              case 'pause':
-                // Explicitly pass goalId; a bare verb defaults to the currently focused goal.
-                void sendGoalCommand(`pause ${goalId}`);
-                api.ui.toast({
-                  variant: 'info',
-                  title: PRODUCT_DISPLAY_NAME,
-                  message: outcomeNeutralLabel('pause'),
-                });
-                showGoalDetail(goalId, gen);
-                break;
-              case 'resume':
-                void sendGoalCommand(`resume ${goalId}`);
-                api.ui.toast({
-                  variant: 'info',
-                  title: PRODUCT_DISPLAY_NAME,
-                  message: outcomeNeutralLabel('resume'),
-                });
-                showGoalDetail(goalId, gen);
-                break;
-              case 'focus':
-                void sendGoalCommand(`focus ${goalId}`);
-                api.ui.toast({
-                  variant: 'info',
-                  title: PRODUCT_DISPLAY_NAME,
-                  message: outcomeNeutralLabel(`focus ${goalId}`),
-                });
-                showGoalDetail(goalId, gen);
-                break;
-              case 'edit':
-                chainReplace(() =>
-                  api.ui.DialogPrompt({
-                    title: 'Edit Goal',
-                    placeholder: 'Updated objective',
-                    onConfirm: objective => {
-                      api.ui.dialog.clear();
-                      if (!objective) {
-                        showGoalActions(goalId, gen);
-                        return;
-                      }
-                      // Target this specific goal; editing transitions a paused goal back to active.
-                      void sendGoalCommand(`edit ${goalId} ${objective}`);
-                      api.ui.toast({
-                        variant: 'info',
-                        title: PRODUCT_DISPLAY_NAME,
-                        message: outcomeNeutralLabel('edit'),
-                      });
-                      showGoalDetail(goalId, gen);
-                    },
-                  }),
-                );
-                break;
-              case 'checkpoint':
-                chainReplace(() =>
-                  api.ui.DialogPrompt({
-                    title: 'Save Checkpoint',
-                    placeholder: 'Checkpoint summary',
-                    onConfirm: summary => {
-                      api.ui.dialog.clear();
-                      if (!summary) {
-                        showGoalActions(goalId, gen);
-                        return;
-                      }
-                      // Target this specific goal; a bare checkpoint would update the focused goal's clock.
-                      void sendGoalCommand(`checkpoint ${goalId} ${summary}`);
-                      api.ui.toast({
-                        variant: 'info',
-                        title: PRODUCT_DISPLAY_NAME,
-                        message: outcomeNeutralLabel('checkpoint'),
-                      });
-                      showGoalDetail(goalId, gen);
-                    },
-                  }),
-                );
-                break;
-              case 'clear':
-                // Target this specific goal instead of clearing all goals in the session.
-                void sendGoalCommand(`clear ${goalId}`);
-                api.ui.toast({
-                  variant: 'info',
-                  title: PRODUCT_DISPLAY_NAME,
-                  message: outcomeNeutralLabel('clear'),
-                });
-                cleanupCockpit();
-                api.ui.dialog.clear();
-                break;
-              case 'back':
-                showDashboard();
-                break;
-            }
-          },
-        }),
-      () => {
-        if (gen === cockpitGeneration) cleanupCockpit();
-      },
-    );
-  };
-
-  /** Step 2: Detail card for a selected goal. */
-  const showGoalDetail = (goalId: string, gen: number): void => {
-    if (gen !== cockpitGeneration) return;
-    const snaps = getCockpitSnapshots();
-    const snap = snaps.find(s => s.goalId === goalId);
-    if (!snap) {
-      showDashboard();
-      return;
-    }
-    chainReplace(
-      () =>
-        api.ui.DialogAlert({
-          title: `Goal: ${goalId.substring(0, 8)}`,
-          message: formatGoalDetail(snap),
-          // Confirm triggers onConfirm while replace onClose only fires on Escape.
-          // Without onConfirm, this chained card is keyboard-inert on v1.
-          onConfirm: () => {
-            if (gen === cockpitGeneration) {
-              showGoalActions(goalId, gen);
-            }
-          },
-        }),
-      () => {
-        if (gen === cockpitGeneration) cleanupCockpit();
-      },
-    );
-  };
-
-  const renderGoalList = (snaps: GoalTuiSnapshot[], gen: number): void => {
-    api.ui.dialog.replace(
-      () =>
-        api.ui.DialogSelect({
-          title: PRODUCT_DISPLAY_NAME,
-          // Goals belonging to other sessions are labelled to ensure attribution remains clear.
-          options: snaps.map((s, idx) => ({
-            ...goalListRow(s, idx, activeSessionID()),
-            value: s.goalId,
-          })),
-          onSelect: option => {
-            if (gen !== cockpitGeneration) return;
-            cleanupCockpit();
-            showGoalDetail(option.value, gen);
-          },
-        }),
-      () => {
-        if (gen === cockpitGeneration) cleanupCockpit();
-      },
-    );
-  };
-
-  const showDashboard = (): void => {
-    cockpitGeneration++;
-    const gen = cockpitGeneration;
-    cleanupCockpit();
-
-    const snaps = getCockpitSnapshots();
-    if (snaps.length === 0) {
-      api.ui.dialog.replace(
-        () =>
-          api.ui.DialogAlert({
-            title: PRODUCT_DISPLAY_NAME,
-            message: dashboardMessage(),
-            onConfirm: () => {
-              cleanupCockpit();
-              api.ui.dialog.clear();
-            },
-          }),
-        () => cleanupCockpit(),
-      );
-      return;
-    }
-
-    renderGoalList(snaps, gen);
-
-    dashboardUnsubscribe = store.subscribe(() => {
-      if (gen !== cockpitGeneration) return;
-      const currentSnaps = getCockpitSnapshots();
-      if (currentSnaps.length === 0) {
-        api.ui.dialog.replace(
-          () =>
-            api.ui.DialogAlert({
-              title: PRODUCT_DISPLAY_NAME,
-              message: 'No active goals.',
-              onConfirm: () => {
-                cleanupCockpit();
-                api.ui.dialog.clear();
-              },
-            }),
-          () => cleanupCockpit(),
-        );
-        return;
-      }
-      renderGoalList(currentSnaps, gen);
-    });
-  };
+  const dashboard = createV1Dashboard(api, store, commandName, requestChange);
 
   // Palette and chord verbs explicitly specify the goal they act upon.
   // A bare verb acts on the focused goal, which might not be what the user is inspecting.
   // resolveFocusedGoalId resolves only for the current session, refusing execution
   // if no goal is active rather than guessing across session boundaries.
-  const paletteTarget = (): {goalId: string} | {refusal: string} => {
+  const paletteTarget = (
+    clearing = false,
+  ): {goalId: string; sessionID: string} | {refusal: string} => {
     const sessionID = activeSessionID();
     if (sessionID === null)
       return {refusal: 'Open a session before controlling a goal.'};
     const snaps = store.getSnapshots(sessionID);
     if (snaps.length === 0) return {refusal: 'This session has no goals.'};
-    const goalId = resolveFocusedGoalId(store, sessionID);
-    if (goalId === null) return {refusal: 'This session has no goals.'};
-    return {goalId};
+    const goal = resolveFocusedGoal(store, sessionID);
+    if (!goal) return {refusal: 'This session has no goals.'};
+    const hint = terminalCardHint(goal, commandName());
+    if (!clearing && hint) return {refusal: hint};
+    return {goalId: goal.goalId, sessionID};
   };
 
   const refuseWithReason = (refusal: string): void => {
@@ -534,12 +300,7 @@ export const GoalTuiPlugin: TuiPlugin = async (
       refuseWithReason(target.refusal);
       return;
     }
-    void sendGoalCommand(`pause ${target.goalId}`);
-    api.ui.toast({
-      variant: 'info',
-      title: PRODUCT_DISPLAY_NAME,
-      message: outcomeNeutralLabel('pause'),
-    });
+    requestChange(target.sessionID, `pause ${target.goalId}`);
   };
 
   const handleResume = (): void => {
@@ -548,26 +309,16 @@ export const GoalTuiPlugin: TuiPlugin = async (
       refuseWithReason(target.refusal);
       return;
     }
-    void sendGoalCommand(`resume ${target.goalId}`);
-    api.ui.toast({
-      variant: 'info',
-      title: PRODUCT_DISPLAY_NAME,
-      message: outcomeNeutralLabel('resume'),
-    });
+    requestChange(target.sessionID, `resume ${target.goalId}`);
   };
 
   const handleClear = (): void => {
-    const target = paletteTarget();
+    const target = paletteTarget(true);
     if ('refusal' in target) {
       refuseWithReason(target.refusal);
       return;
     }
-    void sendGoalCommand(`clear ${target.goalId}`);
-    api.ui.toast({
-      variant: 'info',
-      title: PRODUCT_DISPLAY_NAME,
-      message: outcomeNeutralLabel('clear'),
-    });
+    requestChange(target.sessionID, `clear ${target.goalId}`);
   };
 
   const handleEdit = (): void => {
@@ -585,13 +336,8 @@ export const GoalTuiPlugin: TuiPlugin = async (
           // Close the modal before dispatching: the low-level replace API does not
           // auto-dismiss on confirm, which would leave the prompt dialog stuck open.
           api.ui.dialog.clear();
-          if (!objective) return;
-          void sendGoalCommand(`edit ${goalId} ${objective}`);
-          api.ui.toast({
-            variant: 'info',
-            title: PRODUCT_DISPLAY_NAME,
-            message: outcomeNeutralLabel('edit'),
-          });
+          if (!objective?.trim()) return;
+          requestChange(target.sessionID, `edit ${goalId} ${objective}`);
         },
       }),
     );
@@ -610,19 +356,14 @@ export const GoalTuiPlugin: TuiPlugin = async (
         placeholder: 'Checkpoint summary',
         onConfirm: summary => {
           api.ui.dialog.clear();
-          if (!summary) return;
-          void sendGoalCommand(`checkpoint ${goalId} ${summary}`);
-          api.ui.toast({
-            variant: 'info',
-            title: PRODUCT_DISPLAY_NAME,
-            message: outcomeNeutralLabel('checkpoint'),
-          });
+          if (!summary?.trim()) return;
+          requestChange(target.sessionID, `checkpoint ${goalId} ${summary}`);
         },
       }),
     );
   };
 
-  // Register command palette entries and chord bindings (`ctrl+shift+g` + action key).
+  // Register command palette entries and goal chords.
   // The layer is target-less so it stays active even when the prompt text area is focused.
   //
   // Action keys:
@@ -639,7 +380,7 @@ export const GoalTuiPlugin: TuiPlugin = async (
         description:
           'Open the live goal dashboard (goal status, tokens, turns)',
         category: PRODUCT_DISPLAY_NAME,
-        run: showDashboard,
+        run: () => dashboard.open(activeSessionID()),
       },
       {
         name: 'fixate-on.pause',
@@ -663,8 +404,8 @@ export const GoalTuiPlugin: TuiPlugin = async (
         name: 'fixate-on.clear',
         namespace: 'palette',
         slashName: 'goal-clear',
-        title: `${PRODUCT_DISPLAY_NAME}: Clear Goals`,
-        description: 'Clear active goal(s)',
+        title: `${PRODUCT_DISPLAY_NAME}: Clear Goal`,
+        description: 'Clear the focused goal',
         category: PRODUCT_DISPLAY_NAME,
         run: handleClear,
       },
@@ -694,7 +435,7 @@ export const GoalTuiPlugin: TuiPlugin = async (
         description: 'List all active and archived goals',
         category: PRODUCT_DISPLAY_NAME,
         run: () => {
-          void sendGoalCommand('list');
+          void sendGoalCommand('list', activeSessionID());
         },
       },
       {
@@ -705,7 +446,7 @@ export const GoalTuiPlugin: TuiPlugin = async (
         description: 'Show goal history and transition log',
         category: PRODUCT_DISPLAY_NAME,
         run: () => {
-          void sendGoalCommand('history');
+          void sendGoalCommand('history', activeSessionID());
         },
       },
       {
@@ -717,7 +458,11 @@ export const GoalTuiPlugin: TuiPlugin = async (
         category: PRODUCT_DISPLAY_NAME,
         run: () => {
           const sessionID = activeSessionID();
-          const goals = sessionID ? store.getSnapshots(sessionID) : [];
+          const goals = sessionID
+            ? store
+                .getSnapshots(sessionID)
+                .filter(goal => !TERMINAL_STATUSES.has(goal.status))
+            : [];
           if (goals.length === 0) {
             api.ui.toast({
               variant: 'warning',
@@ -729,19 +474,10 @@ export const GoalTuiPlugin: TuiPlugin = async (
           api.ui.dialog.replace(() =>
             api.ui.DialogSelect({
               title: 'Focus Goal',
-              options: goals.map((g, idx) => ({
-                title: `${idx + 1}. ${g.condition}`,
-                value: g.goalId,
-                description: `Status: ${g.status}`,
-              })),
+              options: goals.map(focusGoalOption),
               onSelect: option => {
                 api.ui.dialog.clear();
-                void sendGoalCommand(`focus ${option.value}`);
-                api.ui.toast({
-                  variant: 'info',
-                  title: PRODUCT_DISPLAY_NAME,
-                  message: outcomeNeutralLabel(`focus ${option.value}`),
-                });
+                requestChange(sessionID, `focus ${option.value}`);
               },
             }),
           );
@@ -755,19 +491,15 @@ export const GoalTuiPlugin: TuiPlugin = async (
         description: 'Add a new goal to the session',
         category: PRODUCT_DISPLAY_NAME,
         run: () => {
+          const sessionID = activeSessionID();
           api.ui.dialog.replace(() =>
             api.ui.DialogPrompt({
               title: 'Add New Goal',
               placeholder: 'New goal objective',
               onConfirm: objective => {
                 api.ui.dialog.clear();
-                if (!objective) return;
-                void sendGoalCommand(`add ${objective}`);
-                api.ui.toast({
-                  variant: 'info',
-                  title: PRODUCT_DISPLAY_NAME,
-                  message: outcomeNeutralLabel('add'),
-                });
+                if (!objective?.trim()) return;
+                void sendGoalCommand(`add ${objective}`, sessionID, true);
               },
             }),
           );
@@ -781,19 +513,15 @@ export const GoalTuiPlugin: TuiPlugin = async (
         description: 'Start an ordered sequence of goals',
         category: PRODUCT_DISPLAY_NAME,
         run: () => {
+          const sessionID = activeSessionID();
           api.ui.dialog.replace(() =>
             api.ui.DialogPrompt({
               title: 'Start Goal Sequence',
               placeholder: 'Objective 1; Objective 2; Objective 3',
               onConfirm: text => {
                 api.ui.dialog.clear();
-                if (!text) return;
-                void sendGoalCommand(`sequence ${text}`);
-                api.ui.toast({
-                  variant: 'info',
-                  title: PRODUCT_DISPLAY_NAME,
-                  message: outcomeNeutralLabel('sequence'),
-                });
+                if (!text?.trim()) return;
+                void sendGoalCommand(`sequence ${text}`, sessionID, true);
               },
             }),
           );
@@ -801,12 +529,12 @@ export const GoalTuiPlugin: TuiPlugin = async (
       },
     ],
     bindings: [
-      {key: chord('d'), cmd: 'fixate-on.dashboard'},
-      {key: chord('p'), cmd: 'fixate-on.pause'},
-      {key: chord('r'), cmd: 'fixate-on.resume'},
-      {key: chord('c'), cmd: 'fixate-on.clear'},
-      {key: chord('e'), cmd: 'fixate-on.edit'},
-      {key: chord('k'), cmd: 'fixate-on.checkpoint'},
+      {key: goalBinding('d'), cmd: 'fixate-on.dashboard'},
+      {key: goalBinding('p'), cmd: 'fixate-on.pause'},
+      {key: goalBinding('r'), cmd: 'fixate-on.resume'},
+      {key: goalBinding('c'), cmd: 'fixate-on.clear'},
+      {key: goalBinding('e'), cmd: 'fixate-on.edit'},
+      {key: goalBinding('k'), cmd: 'fixate-on.checkpoint'},
     ],
   });
 
@@ -854,42 +582,72 @@ export const GoalTuiPlugin: TuiPlugin = async (
   );
   coalescer.startAutoFlush();
 
-  const refreshLoop = createDiskRefreshLoop({
-    directory: opts.directory,
-    stateRoot: opts.stateRoot,
-    store,
-    intervalMs: 1000,
-    onEvent: event => {
-      playSound(event.kind, event.snapshot?.status);
-      coalescer.accept(event, event.sessionID);
-    },
+  // /warp and /move can put the session in a different worktree from
+  // the TUI process. The SDK routes commands by session ID, but disk
+  // reads must follow the host's reactive session directory explicitly.
+  const directory = () => {
+    if (opts.directory) return opts.directory;
+    const id = activeSessionID();
+    const session = id ? api.state?.session?.get?.(id) : undefined;
+    return session?.directory || api.state?.path?.directory || undefined;
+  };
+  const reader = (directory?: string) =>
+    createDiskRefreshLoop({
+      directory,
+      stateRoot: opts.stateRoot,
+      store,
+      intervalMs: 1000,
+      onEvent: event => {
+        if (shouldToast(event)) playSound(event.kind, event.snapshot?.status);
+        coalescer.accept(event, event.sessionID);
+      },
+    });
+  let currentDirectory = directory();
+  let refreshLoop = reader(currentDirectory);
+  const stopWatching = createRoot(dispose => {
+    createComputed(
+      on(directory, next => {
+        if (disposed || next === currentDirectory) return;
+        currentDirectory = next;
+        refreshLoop.stop();
+        coalescer.reset();
+        watchdogs.dispose();
+        for (const {sessionID, goalId} of store.getAllSnapshots()) {
+          store.applyEvent({
+            kind: 'remove',
+            sessionID,
+            goalId,
+            timestamp: Date.now(),
+          });
+        }
+        refreshLoop = reader(next);
+        refreshLoop.start();
+      }),
+    );
+    return dispose;
   });
 
   // The refresh loop's first read seeds the store and its baseline together.
   //
   // The silent baseline suppresses transitional notifications, but active goals awaiting
   // user intervention are still summarized via a one-time initial briefing.
-  let disposed = false;
 
   // Register teardown before awaiting disk reads to capture disposals during hydration.
   api.lifecycle.onDispose(() => {
     disposed = true;
+    watchdogs.dispose();
     unregisterCommands();
+    stopWatching();
     coalescer.stopAutoFlush();
     refreshLoop.stop();
-    if (dashboardUnsubscribe) {
-      try {
-        dashboardUnsubscribe();
-      } catch {
-        // Best-effort cleanup.
-      }
-      dashboardUnsubscribe = null;
-    }
+    home?.dispose();
+    dashboard.dispose();
     log('info', 'TUI companion disposed.');
   });
 
-  await refreshLoop.tick();
-  if (!disposed) {
+  const initial = refreshLoop;
+  await initial.tick();
+  if (!disposed && refreshLoop === initial) {
     const snapshots = refreshLoop.getSnapshots();
     log('info', `Hydrated ${snapshots.length} goal(s) from persisted state.`);
     // An unreadable initial scan leaves the baseline unset; polling retries it.

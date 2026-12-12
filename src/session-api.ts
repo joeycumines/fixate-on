@@ -8,6 +8,8 @@
  * The adapter detects which shape is accepted per operation and caches the result.
  */
 
+import {v1SessionSelection} from './v1-selection.ts';
+
 const SHAPE_ERROR_PATTERNS = [
   /(?:missing|required).*(?:sessionID|path|body|query)/i,
   /(?:unknown|unrecognized|unexpected|invalid).*(?:sessionID|path|body|query|argument|field|key)/i,
@@ -33,7 +35,7 @@ export interface SessionApiOptions {
   preferredShape?: SdkShape;
   /** Opt-in adapters can stop a pending prompt before its next host call. */
   signal?: AbortSignal;
-  /** Verifiers must read post-turn messages, never a pre-turn context cache. */
+  /** Continuation and verification decisions need the current host transcript. */
   requireFreshMessages?: boolean;
   /** Revalidates child policy at the host's post-activation admission boundary. */
   beforePromptAdmission?: () => Promise<void>;
@@ -199,6 +201,11 @@ export function createOpenCodeSessionApi(
     throw new TypeError('OpenCode client.session is required');
   }
   const sessionClient: SessionClient = {session: sessionObj};
+  // The native 1.x SDK exposes the session status map. The 2.x adapter
+  // submits synthetic input and the host resolves its selection itself.
+  const readV1Selection =
+    typeof sessionObj.status === 'function' &&
+    typeof sessionObj.get === 'function';
   const capabilities = (
     client as {sessionCapabilities?: SessionClientCapabilities}
   ).sessionCapabilities;
@@ -324,11 +331,27 @@ export function createOpenCodeSessionApi(
         {path: {id: sessionID}, query: messageOptions},
       );
     },
-    promptAsync(
+    async promptAsync(
       sessionID: string,
       input: {parts?: unknown[]} & Record<string, unknown> = {},
       promptAsyncOptions?: PromptAsyncOptions,
     ): Promise<unknown> {
+      if (readV1Selection && input.model === undefined) {
+        promptAsyncOptions?.assertActive?.();
+        try {
+          const info = await invoke(
+            'get',
+            {sessionID},
+            {path: {id: sessionID}},
+          );
+          input = {...v1SessionSelection(sessionID, info), ...input};
+        } catch (error) {
+          // A human taking the turn during the read cancels an unsubmitted
+          // attempt even when the read fails. invoke checks again on success.
+          promptAsyncOptions?.assertActive?.();
+          throw error;
+        }
+      }
       return invoke(
         'promptAsync',
         {sessionID, ...input},

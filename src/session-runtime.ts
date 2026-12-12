@@ -5,14 +5,17 @@
  * without requiring the full session state manager.
  */
 
+import type {ActivationStops} from './activation-stops.ts';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import type {
   GoalState,
   GoalStateMachine,
   PendingIntent,
 } from './state-machine.ts';
+import type {KickoffPreparation} from './kickoff-preparation.ts';
 import type {GoalResult} from './persistence.ts';
 import type {UsageSnapshot} from './accounting.ts';
+import type {BackgroundDeferral} from './background-deferral.ts';
 import type {HumanTurn} from './human-turn.ts';
 
 export interface DefaultGoalOptions {
@@ -117,12 +120,16 @@ export interface RuntimeState {
    * ensures only incremental usage is billed per event.
    */
   seenSessionUsage: Map<string, UsageSnapshot>;
-  activeContinues: Map<string, string>;
+  prepareGoalUsage?: (sessionID: string, budgeted: boolean) => Promise<void>;
+  activeContinues: Map<
+    string,
+    {current?: () => boolean; next?: () => Promise<void>}
+  >;
   continuationControllers: Map<string, AbortController>;
   promptInFlightSessions: Set<string>;
   /**
-   * Sessions restored with an active goal awaiting the first genuine host idle
-   * event before safely resuming.
+   * Restored sessions awaiting a host idle or a quiet fallback poll. The
+   * recovery pause can outlive more than one process.
    */
   recoveryPendingSessions: Set<string>;
   seenIdleEventIDs: Set<string>;
@@ -137,17 +144,14 @@ export interface RuntimeState {
    * deferral and when escalation should occur. The wall-clock gate alone is not
    * a completion signal; only a later host idle with an empty background is.
    */
-  backgroundDeferrals?: Map<
-    string,
-    {
-      jobKeys: string[];
-      since: number;
-      nextRecheckAt: number;
-      extensions: number;
-      /** First-observed timestamp per job key; `since` is the oldest of these. */
-      jobSince: Record<string, number>;
-    }
-  >;
+  backgroundDeferrals?: Map<string, BackgroundDeferral>;
+  refreshBackgroundDeferral?: (
+    sessionID: string,
+  ) => Promise<BackgroundDeferral | undefined>;
+  resumeBackgroundPause?: (
+    sessionID: string,
+    current: () => boolean,
+  ) => Promise<void>;
   /** Consecutive busy-deferral counter per `${sessionID}:${goalId}` (M1 brake). */
   deferCounts: Map<string, number>;
   /**
@@ -207,10 +211,24 @@ export interface RuntimeState {
    * Prevents competing instances from dispatching actions on owned sessions.
    */
   canDriveSession?: (sessionID: string) => boolean;
+  /** Resolve the write lease before choosing a mutation target. */
+  prepareMutation?: (
+    sessionID: string,
+  ) => Promise<string | undefined> | undefined;
   /** Escalates an expired background-work deferral to a bounded pause with receipt. */
-  escalateBackgroundDeferral?: (sessionID: string) => Promise<void>;
+  escalateBackgroundDeferral?: (
+    sessionID: string,
+    nativeIdle?: () => boolean,
+  ) => Promise<void>;
   /** Clears any pending delayed kickoff timer for a session. */
   clearKickoffTimer?: (sessionID: string, goalId?: string) => void;
+  /** A generic command fallback is needed only if the host never took the turn. */
+  observeKickoffIdle?: (sessionID: string) => () => boolean;
+  /** A poll must keep this permission through every await up to host admission. */
+  prepareSessionIdle?: (
+    sessionID: string,
+    purpose?: 'retained-kickoff',
+  ) => Promise<(() => boolean) | undefined>;
   /**
    * Clears adapter-owned per-session idle/turn tracking (quiet windows, last
    * authenticated idle time, observed turn signatures). Registered by the
@@ -221,6 +239,16 @@ export interface RuntimeState {
   scheduleKickoff?: (sessionID: string, goalId: string, runId: string) => void;
   /** Retained admissions per session and goal; unrelated goals never overwrite each other. */
   pendingKickoffDispatch?: Map<string, Map<string, PendingKickoffDispatch>>;
+  /** Commands observing human stops before their work becomes visible. */
+  pendingActivations?: Map<string, Set<ActivationStops>>;
+  /** One replacement owns publication of the next goal set for each session. */
+  pendingReplacements: Map<
+    string,
+    {
+      targets: GoalStateMachine[];
+      ready: Promise<void>;
+    }
+  >;
   /** Durable guards for native host inputs that may have arrived after cancellation. */
   unconfirmedKickoffInputs: Map<string, Set<string>>;
   /** Sessions whose admission history was read or written without loss. */
@@ -261,6 +289,7 @@ export interface RuntimeState {
     sessionID: string,
     dispatch: unknown,
     assertActive: () => void,
+    assertIdle: () => void,
   ) => Promise<void>;
   /** Reports the status of a session goal without mutating it. */
   getGoalStatus?: (
@@ -276,6 +305,7 @@ export interface RuntimeState {
       clearKickoffOnSkip?: boolean;
       preserveKickoffOnSkip?: boolean;
       hasAttachments?: boolean;
+      kickoffPreparation?: KickoffPreparation;
       userCommandStartedAt?: number;
       source?: 'user-command' | 'goal-command';
     },
@@ -292,6 +322,9 @@ export interface PendingKickoffDispatch {
   exhausted?: boolean;
   inFlight?: boolean;
 }
+
+/** A staged replacement may roll back. Keep its predecessor's inputs retryable. */
+export class KickoffDeferredByReplacement extends Error {}
 
 /** A semantic change, replacement, stop or disposal invalidates this attempt. */
 export function kickoffAdmissionGuard(
@@ -318,11 +351,20 @@ export function kickoffAdmissionGuard(
       runtime.userInterventions.get(sessionID) !== intervention
     )
       throw new Error('Goal changed before kickoff admission completed.');
+    if (
+      runtime.pendingReplacements
+        ?.get(sessionID)
+        ?.targets.some(m => m.state.goalId === pending.goalId)
+    )
+      throw new KickoffDeferredByReplacement('Goal replacement in progress.');
   };
 }
 
 /** Each release belongs to one admission; another admission keeps the fence held. */
-const promptOwners = new WeakMap<RuntimeState, Map<string, Set<object>>>();
+const promptOwners = new WeakMap<
+  RuntimeState,
+  Map<string, Set<{started: number}>>
+>();
 
 export function acquirePromptInFlight(
   runtime: RuntimeState | undefined,
@@ -333,7 +375,7 @@ export function acquirePromptInFlight(
   if (!sessions) promptOwners.set(runtime, (sessions = new Map()));
   let owners = sessions.get(sessionID);
   if (!owners) sessions.set(sessionID, (owners = new Set()));
-  const token = {};
+  const token = {started: Date.now()};
   owners.add(token);
   runtime.promptInFlightSessions.add(sessionID);
   return () => {
@@ -343,6 +385,18 @@ export function acquirePromptInFlight(
       runtime.promptInFlightSessions.delete(sessionID);
     }
   };
+}
+
+/** Host interrupt is session-wide. Never send it over a newer admission. */
+export function canInterruptPrompt(
+  runtime: RuntimeState,
+  sessionID: string,
+  created?: number,
+): boolean {
+  if (!runtime.promptInFlightSessions.has(sessionID)) return false;
+  if (created === undefined) return true;
+  const owners = promptOwners.get(runtime)?.get(sessionID);
+  return !owners || [...owners].every(owner => owner.started <= created);
 }
 
 export function clearPromptInFlight(
@@ -392,6 +446,7 @@ export function createRuntimeState(): RuntimeState {
     promptInFlightSessions: new Set(),
     recoveryPendingSessions: new Set(),
     pendingKickoffDispatch: new Map(),
+    pendingReplacements: new Map(),
     unconfirmedKickoffInputs: new Map(),
     kickoffInputHistoryKnownSessions: new Set(),
     seenIdleEventIDs: new Set(),

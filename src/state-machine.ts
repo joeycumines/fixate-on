@@ -20,6 +20,10 @@ import {
   type GoalStatus,
   type MutationOptions,
   type NoticeKind,
+  type PauseOptions,
+  type ResumeOptions,
+  type ControlResult,
+  type CommitTransition,
   type StateMachineCallbacks,
   TERMINAL_STATUSES,
   TRANSITION_TABLE,
@@ -41,6 +45,16 @@ const USAGE_LIMITS = {
   notices: MAX_PENDING_NOTICES,
   messages: MAX_MESSAGE_IDS,
 };
+
+export function applyObjectiveEdit(
+  goal: GoalState,
+  edit: NonNullable<TransitionOptions['edit']>,
+): void {
+  goal.condition = edit.condition;
+  goal.kickoffAdmissionPending = edit.kickoffAdmissionPending;
+  goal.objectiveUpdatedPending = true;
+  goal.lastStatus = 'Goal objective updated.';
+}
 
 function capBoundedText(value: string, max: number): string {
   if (value.length <= max) return value;
@@ -121,6 +135,11 @@ export class GoalStateMachine {
   private goal: GoalState;
   private revision: number;
   private controlEpoch = 0;
+  private unrecorded = false;
+  private activation?: {
+    snapshot: Readonly<GoalState>;
+    settled: Promise<void>;
+  };
   private readonly mutex: AsyncMutex;
   private readonly callbacks: StateMachineCallbacks;
 
@@ -131,6 +150,23 @@ export class GoalStateMachine {
     this.callbacks = callbacks;
   }
 
+  private get activationAt(): number {
+    return this.goal.userCommandStartedAt ?? this.goal.createdAt;
+  }
+
+  // The host event stream is live and can lag native commands. Only an
+  // explicit activation supersedes earlier input, never routine bookkeeping.
+  acceptsHostInput(created?: number | null): boolean {
+    return (
+      created === undefined || created === null || created >= this.activationAt
+    );
+  }
+
+  private recordActivation(startedAt?: number): void {
+    if (startedAt !== undefined && startedAt > this.activationAt)
+      this.goal.userCommandStartedAt = startedAt;
+  }
+
   /** The current goal state. Read-only — do not mutate directly. */
   get state(): GoalState {
     return this.goal;
@@ -139,6 +175,12 @@ export class GoalStateMachine {
   /** The current revision. Incremented on every semantic mutation. */
   get currentRevision(): number {
     return this.revision;
+  }
+
+  /** An edit queued behind an activation can address its successor revision.
+   * All readers and execution paths stay on the last committed state. */
+  get pendingActivation() {
+    return this.activation;
   }
 
   /** Process-local lifecycle/user-command boundary for outstanding host work. */
@@ -178,6 +220,9 @@ export class GoalStateMachine {
         : null,
       history: this.goal.history.map(entry => ({...entry})),
       pendingNotices: this.goal.pendingNotices.map(notice => ({...notice})),
+      lastCheckpoint: this.goal.lastCheckpoint
+        ? {...this.goal.lastCheckpoint}
+        : null,
       checkpoints: this.goal.checkpoints.map(checkpoint => ({...checkpoint})),
       claims: this.goal.claims.map(c => ({
         ...c,
@@ -236,144 +281,293 @@ export class GoalStateMachine {
     target: GoalStatus,
     opts: TransitionOptions,
   ): Promise<TransitionResult> {
-    return this.mutex.run(async () => {
-      if (opts.guard && !opts.guard(this.snapshot())) {
-        return {ok: false, error: 'goal changed before the transition'};
-      }
-      const from = this.goal.status;
+    return this.mutex.run(() => this.transitionLocked(target, opts));
+  }
 
-      if (
-        opts.expectedRevision !== undefined &&
-        opts.expectedRevision !== this.revision
-      ) {
-        return {ok: false, error: 'goal changed before the transition'};
-      }
-
-      if (opts.restart && target !== 'active') {
-        return {ok: false, error: 'a run can only restart into active status'};
-      }
-
-      if (TERMINAL_STATUSES.has(from)) {
-        return {
-          ok: false,
-          error: `goal is ${from} (terminal); it cannot transition to ${target}. Budget-limited goals are frozen until replaced.`,
-        };
-      }
-
-      const allowed = TRANSITION_TABLE.get(from);
-      if (!allowed || !allowed.has(target)) {
-        return {
-          ok: false,
-          error: `transition ${from}→${target} is not permitted`,
-        };
-      }
-
-      this.revision++;
-      this.controlEpoch++;
-      this.goal.revision = this.revision;
-      this.goal.status = target;
-      this.goal.updatedAt = Date.now();
-
-      // The finalizing flag is set when the budget wrapup prompt is sent and
-      // cleared upon prompt completion. If the goal transitions while the
-      // prompt is in-flight (terminal event, user message), clear it here to
-      // prevent idle/chat handlers from treating a paused goal as finalizing.
-      this.goal.finalizing = false;
-      this.goal.continuationClaim = null;
-
-      if (target === 'active') {
-        if (opts.requireKickoffAdmission)
-          this.goal.kickoffAdmissionPending = true;
-        if (opts.restart) {
-          this.goal.turnCount = 0;
-          this.goal.pressureRung = undefined;
-          if (opts.restart.kickoffAdmissionPending)
-            this.goal.kickoffAdmissionPending = true;
-        }
-        this.goal.stopReason = '';
-        this.goal.blockedReason = '';
-        this.goal.noProgressTurns = 0;
-        this.goal.noToolCallTurns = 0;
-        // Clear per-turn tracking IDs with their counters. Retaining them would
-        // make subsequent observations of the same message ID appear counted,
-        // prematurely suppressing the brake until a new turn occurs.
-        this.goal.lastCountedProgressMessageID = '';
-        this.goal.stalledTurnCounted = false;
-        this.goal.lastNoToolCallMessageID = '';
-        // Mark any pre-resume assistant reply as already triaged so resuming
-        // after pause/blocked/restart never re-triages a stale reply until a
-        // new assistant turn arrives.
-        if (this.goal.lastAssistantMessageID) {
-          this.goal.lastTriagedAssistantMessageID =
-            this.goal.lastAssistantMessageID;
-        }
-        this.goal.promptFailures = 0;
-        this.goal.budgetWrapupSent = false;
-        // A fresh resume starts a fresh recovery budget and blocked streak.
-        this.goal.blockedTurns = 0;
-        this.goal.blockedAssertedThisTurn = false;
-        if (!opts.keepRecoveryBudget) {
-          this.goal.recoveryTurns = 0;
-          this.goal.unchangedResults = 0;
-          this.goal.lastCandidate = null;
-          this.goal.lastFingerprint = null;
-        }
-        // Reset the consecutive fault streak so resuming does not inherit
-        // pre-pause faults and settle unattested on the first new fault.
-        this.goal.attestationFaults = 0;
-        this.goal.attestationRetryAt = 0;
-        this.goal.lastBlockedAttemptText = '';
-        this.resumeClock();
-        this.goal.stoppedAt = 0;
-      } else if (target === 'complete') {
-        this.resumeClock();
-        this.goal.stoppedAt = 0;
-        this.goal.finishedAt = Date.now();
-        this.goal.blockedReason = '';
-      } else if (target === 'budgetLimited') {
-        this.goal.budgetLimitReported = true;
-        this.pauseClock();
-        this.markStopped();
-      } else if (target === 'finalizing') {
-        this.pauseClock();
-        this.markStopped();
-      } else {
-        this.pauseClock();
-        this.markStopped();
-      }
-
-      if (opts.stopReason !== undefined) this.goal.stopReason = opts.stopReason;
-      if (opts.blockedReason !== undefined)
-        this.goal.blockedReason = opts.blockedReason;
-
-      this.goal.history.push({
-        type: opts.historyType ?? target,
-        detail: opts.detail ?? '',
-        timestamp: Date.now(),
-      });
-      if (this.goal.history.length > MAX_HISTORY_ENTRIES) {
-        this.goal.history.splice(
-          0,
-          this.goal.history.length - MAX_HISTORY_ENTRIES,
-        );
-      }
-
-      const result = {
-        ok: true,
-        revision: this.revision,
-        controlEpoch: this.controlEpoch,
-      };
-      if (!opts.skipPersist && this.callbacks.onCommit) {
-        await this.callbacks.onCommit(this.snapshot(), {
-          source: opts.source,
-          from,
-          to: target,
-          detail: opts.detail ?? '',
-        });
-      }
-
+  // Stops take effect immediately, including when the ledger is unavailable.
+  // Stage decisions that change the terms, ownership or authorization of work.
+  // Their control epoch and external effects belong to the same publication.
+  private async commit(
+    transition: CommitTransition,
+    options: Pick<
+      MutationOptions,
+      'activationAt' | 'publishAfterAppend' | 'skipPersist'
+    > & {
+      previous?: GoalState;
+      control?: boolean;
+    } = {},
+  ): Promise<TransitionResult> {
+    const {previous, control, publishAfterAppend} = options;
+    // A synchronous human interruption while appending must supersede the
+    // caller's result. Never roll the epoch back or adopt a newer one.
+    const result = {
+      ok: true,
+      revision: this.revision,
+      controlEpoch: this.controlEpoch + (control ? 1 : 0),
+    };
+    const publishControl = () => {
+      if (control) this.controlEpoch++;
+      if (typeof publishAfterAppend === 'function') publishAfterAppend();
+    };
+    const write = options.skipPersist ? undefined : this.callbacks.onCommit;
+    if (!write) {
+      publishControl();
       return result;
+    }
+    const snapshot = this.snapshot();
+    if (previous) {
+      const next = this.goal;
+      this.goal = previous;
+      this.revision = previous.revision;
+      const publish = () => {
+        if (this.goal !== previous) return;
+        this.goal = next;
+        this.revision = next.revision;
+        publishControl();
+      };
+      const attempt = write(snapshot, transition, publish);
+      const activation = options.activationAt !== undefined;
+      if (activation)
+        this.activation = {snapshot, settled: attempt.catch(() => {})};
+      try {
+        await attempt;
+        // A callback without a checkpoint may simply return after writing.
+        publish();
+      } finally {
+        if (activation) this.activation = undefined;
+      }
+    } else {
+      publishControl();
+      this.unrecorded = true;
+      await write(snapshot, transition);
+    }
+    this.unrecorded = false;
+    return result;
+  }
+
+  private async retryControl(source: TransitionSource) {
+    if (!this.unrecorded) return;
+    const {status} = this.goal;
+    await this.commit({
+      source,
+      from: status,
+      to: status,
+      detail: 'Recorded the current state after a failed write.',
     });
+  }
+
+  /** Resolve a control once, in arrival order with automatic transitions. */
+  async pause(opts: PauseOptions): Promise<ControlResult> {
+    return this.mutex.run(async () => {
+      if (opts.guard && !opts.guard())
+        return {ok: true, changed: false, snapshot: this.snapshot()};
+      const {status, stopReason} = this.goal;
+      let result: TransitionResult | undefined;
+      if (status === 'active' || status === 'finalizing') {
+        result = await this.transitionLocked('paused', opts);
+      } else if (
+        status === 'paused' &&
+        opts.restate?.stopReasons.has(stopReason)
+      ) {
+        const restate = opts.restate;
+        result = await this.mutateLocked(
+          goal => {
+            goal.stopReason = restate.stopReason ?? opts.stopReason;
+            goal.stoppedAt = Date.now();
+          },
+          {source: opts.source, detail: restate.detail ?? opts.detail},
+        );
+      } else if (status === 'paused' || status === 'blocked') {
+        await this.retryControl(opts.source);
+      }
+      return {
+        ok: true,
+        ...result,
+        changed: result?.ok ?? false,
+        snapshot: this.snapshot(),
+      };
+    });
+  }
+
+  async resume(opts: ResumeOptions): Promise<ControlResult> {
+    return this.mutex.run(async () => {
+      const snapshot = this.snapshot();
+      const error = opts.validate?.(snapshot);
+      if (error !== undefined)
+        return {ok: false, changed: false, snapshot, error};
+      if (snapshot.status === 'active') {
+        // Already running still acknowledges a newer user command. Persist
+        // its transcript boundary without restarting work or changing revision.
+        if (
+          opts.activationAt !== undefined &&
+          opts.activationAt > this.activationAt
+        )
+          await this.mutateLocked(() => {}, {
+            source: opts.source,
+            activationAt: opts.activationAt,
+            detail: 'User confirmed the running goal.',
+            skipRevision: true,
+          });
+        else await this.retryControl(opts.source);
+        opts.onAlreadyActive?.();
+        return {
+          ok: true,
+          changed: false,
+          snapshot: this.snapshot(),
+          controlEpoch: this.controlEpoch,
+        };
+      }
+      const result = await this.transitionLocked('active', opts);
+      return {...result, changed: result.ok, snapshot: this.snapshot()};
+    });
+  }
+
+  private async transitionLocked(
+    target: GoalStatus,
+    opts: TransitionOptions,
+  ): Promise<TransitionResult> {
+    if (opts.guard && !opts.guard(this.snapshot())) {
+      return {ok: false, error: 'goal changed before the transition'};
+    }
+    const from = this.goal.status;
+    const previousStopReason = this.goal.stopReason;
+
+    if (
+      opts.expectedRevision !== undefined &&
+      opts.expectedRevision !== this.revision
+    ) {
+      return {ok: false, error: 'goal changed before the transition'};
+    }
+
+    if (opts.restart && target !== 'active') {
+      return {ok: false, error: 'a run can only restart into active status'};
+    }
+
+    if (TERMINAL_STATUSES.has(from)) {
+      return {
+        ok: false,
+        error: `goal is ${from} (terminal); it cannot transition to ${target}. Budget-limited goals are frozen until replaced.`,
+      };
+    }
+
+    const allowed = TRANSITION_TABLE.get(from);
+    if (!allowed || !allowed.has(target)) {
+      return {
+        ok: false,
+        error: `transition ${from}→${target} is not permitted`,
+      };
+    }
+
+    const previous = opts.activationAt !== undefined ? this.goal : undefined;
+    if (previous) this.goal = this.snapshot();
+    this.revision++;
+    this.goal.revision = this.revision;
+    this.goal.status = target;
+    if (TERMINAL_STATUSES.has(target)) {
+      this.goal.successorStepId = opts.successorStepId;
+      this.goal.pendingProposal = null;
+    }
+    this.recordActivation(opts.activationAt);
+    this.goal.updatedAt = Date.now();
+
+    // The finalizing flag is set when the budget wrapup prompt is sent and
+    // cleared upon prompt completion. If the goal transitions while the
+    // prompt is in-flight (terminal event, user message), clear it here to
+    // prevent idle/chat handlers from treating a paused goal as finalizing.
+    this.goal.finalizing = false;
+    this.goal.continuationClaim = null;
+
+    if (target === 'active') {
+      if (opts.edit) applyObjectiveEdit(this.goal, opts.edit);
+      if (opts.restart) {
+        this.goal.turnCount = 0;
+        this.goal.pressureRung = undefined;
+        if (opts.restart.kickoffAdmissionPending)
+          this.goal.kickoffAdmissionPending = true;
+      }
+      this.goal.stopReason = '';
+      this.goal.blockedReason = '';
+      this.goal.noProgressTurns = 0;
+      this.goal.noToolCallTurns = 0;
+      // Clear per-turn tracking IDs with their counters. Retaining them would
+      // make subsequent observations of the same message ID appear counted,
+      // prematurely suppressing the brake until a new turn occurs.
+      this.goal.lastCountedProgressMessageID = '';
+      this.goal.stalledTurnCounted = false;
+      this.goal.lastNoToolCallMessageID = '';
+      // Mark any pre-resume assistant reply as already triaged so resuming
+      // after pause/blocked/restart never re-triages a stale reply until a
+      // new assistant turn arrives.
+      if (this.goal.lastAssistantMessageID) {
+        this.goal.lastTriagedAssistantMessageID =
+          this.goal.lastAssistantMessageID;
+      }
+      this.goal.promptFailures = 0;
+      delete this.goal.executionFailures;
+      this.goal.budgetWrapupSent = false;
+      // A fresh resume starts a fresh recovery budget and blocked streak.
+      this.goal.blockedTurns = 0;
+      this.goal.blockedAssertedThisTurn = false;
+      if (!opts.keepRecoveryBudget) {
+        this.goal.recoveryTurns = 0;
+        this.goal.unchangedResults = 0;
+        this.goal.lastCandidate = null;
+        this.goal.lastFingerprint = null;
+      }
+      // Reset the consecutive fault streak so resuming does not inherit
+      // pre-pause faults and settle unattested on the first new fault.
+      this.goal.attestationFaults = 0;
+      this.goal.attestationRetryAt = 0;
+      this.goal.lastBlockedAttemptText = '';
+      this.resumeClock();
+      this.goal.stoppedAt = 0;
+    } else if (target === 'complete') {
+      this.resumeClock();
+      this.goal.stoppedAt = 0;
+      this.goal.finishedAt = Date.now();
+      this.goal.blockedReason = '';
+    } else if (target === 'budgetLimited') {
+      this.goal.budgetLimitReported = true;
+      this.pauseClock();
+      this.markStopped();
+    } else if (target === 'finalizing') {
+      this.pauseClock();
+      this.markStopped();
+    } else {
+      this.pauseClock();
+      this.markStopped();
+    }
+
+    if (opts.stopReason !== undefined) this.goal.stopReason = opts.stopReason;
+    if (opts.blockedReason !== undefined)
+      this.goal.blockedReason = opts.blockedReason;
+    if (target === 'paused' && opts.recoveryPause) {
+      this.goal.unchangedResults = opts.recoveryPause.unchangedResults;
+      this.goal.lastStatus = opts.recoveryPause.lastStatus;
+    }
+
+    this.goal.history.push({
+      type: opts.historyType ?? target,
+      detail: opts.detail ?? '',
+      timestamp: Date.now(),
+    });
+    if (this.goal.history.length > MAX_HISTORY_ENTRIES) {
+      this.goal.history.splice(
+        0,
+        this.goal.history.length - MAX_HISTORY_ENTRIES,
+      );
+    }
+
+    return this.commit(
+      {
+        source: opts.source,
+        from,
+        to: target,
+        ...(from === 'paused' ? {previousStopReason} : {}),
+        detail: opts.detail ?? '',
+      },
+      {...opts, previous, control: true},
+    );
   }
 
   /**
@@ -388,109 +582,130 @@ export class GoalStateMachine {
     fn: (goal: GoalState) => void,
     opts: MutationOptions,
   ): Promise<TransitionResult> {
-    return this.mutex.run(async () => {
-      if (opts.guard && !opts.guard(this.snapshot())) {
-        return {ok: false, error: 'goal changed before the mutation'};
-      }
-      // Terminal statuses are frozen for field mutations (except 'complete',
-      // which allows appending notices).
-      if (
-        TERMINAL_STATUSES.has(this.goal.status) &&
-        this.goal.status !== 'complete'
-      ) {
-        return {
-          ok: false,
-          error: `goal is ${this.goal.status} (terminal); it cannot be mutated.`,
-        };
-      }
+    return this.mutex.run(() => this.mutateLocked(fn, opts));
+  }
 
-      const beforeSnapshot = this.snapshot();
-      const beforeBrakes = {
-        maxTurns: this.goal.maxTurns,
-        maxTokens: this.goal.maxTokens,
-        tokenBudget: this.goal.tokenBudget,
-        maxDurationMs: this.goal.maxDurationMs,
-        // maxBlockedTurns is a contract brake evaluated live by update_goal(blocked).
-        maxBlockedTurns: this.goal.maxBlockedTurns,
+  private async updateNotices(
+    fn: (goal: GoalState) => void,
+    opts: MutationOptions,
+  ): Promise<TransitionResult> {
+    return this.mutex.run(() => this.mutateLocked(fn, opts, true));
+  }
+
+  private async mutateLocked(
+    fn: (goal: GoalState) => void,
+    opts: MutationOptions,
+    notice = false,
+  ): Promise<TransitionResult> {
+    if (opts.guard && !opts.guard(this.snapshot())) {
+      return {ok: false, error: 'goal changed before the mutation'};
+    }
+    // Only notice operations may still annotate a completion. Its revision
+    // belongs to the pending archive, even while persistence is in flight.
+    if (
+      TERMINAL_STATUSES.has(this.goal.status) &&
+      !(notice && this.goal.status === 'complete')
+    ) {
+      return {
+        ok: false,
+        error: `goal is ${this.goal.status} (terminal); it cannot be mutated.`,
       };
+    }
 
-      try {
-        fn(this.goal);
-      } catch (error) {
-        // Restore pre-callback snapshot on mutation failure to prevent
-        // partially applied state changes from persisting across errors.
+    const previous =
+      opts.activationAt !== undefined || opts.publishAfterAppend
+        ? this.goal
+        : undefined;
+    const beforeSnapshot = previous ?? this.snapshot();
+    if (previous) this.goal = this.snapshot();
+    const beforeBrakes = {
+      maxTurns: this.goal.maxTurns,
+      maxTokens: this.goal.maxTokens,
+      tokenBudget: this.goal.tokenBudget,
+      maxDurationMs: this.goal.maxDurationMs,
+      // maxBlockedTurns is a contract brake evaluated live by update_goal(blocked).
+      maxBlockedTurns: this.goal.maxBlockedTurns,
+    };
+
+    try {
+      fn(this.goal);
+    } catch (error) {
+      // Restore pre-callback snapshot on mutation failure to prevent
+      // partially applied state changes from persisting across errors.
+      this.goal = beforeSnapshot as GoalState;
+      this.revision = beforeSnapshot.revision;
+      throw error;
+    }
+
+    // Enforce mechanical brake contract: agent tools cannot modify safety ceilings mid-run.
+    const agentSources: TransitionSource[] = [
+      'update_goal',
+      'propose_goal_change',
+      'list_goals',
+      'focus_goal',
+    ];
+    if (agentSources.includes(opts.source)) {
+      if (
+        this.goal.maxTurns !== beforeBrakes.maxTurns ||
+        this.goal.maxTokens !== beforeBrakes.maxTokens ||
+        this.goal.tokenBudget !== beforeBrakes.tokenBudget ||
+        this.goal.maxDurationMs !== beforeBrakes.maxDurationMs ||
+        this.goal.maxBlockedTurns !== beforeBrakes.maxBlockedTurns
+      ) {
+        this.goal.maxTurns = beforeBrakes.maxTurns;
+        this.goal.maxTokens = beforeBrakes.maxTokens;
+        this.goal.tokenBudget = beforeBrakes.tokenBudget;
+        this.goal.maxDurationMs = beforeBrakes.maxDurationMs;
+        this.goal.maxBlockedTurns = beforeBrakes.maxBlockedTurns;
         this.goal = beforeSnapshot as GoalState;
         this.revision = beforeSnapshot.revision;
-        throw error;
+        return {
+          ok: false,
+          error:
+            'Brakes (turn/token/duration/blocked ceilings) are contract-tier and cannot be modified by agent mid-run.',
+        };
       }
+    }
 
-      // Enforce mechanical brake contract: agent tools cannot modify safety ceilings mid-run.
-      const agentSources: TransitionSource[] = [
-        'update_goal',
-        'propose_goal_change',
-        'list_goals',
-        'focus_goal',
-      ];
-      if (agentSources.includes(opts.source)) {
-        if (
-          this.goal.maxTurns !== beforeBrakes.maxTurns ||
-          this.goal.maxTokens !== beforeBrakes.maxTokens ||
-          this.goal.tokenBudget !== beforeBrakes.tokenBudget ||
-          this.goal.maxDurationMs !== beforeBrakes.maxDurationMs ||
-          this.goal.maxBlockedTurns !== beforeBrakes.maxBlockedTurns
-        ) {
-          this.goal.maxTurns = beforeBrakes.maxTurns;
-          this.goal.maxTokens = beforeBrakes.maxTokens;
-          this.goal.tokenBudget = beforeBrakes.tokenBudget;
-          this.goal.maxDurationMs = beforeBrakes.maxDurationMs;
-          this.goal.maxBlockedTurns = beforeBrakes.maxBlockedTurns;
-          this.goal = beforeSnapshot as GoalState;
-          this.revision = beforeSnapshot.revision;
-          return {
-            ok: false,
-            error:
-              'Brakes (turn/token/duration/blocked ceilings) are contract-tier and cannot be modified by agent mid-run.',
-          };
-        }
-      }
+    this.recordActivation(opts.activationAt);
+    const semantic = !opts.skipRevision && this.goal.status !== 'complete';
+    if (semantic) {
+      this.revision++;
+      this.goal.revision = this.revision;
+    } else {
+      this.advanceTracking();
+    }
+    this.goal.updatedAt = Date.now();
 
-      if (!opts.skipRevision) {
-        this.revision++;
-        if (opts.source === 'slash-command') this.controlEpoch++;
-        this.goal.revision = this.revision;
-      }
-      this.goal.updatedAt = Date.now();
-
-      // Non-semantic bookkeeping (skipRevision) is marked "tracking" so
-      // user-facing views can filter it while keeping full ledger fidelity.
-      this.goal.history.push({
-        type: opts.historyType ?? (opts.skipRevision ? 'tracking' : 'mutation'),
-        detail: opts.detail,
-        timestamp: Date.now(),
-      });
-      if (this.goal.history.length > MAX_HISTORY_ENTRIES) {
-        this.goal.history.splice(
-          0,
-          this.goal.history.length - MAX_HISTORY_ENTRIES,
-        );
-      }
-
-      const result = {
-        ok: true,
-        revision: this.revision,
-        controlEpoch: this.controlEpoch,
-      };
-      if (!opts.skipPersist && this.callbacks.onCommit) {
-        await this.callbacks.onCommit(this.snapshot(), {
-          source: opts.source,
-          from: this.goal.status,
-          to: this.goal.status,
-          detail: opts.detail,
-        });
-      }
-
-      return result;
+    // Non-semantic bookkeeping (skipRevision) is marked "tracking" so
+    // user-facing views can filter it while keeping full ledger fidelity.
+    this.goal.history.push({
+      type: opts.historyType ?? (opts.skipRevision ? 'tracking' : 'mutation'),
+      detail: opts.detail,
+      timestamp: Date.now(),
     });
+    if (this.goal.history.length > MAX_HISTORY_ENTRIES) {
+      this.goal.history.splice(
+        0,
+        this.goal.history.length - MAX_HISTORY_ENTRIES,
+      );
+    }
+
+    return this.commit(
+      {
+        source: opts.source,
+        from: this.goal.status,
+        to: this.goal.status,
+        detail: opts.detail,
+      },
+      {...opts, previous, control: semantic && opts.source === 'slash-command'},
+    );
+  }
+
+  // Snapshots may include work that has no WAL record. Order it under the
+  // same lock as commits without canceling decisions on the semantic revision.
+  private advanceTracking(): void {
+    this.goal.trackingRevision = (this.goal.trackingRevision ?? 0) + 1;
   }
 
   /**
@@ -501,6 +716,7 @@ export class GoalStateMachine {
   async updateUsage(delta: UsageSnapshot): Promise<void> {
     return this.mutex.run(async () => {
       this.goal.usage = delta;
+      this.advanceTracking();
       if (this.callbacks.onUsageUpdate) {
         try {
           await this.callbacks.onUsageUpdate(this.snapshot());
@@ -522,10 +738,9 @@ export class GoalStateMachine {
         TERMINAL_STATUSES.has(this.goal.status)
       )
         return {ready: false, changed: false};
-      return {
-        ready: true,
-        ...prepareMessageUsage(this.goal, input, USAGE_LIMITS),
-      };
+      const result = prepareMessageUsage(this.goal, input, USAGE_LIMITS);
+      if (result.changed) this.advanceTracking();
+      return {ready: true, ...result};
     });
   }
 
@@ -550,6 +765,7 @@ export class GoalStateMachine {
         batch.observed.costKnown !== batch.baseline.costKnown;
       if (pending)
         this.goal.pendingSessionUsage = copyPendingSessionUsage(batch);
+      if (changed || pending) this.advanceTracking();
       return {ready: true, changed: changed || pending};
     });
   }
@@ -568,6 +784,7 @@ export class GoalStateMachine {
         MAX_HISTORY_ENTRIES,
         MAX_MESSAGE_IDS,
       );
+      if (changed) this.advanceTracking();
       if (changed && this.callbacks.onUsageUpdate) {
         try {
           await this.callbacks.onUsageUpdate(this.snapshot());
@@ -598,6 +815,7 @@ export class GoalStateMachine {
         USAGE_LIMITS,
       );
       if (!result.changed) return result;
+      this.advanceTracking();
       if (this.callbacks.onUsageUpdate) {
         try {
           await this.callbacks.onUsageUpdate(this.snapshot());
@@ -616,9 +834,9 @@ export class GoalStateMachine {
   async addNotice(
     kind: NoticeKind,
     message: string,
-    options: Pick<MutationOptions, 'guard'> = {},
+    options: Pick<MutationOptions, 'guard' | 'skipPersist'> = {},
   ): Promise<void> {
-    await this.mutate(
+    await this.updateNotices(
       g => {
         g.pendingNotices.push({kind, message, timestamp: Date.now()});
         if (g.pendingNotices.length > MAX_PENDING_NOTICES) {
@@ -632,7 +850,7 @@ export class GoalStateMachine {
         source: 'idle-handler',
         detail: 'Added notice',
         skipRevision: true,
-        skipPersist: true,
+        skipPersist: options.skipPersist ?? true,
         guard: options.guard,
       },
     );
@@ -642,7 +860,7 @@ export class GoalStateMachine {
    * Clear pending notices after delivery.
    */
   async clearNotices(): Promise<void> {
-    await this.mutate(
+    await this.updateNotices(
       g => {
         g.pendingNotices = [];
       },
@@ -719,7 +937,7 @@ export class GoalStateMachine {
       retractionReason: notice.retractionReason,
       timestamp: Date.now(),
     });
-    await this.mutate(
+    await this.updateNotices(
       g => {
         g.pendingNotices.push({
           kind: 'retraction',
@@ -830,6 +1048,7 @@ export function createGoalState(
     constraints?: string;
     artifactPointers?: string[];
     mode?: GoalMode;
+    queued?: boolean;
     maxRecoveryTurns?: number;
     maxUnchangedResults?: number;
     maxBlockedTurns?: number;
@@ -877,11 +1096,11 @@ export function createGoalState(
     userCommandStartedAt: options.userCommandStartedAt,
     updatedAt: now,
     startedAt: now,
-    pausedAt: 0,
+    pausedAt: options.queued ? now : 0,
     stoppedAt: 0,
     finishedAt: null,
-    status: 'active',
-    stopReason: '',
+    status: options.queued ? 'paused' : 'active',
+    stopReason: options.queued ? 'queued' : '',
     blockedReason: '',
     finalizing: false,
     budgetLimitReported: false,
@@ -912,7 +1131,15 @@ export function createGoalState(
     lastProgressAt: 0,
     continuationClaim: null,
     pendingNotices: [],
-    history: [],
+    history: options.queued
+      ? [
+          {
+            type: 'paused',
+            detail: 'Queued behind earlier goals in the sequence.',
+            timestamp: now,
+          },
+        ]
+      : [],
     lastCheckpoint: null,
     checkpoints: [],
     claims: [],

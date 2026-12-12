@@ -277,6 +277,21 @@ describe('what the moment says', () => {
     expect(out.filter(m => m.includes('running again'))).toHaveLength(1);
   });
 
+  test('automatic waits do not announce a start or a manual stop even without transition history', () => {
+    for (const stopReason of [
+      'recovery',
+      'queued',
+      'background completion unreported',
+    ]) {
+      const snapshot = snap({status: 'paused', stopReason});
+      expect(shouldToast(ev('create', {snapshot}))).toBe(false);
+      expect(shouldToast(ev('transition', {snapshot}))).toBe(false);
+      expect(
+        shouldToast(transition('active', {status: 'paused', stopReason})),
+      ).toBe(false);
+    }
+  });
+
   test('a self-resolving stop produces no toast; a real stop does', () => {
     // A stop the plugin resolves itself — here a `recovery` pause re-armed on
     // idle, and a `queued` sequence successor — is not a moment worth a sentence.

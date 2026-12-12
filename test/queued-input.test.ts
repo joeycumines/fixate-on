@@ -244,11 +244,10 @@ describe('event recording: inbox and queued input lands in runtime delivery sets
       resultRetentionMs: 0,
       defaultOpts: {},
       logError: async () => {},
-      pendingWalWrite: null,
+      enqueueWalWrite: (write: () => Promise<void>) => write(),
       pendingCreateIds: new Set<string>(),
       invalidatedBySession: new Map(),
       pendingInvalidationCheckpoints: new Set<string>(),
-      clearingSessions: new Set<string>(),
       broadcaster: null,
       withSessionLifecycle: async (_id: string, op: () => Promise<unknown>) =>
         op(),

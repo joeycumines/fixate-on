@@ -1,3 +1,10 @@
+import {mkdir, mkdtemp, rename, rm} from 'node:fs/promises';
+import {open, sid} from './fixtures/sequence-session.ts';
+import {sessionStatePaths} from '../src/session-paths.ts';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {GoalsPlugin} from '../src/plugin-runtime.ts';
+import type {RuntimeState} from '../src/session-runtime.ts';
 import {expect, test} from 'bun:test';
 import {handleCommandOutcome} from '../src/commands.ts';
 import {createLoopPolicy} from '../src/continuation-loop.ts';
@@ -14,6 +21,106 @@ import {
 import {handleCreateGoal} from '../src/tools.ts';
 import {deferred} from './wait-for.ts';
 
+test('quoted shell options survive set and add without changing limits or confusing replacement', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'quoted-flags-'));
+  const f = await open(directory);
+  try {
+    const first = await f.command(
+      '"Document --max-turns 5 without setting it" --success "run tool --arg=value"',
+    );
+    expect(first.ok).toBe(true);
+    expect(f.machines()[0].state).toMatchObject({
+      condition: 'Document --max-turns 5 without setting it',
+      maxTurns: 0,
+      successCriteria: 'run tool --arg=value',
+    });
+    const next = await f.command(
+      "add Don't overlook `run --arg=x` --constraints='keep --ptr=y' --max-turns=6",
+    );
+    expect(next.ok).toBe(true);
+    expect(f.machines()[1].state).toMatchObject({
+      condition: "Don't overlook `run --arg=x`",
+      constraints: 'keep --ptr=y',
+      maxTurns: 6,
+    });
+    const before = f.machines().map(m => m.state.goalId);
+    for (const bad of [
+      'Fix docs --max_turns 7',
+      'Fix docs --cooldown-ms2=1',
+      'Fix docs --success --max_turns=12',
+      '"Incomplete quote --max-turns 1',
+      'Revise --success "Done", --max-turns 2 --constraints "no change"',
+      'add Revise --success="Done"tail --bogus --pointer "report.md"',
+      'sequence Report; "resample; compare',
+      "sequence 'Inspect; check",
+      'sequence First; Second `unfinished',
+    ]) {
+      expect((await f.command(bad)).ok).toBe(false);
+      expect(f.machines().map(m => m.state.goalId)).toEqual(before);
+    }
+  } finally {
+    await f.hooks.dispose?.();
+    await rm(directory, {recursive: true, force: true});
+  }
+});
+
+test('escaped delimiters preserve a shell expression and the following sequence step', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'escaped-goal-'));
+  const f = await open(directory);
+  try {
+    const result = await f.command(
+      'sequence "write \\"echo a;b\\""; check output',
+    );
+    expect(result.ok).toBe(true);
+    expect(f.machines().map(m => m.state.condition)).toEqual([
+      'write "echo a;b"',
+      'check output',
+    ]);
+    const revised = await f.command(
+      'Revise --success "run \\"echo a;b\\"" --max-turns 2 --constraints "no change"',
+    );
+    expect(revised.ok).toBe(true);
+    expect(f.machines()[0].state).toMatchObject({
+      successCriteria: 'run "echo a;b"',
+      maxTurns: 2,
+      constraints: 'no change',
+    });
+  } finally {
+    await f.hooks.dispose?.();
+    await rm(directory, {recursive: true, force: true});
+  }
+});
+
+test('a failed checkpoint warns that replacement and add can still return after restart', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'receipt-replay-'));
+  const {statePath} = sessionStatePaths(directory, sid);
+  let f = await open(directory);
+  try {
+    await f.command('Old');
+    await rename(statePath, statePath + '.prior');
+    await mkdir(statePath);
+    const receipts = [await f.command('Revised'), await f.command('add New')];
+    await f.hooks.dispose?.();
+    await rm(statePath, {recursive: true});
+    await rename(statePath + '.prior', statePath);
+    f = await open(directory);
+    expect(f.machines().map(m => m.state.condition)).toEqual([
+      'Revised',
+      'New',
+    ]);
+    await f.idle();
+    expect(f.requests).toHaveLength(2);
+    for (const receipt of receipts) {
+      expect(receipt.text).toContain('NOT SAVED');
+      expect(receipt.text).toMatch(/ledger.*restart/i);
+      expect(receipt.text).not.toMatch(/only in this process|gone on restart/);
+    }
+  } finally {
+    await f.hooks.dispose?.();
+    await rm(directory, {recursive: true, force: true});
+  }
+});
+
 for (const stopDuringReplacement of [true, false]) {
   test(
     stopDuringReplacement
@@ -29,13 +136,13 @@ for (const stopDuringReplacement of [true, false]) {
       runtime.usageEventsObserved.add('s-replace');
       const gapEntered = deferred<void>();
       const releaseGap = deferred<void>();
-      let interceptRemoval = false;
+      let holdCheckpoint = false;
       let prompts = 0;
       const manager = new SessionStateManager(
         runtime,
         async () => {
-          if (interceptRemoval && manager.getMachine('s-replace') === null) {
-            interceptRemoval = false;
+          if (holdCheckpoint) {
+            holdCheckpoint = false;
             gapEntered.resolve();
             await releaseGap.promise;
           }
@@ -119,7 +226,11 @@ for (const stopDuringReplacement of [true, false]) {
         );
       };
       try {
-        manager.createGoal('s-replace', 'The previous objective', {});
+        const prior = manager.createGoal(
+          's-replace',
+          'The previous objective',
+          {},
+        );
         await manager.drainWalWrites();
         if (!stopDuringReplacement) {
           now = 1500;
@@ -129,16 +240,17 @@ for (const stopDuringReplacement of [true, false]) {
           );
         }
         now = 2000;
-        interceptRemoval = true;
+        holdCheckpoint = true;
         const replacing = handleCommandOutcome(
           'Work on the new objective',
           session,
           'goal',
         );
         await gapEntered.promise;
-        // Real removeGoalOwned removed the last machine before awaiting the
-        // persistence callback; chat.message has no goal to pause in this gap.
-        expect(manager.getMachine('s-replace')).toBeNull();
+        // Exposing an empty goal set here lets other controls resolve the
+        // wrong target. The new goal is still unallocated during this save.
+        expect(manager.getMachine('s-replace')).toBe(prior);
+        expect(manager.listMachines('s-replace')).toEqual([prior]);
         if (stopDuringReplacement) {
           now = 2100;
           await stop();
@@ -177,10 +289,8 @@ for (const stopDuringReplacement of [true, false]) {
   );
 }
 
-// The sequence branch removes every active goal before creating its ordered
-// replacements — the same remove/persist gap as the plain replacement above.
-// A human stop in that gap must order against the command admission, not the
-// replacement object's creation time.
+// A stop during the prior checkpoint must order against command admission
+// even though the sequence head has not been allocated yet.
 for (const command of [
   'sequence first replacement; second replacement',
   'sequence new first objective; new second objective',
@@ -195,13 +305,13 @@ for (const command of [
     runtime.usageEventsObserved.add('s-sequence');
     const gapEntered = deferred<void>();
     const releaseGap = deferred<void>();
-    let interceptRemoval = false;
+    let holdCheckpoint = false;
     let prompts = 0;
     const manager = new SessionStateManager(
       runtime,
       async () => {
-        if (interceptRemoval && manager.getMachine('s-sequence') === null) {
-          interceptRemoval = false;
+        if (holdCheckpoint) {
+          holdCheckpoint = false;
           gapEntered.resolve();
           await releaseGap.promise;
         }
@@ -270,13 +380,18 @@ for (const command of [
     };
     const hooks = createHooks(deps);
     try {
-      manager.createGoal('s-sequence', 'The previous objective', {});
+      const prior = manager.createGoal(
+        's-sequence',
+        'The previous objective',
+        {},
+      );
       await manager.drainWalWrites();
       now = 2000;
-      interceptRemoval = true;
+      holdCheckpoint = true;
       const replacing = handleCommandOutcome(command, session, 'goal');
       await gapEntered.promise;
-      expect(manager.getMachine('s-sequence')).toBeNull();
+      expect(manager.getMachine('s-sequence')).toBe(prior);
+      expect(manager.listMachines('s-sequence')).toEqual([prior]);
       now = 2100;
       messages.push({
         id: 'stop-2100',
@@ -422,3 +537,61 @@ test('handleCreateGoal ignores internal admission fields supplied by untrusted t
   expect(snap.kickoffAdmissionPending).toBe(false);
   expect(snap.userCommandStartedAt).toBeUndefined();
 });
+
+for (const [flag, key] of [
+  ['--constraints', 'constraints'],
+  ['--success', 'successCriteria'],
+  ['--pointer', 'artifactPointers'],
+] as const) {
+  test(`${flag} cannot drop an accepted instruction across a restart`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'goal-term-'));
+    const sessionID = 'terms';
+    const open = async () =>
+      GoalsPlugin(
+        {directory},
+        {
+          stateRoot: directory,
+          idlePoller: false,
+          childSessionJudge: false,
+          kickoffDelayMs: 60000,
+        },
+      );
+    let hooks = await open();
+    const runtime = () =>
+      (hooks as typeof hooks & {runtime: RuntimeState}).runtime;
+    const run = (args: string) =>
+      runtime().executeSlashCommand!(
+        {sessionID, command: 'goal', arguments: args},
+        {skipReplayRecord: true, skipKickoff: true},
+      );
+    const suffix = '-no-publish';
+    const term = 'x'.repeat(4000 - suffix.length) + suffix;
+    const value = (v: string) =>
+      key === 'artifactPointers' ? 'first,' + v : v;
+    try {
+      expect((await run('Pack ' + flag + ' "' + value(term) + '"')).ok).toBe(
+        true,
+      );
+      const initial = runtime().sessionGoals.get(sessionID)![0].state.goalId;
+      for (const prefix of ['', 'add ']) {
+        const response = await run(
+          prefix + 'Upload ' + flag + ' "' + value('x' + term) + '"',
+        );
+        expect(response.ok).toBe(false);
+        expect(response.text).toContain('4000');
+      }
+      await hooks.dispose?.();
+      hooks = await open();
+      const goals = runtime().sessionGoals.get(sessionID)!;
+      expect(goals).toHaveLength(1);
+      expect(goals[0].state.goalId).toBe(initial);
+      expect(goals[0].state.condition).toBe('Pack');
+      expect(goals[0].state[key]).toEqual(
+        key === 'artifactPointers' ? ['first', term] : term,
+      );
+    } finally {
+      await hooks.dispose?.();
+      await rm(directory, {recursive: true, force: true});
+    }
+  });
+}

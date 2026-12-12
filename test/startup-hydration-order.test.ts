@@ -286,7 +286,7 @@ describe("the startup recovery write must not erase a session's other durable st
   // tests. `validatePendingIntent` requires `intent.revision === goal.revision`,
   // so a wrong number here is a pending completion that never converges — a goal
   // that cannot end, which is the failure this whole area is about.
-  test("the recovered intent's revision is the one the goal will carry after the re-arm", async () => {
+  async function checkRecoveredIntent(restarts: number) {
     const workspace = await mkdtemp(
       join(tmpdir(), 'fixate-on-intent-converge-'),
     );
@@ -309,6 +309,10 @@ describe("the startup recovery write must not erase a session's other durable st
           },
         ],
       });
+      for (let start = 1; start < restarts; start++) {
+        const previous = await loadPlugin(workspace);
+        await previous.dispose?.();
+      }
       const hooks = await loadPlugin(workspace);
       try {
         // The arithmetic, observed where it is directly readable: the intent in
@@ -374,7 +378,12 @@ describe("the startup recovery write must not erase a session's other durable st
     } finally {
       await rm(workspace, {recursive: true, force: true});
     }
-  }, 60_000);
+  }
+  test.each([1, 2])(
+    'the recovered intent pairs with the re-armed goal after %i startup(s)',
+    checkRecoveredIntent,
+    60_000,
+  );
 });
 
 describe("one session's results cannot be written into another session's file", () => {

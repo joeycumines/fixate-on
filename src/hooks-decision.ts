@@ -24,14 +24,17 @@ import {
   normalizeInheritedAgentForPrompt,
   stripAgentListSortPrefix,
 } from './agent-resolve.ts';
-import {summarizeText} from './child-session-verifier.ts';
 import {
   buildRecoveryPrompt,
   type CompletionVerdict,
   type RecoveryState,
 } from './completion-gate.ts';
 import {determinePressureRung} from './recovery-pressure.ts';
-import {capString, MAX_GOAL_META_LENGTH} from './persistence.ts';
+import {
+  capBlockedReason,
+  capString,
+  MAX_GOAL_META_LENGTH,
+} from './persistence.ts';
 import {GOAL_TUI_METADATA_KEY} from './tui-state.ts';
 
 /** Upper bound for advisory warm-cache idle triage so a hung provider never deadlocks `activeContinues`. */
@@ -108,6 +111,7 @@ export async function executeDecision(
     repetitionWarning?: boolean;
     inheritedAgent?: string;
     triageTimeoutMs?: number;
+    recentMessages?: readonly unknown[];
   } = {},
 ): Promise<void> {
   const {sessionApi} = deps;
@@ -173,6 +177,7 @@ export async function executeDecision(
           triage.kind === 'claiming-blocked'
         ) {
           await runCompletionGate({
+            recentMessages: opts.recentMessages,
             goal: machine.snapshot(),
             machine,
             session,
@@ -228,10 +233,6 @@ export async function executeDecision(
         !(await scope.persist())
       )
         return;
-      // Auto-promote next goal in ordered sequences so execution does not stall silently.
-      if (scope.current() && session.autoPromote && session.isOrdered()) {
-        await session.autoPromote();
-      }
       break;
     }
 
@@ -276,22 +277,23 @@ export async function executeDecision(
           const resolved = normalizeInheritedAgentForPrompt(fallback);
           if (resolved) promptInput.agent = stripAgentListSortPrefix(resolved);
         }
-        await sessionApi.promptAsync(
-          sessionID,
-          promptInput as unknown as {
-            parts: unknown[];
-          } & Record<string, unknown>,
-          {assertActive: scope.assertCurrent},
-        );
+        if (scope.current())
+          await sessionApi.promptAsync(
+            sessionID,
+            promptInput as unknown as {
+              parts: unknown[];
+            } & Record<string, unknown>,
+            {assertActive: scope.assertCurrent},
+          );
       } catch (error) {
         if (scope.current())
           await deps.logError('Failed to send budget limit prompt', error);
       } finally {
         releasePrompt();
       }
-      // Retain focus on the terminating goal until its synthetic prompt completes.
-      if (scope.current() && session.autoPromote && session.isOrdered()) {
-        await session.autoPromote();
+      // A successful synthetic prompt can start the next primary before it returns.
+      if (scope.canFinish() && session.autoPromote && session.isOrdered()) {
+        await session.autoPromote(machine);
       }
       break;
     }
@@ -316,7 +318,14 @@ export async function executeDecision(
             activationBoundary: false,
           };
           const newDecision = policy.decideContinuation(idleCtx);
-          await executeDecision(newDecision, sessionID, session, machine, deps);
+          await executeDecision(
+            newDecision,
+            sessionID,
+            session,
+            machine,
+            deps,
+            opts,
+          );
           return;
         }
 
@@ -340,6 +349,11 @@ export async function executeDecision(
 
           if (deps.completionGate) {
             await runCompletionGate({
+              recentMessages: opts.recentMessages,
+              updateGoal: {
+                goalId: decision.intent.goalId,
+                status: targetStatus,
+              },
               goal,
               machine,
               session,
@@ -493,9 +507,10 @@ export async function executeDecision(
           )
             return;
         } else if (targetStatus === 'blocked') {
-          const blockedReason = goal.lastAssistantText
-            ? summarizeText(goal.lastAssistantText, 200)
-            : 'Marked blocked via update_goal tool';
+          const blockedReason = capBlockedReason(
+            goal.lastAssistantText.trim() ||
+              'Marked blocked via update_goal tool',
+          );
           if (
             !(await scope.recordClaim({
               actor: 'agent',
@@ -528,14 +543,13 @@ export async function executeDecision(
             return;
         }
 
-        if (!scope.current()) return;
+        if (!scope.canFinish()) return;
         session.setPendingIntent(machine.snapshot().goalId, null);
         if (!(await scope.persist())) return;
 
-        if (scope.current() && session.autoPromote && session.isOrdered()) {
-          await session.autoPromote();
-        }
-        if (targetStatus === 'complete') {
+        if (targetStatus === 'complete' && scope.canFinish()) {
+          if (session.autoPromote && session.isOrdered())
+            await session.autoPromote(machine);
           await session.removeGoal(goal.goalId, 'update_goal');
           await session.persist();
         }
@@ -581,10 +595,6 @@ export async function executeDecision(
           await deps.logError('Failed to send stop wrap-up prompt', error);
       } finally {
         releasePrompt();
-      }
-      // Retain focus on the stopped goal until its synthetic wrap-up prompt completes.
-      if (scope.current() && session.autoPromote && session.isOrdered()) {
-        await session.autoPromote();
       }
       break;
     }

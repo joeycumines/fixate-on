@@ -1,5 +1,9 @@
-import {afterEach, describe, expect, it} from 'bun:test';
-import {mkdir, mkdtemp, writeFile} from 'node:fs/promises';
+import {waitFor} from './wait-for.ts';
+import {createGoalState} from '../src/state-machine.ts';
+import {applyNativeGoalConfig} from '../src/native-agent-config.ts';
+import * as detailView from '../src/tui-v1-goal-detail.tsx';
+import {afterEach, describe, expect, it, spyOn, beforeEach} from 'bun:test';
+import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {writeSessionState} from './tui-fixture.ts';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -7,8 +11,25 @@ import GoalTuiPluginDefault from '../src/tui-v1.ts';
 import {PRODUCT_DISPLAY_NAME} from '../src/tui-components.ts';
 
 const disposers: Array<() => void> = [];
-afterEach(() => {
+const directories: string[] = [];
+beforeEach(() => {
+  // Capture the same live props passed to the compiled OpenTUI detail.
+  // The renderer suite separately exercises the viewport and native keys.
+  const detail = spyOn(detailView, 'GoalDetail').mockImplementation(
+    (_api, props) => Object.assign(props, {_dialogType: 'alert'}) as never,
+  );
+  disposers.push(() => detail.mockRestore());
+});
+async function fixtureDirectory(prefix: string) {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  directories.push(dir);
+  return dir;
+}
+afterEach(async () => {
   for (const dispose of disposers.splice(0).reverse()) dispose();
+  await Promise.all(
+    directories.splice(0).map(dir => rm(dir, {recursive: true, force: true})),
+  );
 });
 
 const initTui = GoalTuiPluginDefault.tui as (
@@ -30,7 +51,7 @@ async function makeGoalFixture(
   condition: string,
   overrides: Record<string, unknown> = {},
 ): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'goal-cockpit-fixture-'));
+  const dir = await fixtureDirectory('goal-cockpit-fixture-');
   await writeSessionState(dir, 'test-session-123', {
     version: 1,
     goals: [
@@ -71,7 +92,7 @@ async function makeGoalFixture(
 
 /** An isolated directory with NO goal state (for tests that need none). */
 async function makeEmptyFixture(): Promise<string> {
-  return mkdtemp(join(tmpdir(), 'goal-cockpit-empty-'));
+  return fixtureDirectory('goal-cockpit-empty-');
 }
 
 /** Two goals in ONE session, so a card can name a goal that is not the focused one. */
@@ -79,7 +100,7 @@ const GOAL_A = 'aaaaaaaa-0000-0000-0000-000000000001';
 const GOAL_B = 'bbbbbbbb-0000-0000-0000-000000000002';
 
 async function makeTwoGoalFixture(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'goal-cockpit-two-'));
+  const dir = await fixtureDirectory('goal-cockpit-two-');
   const goal = (goalId: string, condition: string, status: string) => ({
     goalId,
     sessionID: 'test-session-123',
@@ -125,6 +146,9 @@ interface MockCommandCall {
   sessionID: string;
   command: string;
   arguments: string;
+  model?: string;
+  variant?: string;
+  agent?: string;
 }
 
 interface MockLayerCommand {
@@ -133,6 +157,7 @@ interface MockLayerCommand {
 }
 
 interface MockDialogRender {
+  current?: string;
   _dialogType: string;
   title: string;
   message?: string;
@@ -150,15 +175,15 @@ function createMockApi() {
     name: 'session',
     params: {sessionID: 'test-session-123'},
   };
+  const created: string[] = [];
 
-  // Deterministic effect signalling. `chainReplace` defers its reopen by
-  // CHAIN_REOPEN_MS past the host auto-clear (src/tui-v1.ts) and `sendGoalCommand`
-  // is fire-and-forget, so a test cannot know when a chained dialog or a
-  // dispatch landed without either sleeping (a race against a fixed deadline —
-  // exactly the flake the user banned weakening away on 2026-09-24) or awaiting the
-  // effect itself. `waitForRender`/`waitForCommand` await a PREDICATE, so they
-  // resolve the moment the real effect lands and fail loudly (never silently
-  // pass) if it never does.
+  let closeDialog: (() => void) | undefined;
+  const dismiss = () => {
+    const fn = closeDialog;
+    closeDialog = undefined;
+    fn?.();
+  };
+
   type Waiter = {
     check: () => boolean;
     onReady: () => void;
@@ -178,6 +203,7 @@ function createMockApi() {
   const awaitEffect = <T>(
     find: () => T | undefined,
     label: string,
+    timeoutMs = 2000,
   ): Promise<T> =>
     new Promise<T>((resolve, reject) => {
       const existing = find();
@@ -186,8 +212,8 @@ function createMockApi() {
         return;
       }
       const timer = setTimeout(
-        () => reject(new Error(`no ${label} within 2s`)),
-        2000,
+        () => reject(new Error(`no ${label} within ${timeoutMs}ms`)),
+        timeoutMs,
       );
       waiters.push({
         check: () => find() !== undefined,
@@ -223,9 +249,23 @@ function createMockApi() {
   ): Promise<MockCommandCall> =>
     awaitEffect(() => commands.find(predicate), label);
 
+  const waitForToast = (
+    predicate: (toast: (typeof toasts)[number]) => boolean,
+    label: string,
+  ) => awaitEffect(() => toasts.find(predicate), label, 6000);
+
   const api = {
+    state: {
+      config: applyNativeGoalConfig({}),
+      session: {get: (_id: string): unknown => undefined},
+    },
     client: {
       session: {
+        create: async () => {
+          const id = 'created-' + created.length;
+          created.push(id);
+          return {data: {id}};
+        },
         command: async (params: {
           sessionID: string;
           command: string;
@@ -242,7 +282,9 @@ function createMockApi() {
         return {name: routeParams.name, params: routeParams.params};
       },
       register: () => () => {},
-      navigate: () => {},
+      navigate: (name: string, params: {sessionID: string}) => {
+        Object.assign(routeParams, {name, params});
+      },
     },
     keymap: {
       registerLayer: (layer: {commands: MockLayerCommand[]}) => {
@@ -253,20 +295,25 @@ function createMockApi() {
     ui: {
       toast: (input: {variant: string; title: string; message: string}) => {
         toasts.push(input);
+        pump();
       },
       dialog: {
-        replace: (render: () => unknown, _onClose?: () => void) => {
+        replace: (render: () => unknown, onClose?: () => void) => {
+          dismiss();
+          closeDialog = onClose;
           const result = render();
           if (result && typeof result === 'object') {
             dialogRenders.push(result as unknown as MockDialogRender);
           }
           pump();
         },
-        clear: () => {},
+        clear: dismiss,
         setSize: () => {},
         size: 'medium' as const,
         depth: 0,
-        open: false,
+        get open() {
+          return Boolean(closeDialog);
+        },
       },
       DialogAlert: (props: {title: string; message: string}) => ({
         _dialogType: 'alert',
@@ -281,7 +328,7 @@ function createMockApi() {
         title: string;
         options: Array<{title: string; value: string; description?: string}>;
         onSelect?: (o: {value: string}) => void;
-      }) => ({_dialogType: 'select', ...props}),
+      }) => Object.assign(props, {_dialogType: 'select'}),
     },
     event: {
       on: () => () => {},
@@ -299,12 +346,14 @@ function createMockApi() {
 
   return {
     api,
+    created,
     commands,
     toasts,
     dialogRenders,
     waitForRender,
     waitForNewRender,
     waitForCommand,
+    waitForToast,
   };
 }
 
@@ -317,25 +366,6 @@ function findCommand(
   return cmd;
 }
 
-/**
- * Resolve once `check` is true, or REJECT after `ms` having said it never was.
- *
- * Waiting on the effect rather than on a duration, everywhere in this file. The
- * polling loop's interval is 1 s, so a fixed settle either wastes time or races,
- * and a race that loses looks exactly like a product defect — which is what
- * the mandatory-gate audit records happening to a real
- * campaign here. Failing loudly is the point: a wait that expires must report
- * itself, not proceed into assertions against nothing.
- */
-async function waitFor(check: () => boolean, ms: number): Promise<boolean> {
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    if (check()) return true;
-    await new Promise(r => setTimeout(r, 25));
-  }
-  return check();
-}
-
 // A fixture whose goals live under a CONFIGURED state root rather than the
 // default one, so the companion's WIRING can be gated — the lesson being
 // that a test on the reader is not a test on the surface that calls it. A
@@ -344,7 +374,7 @@ async function waitFor(check: () => boolean, ms: number): Promise<boolean> {
 async function makeConfiguredRootFixture(
   condition: string,
 ): Promise<{directory: string; stateRoot: string}> {
-  const dir = await mkdtemp(join(tmpdir(), 'goal-cockpit-rooted-'));
+  const dir = await fixtureDirectory('goal-cockpit-rooted-');
   const stateRoot = join('configured', 'state');
   const goal = {
     goalId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
@@ -419,6 +449,36 @@ async function makeConfiguredRootFixture(
 }
 
 describe('cockpit navigation flow', () => {
+  it('focus choices put automatic wait conditions before long objectives', async () => {
+    const cases = [
+      ['recovery', 'paused: awaiting idle'],
+      [
+        'background completion unreported',
+        'paused: awaiting background completion',
+      ],
+      ['queued', 'paused: queued'],
+      ['explicit pause', ''],
+    ];
+    for (const [stopReason, label] of cases) {
+      const directory = await makeGoalFixture(
+        'A long objective that fills the host choice row before its inline description',
+        {status: 'paused', stopReason},
+      );
+      const {api, waitForRender} = createMockApi();
+      await initTui(api, {directory});
+      await findCommand(api._layer!, 'fixate-on.focus').run();
+      const dialog = await waitForRender(
+        d => d._dialogType === 'select' && d.title === 'Focus Goal',
+        'focus choices with an automatic wait',
+      );
+      expect(dialog.options![0].title).toStartWith(
+        label ? `1. [${label}] ` : '1. A long objective',
+      );
+      expect(dialog.options![0].value).toBe(
+        '11111111-2222-3333-4444-555555555555',
+      );
+    }
+  });
   // THE WIRING GATE, and the reason it is here rather than in the reader's own
   // suite. `discoverStateFiles` honouring a configured root is a property of the
   // READER; the companion actually PASSING that root to it is a property of the
@@ -471,7 +531,7 @@ describe('cockpit navigation flow', () => {
     const {directory, stateRoot} = await makeConfiguredRootFixture(
       'a goal present at boot',
     );
-    const {api, toasts} = createMockApi();
+    const {api, toasts, waitForToast} = createMockApi();
     await initTui(api, {directory, stateRoot});
 
     await writeSessionState(
@@ -521,15 +581,14 @@ describe('cockpit navigation flow', () => {
       stateRoot,
     );
 
-    const appeared = await waitFor(
-      () =>
-        toasts.some(t => t.message.includes('a goal that appeared after boot')),
-      6000,
+    const appeared = await waitForToast(
+      t => t.message.includes('a goal that appeared after boot'),
+      'create toast for the configured-root goal written after boot',
     );
     expect(
       appeared,
       'a goal written to the CONFIGURED root after boot was never picked up — the refresh loop is not reading that root',
-    ).toBe(true);
+    ).toBeDefined();
 
     // THE CONTROL, and it is here rather than before the wait because before the
     // wait it could not fail: at that point no poll has run, and the only
@@ -601,6 +660,86 @@ describe('cockpit navigation flow', () => {
     expect(firstOption.description).toContain('Turns:');
   });
 
+  it('routes a terminal action and its hint through the registered command even when goal belongs to someone else', async () => {
+    const {api, toasts, waitForCommand} = createMockApi();
+    api.state.config = applyNativeGoalConfig(
+      {command: {goal: {template: 'Unrelated'}}},
+      {commandName: '/objective'},
+    );
+    await initTui(api, {
+      directory: await makeGoalFixture('Finished', {status: 'budgetLimited'}),
+    });
+    await findCommand(api._layer!, 'fixate-on.resume').run();
+    const warning = toasts.find(
+      t => t.variant === 'warning' && t.message.includes('goal has ended'),
+    )?.message;
+    await findCommand(api._layer!, 'fixate-on.clear').run();
+    const sent = await waitForCommand(
+      c => c.arguments.startsWith('clear '),
+      'terminal clear',
+    );
+    expect(sent.command).toBe('objective');
+    expect(warning).toContain('/objective ' + sent.arguments);
+  });
+
+  it('does not run an unrelated command when the plugin command is unavailable', async () => {
+    const {api, toasts, commands} = createMockApi();
+    api.state.config = {command: {goal: {template: 'Unrelated'}}};
+    await initTui(api, {directory: await makeGoalFixture('Pending')});
+    await findCommand(api._layer!, 'fixate-on.pause').run();
+    expect(commands).toHaveLength(0);
+    expect(toasts.some(t => t.message.includes('command'))).toBe(true);
+  });
+  for (const status of ['budgetLimited', 'complete']) {
+    it(`offers clear and navigation for a ${status} card without dispatching frozen controls`, async () => {
+      const {api, waitForRender, waitForCommand, commands, toasts} =
+        createMockApi();
+      await initTui(api, {
+        directory: await makeGoalFixture('A finished objective', {status}),
+      });
+      await findCommand(api._layer!, 'fixate-on.dashboard').run();
+      const list = await waitForRender(
+        d => d._dialogType === 'select' && d.title === PRODUCT_DISPLAY_NAME,
+        'goal list',
+      );
+      const goalId = list.options![0].value;
+      list.onSelect!({value: goalId});
+      const detail = await waitForRender(
+        d => d._dialogType === 'alert' && d.title.startsWith('Goal: '),
+        'terminal detail',
+      );
+      detail.onConfirm!('');
+      const menu = await waitForRender(
+        d => d._dialogType === 'select' && d.title.startsWith('Actions: '),
+        'terminal card actions',
+      );
+      expect(menu.options!.map(o => o.value)).toEqual(['clear', 'back']);
+      for (const verb of ['pause', 'resume', 'edit', 'checkpoint', 'focus'])
+        await findCommand(api._layer!, 'fixate-on.' + verb).run();
+      expect(
+        toasts.filter(
+          t =>
+            t.variant === 'warning' &&
+            t.message.includes('/goal clear ' + goalId),
+        ),
+      ).toHaveLength(4);
+      expect(
+        toasts.some(
+          t =>
+            t.variant === 'warning' &&
+            t.message.includes('No active goals to focus'),
+        ),
+      ).toBe(true);
+      expect(commands).toHaveLength(0);
+      menu.onSelect!({value: 'clear'});
+      const cleared = await waitForCommand(
+        c => c.arguments.startsWith('clear '),
+        'terminal clear',
+      );
+      expect(cleared.arguments).toBe('clear ' + goalId);
+    });
+  }
+
   it('detail card confirm transitions to action menu (onConfirm wired)', async () => {
     const {api, waitForRender} = createMockApi();
     await initTui(api, {
@@ -615,8 +754,6 @@ describe('cockpit navigation flow', () => {
     );
     const goalValue = listDialog.options![0].value;
     listDialog.onSelect!({value: goalValue});
-    // showGoalDetail chains via chainReplace (CHAIN_REOPEN_MS defer past the host
-    // auto-clear); waitForRender awaits that render rather than racing it.
     const detailDialog = await waitForRender(
       d => d._dialogType === 'alert' && d.title.startsWith('Goal: '),
       'goal detail',
@@ -693,13 +830,59 @@ describe('cockpit navigation flow', () => {
     expect(listAgain.options!.length).toBeGreaterThanOrEqual(1);
   });
 
+  it('Home reports need an existing session and starts open the created session', async () => {
+    const {api, commands, created, waitForCommand, waitForRender} =
+      createMockApi();
+    api.route.navigate('home', {sessionID: ''});
+    await initTui(api, {directory: await makeEmptyFixture()});
+    for (const action of ['list', 'history']) {
+      await findCommand(api._layer!, 'fixate-on.' + action).run();
+    }
+    expect(created).toHaveLength(0);
+    expect(commands).toHaveLength(0);
+    await findCommand(api._layer!, 'fixate-on.add').run();
+    const dialog = await waitForRender(
+      d => d._dialogType === 'prompt',
+      'Add from Home',
+    );
+    dialog.onConfirm!('Render table');
+    const dispatched = await waitForCommand(
+      c => c.arguments === 'add Render table',
+      'Home goal',
+    );
+    expect(created).toEqual([dispatched.sessionID]);
+    expect(api.route.current).toEqual({
+      name: 'session',
+      params: {sessionID: dispatched.sessionID},
+    });
+  });
+
+  it('refuses to start a sequence that cannot be surfaced from Home', async () => {
+    const {api, commands, waitForRender, waitForToast} = createMockApi();
+    api.route.navigate('home', {sessionID: ''});
+    await initTui(api, {directory: await makeEmptyFixture()});
+    await findCommand(api._layer!, 'fixate-on.sequence').run();
+    const dialog = await waitForRender(
+      d => d._dialogType === 'prompt',
+      'Sequence from Home',
+    );
+    api.route.navigate = () => {
+      throw new Error('navigation failed');
+    };
+    dialog.onConfirm!('Fetch records; render table');
+    await waitForToast(
+      t => t.variant === 'error' && t.message.includes('navigation failed'),
+      'route error',
+    );
+    expect(commands).toHaveLength(0);
+  });
+
   it('pause on an empty session refuses with a reason instead of dispatching', async () => {
     const {api, toasts} = createMockApi();
     await initTui(api, {directory: await makeEmptyFixture()});
 
     const pauseCmd = findCommand(api._layer!, 'fixate-on.pause');
     await pauseCmd.run();
-    await new Promise(r => setTimeout(r, 100));
     const refusal = toasts.find(t => t.variant === 'warning');
     expect(
       refusal,
@@ -735,9 +918,121 @@ describe('cockpit navigation flow', () => {
     );
 
     expect(dispatched.command).toBe('goal');
-    // One goal id, not a bare `clear` (which removes every goal + clearSession).
+    // Bare clear is ambiguous with two live goals.
     expect(dispatched.arguments).toBe(`clear ${GOAL_B}`);
   });
+
+  for (const action of [
+    'add',
+    'sequence',
+    'focus',
+    'edit',
+    'checkpoint',
+  ] as const) {
+    it(`keeps the opening session for ${action}`, async () => {
+      const {api, waitForRender, waitForCommand, commands} = createMockApi();
+      await initTui(api, {directory: await makeTwoGoalFixture()});
+      const openingSession = api.route.current.params.sessionID;
+      api.state.session.get = id => ({
+        id,
+        agent: 'build',
+        model: {
+          providerID: 'local',
+          id: 'runner',
+          variant: id === openingSession ? 'none' : 'high',
+        },
+      });
+      await findCommand(api._layer!, 'fixate-on.' + action).run();
+      const dialog = await waitForRender(
+        d => d._dialogType === (action === 'focus' ? 'select' : 'prompt'),
+        action,
+      );
+      api.route.current.params.sessionID = 'other-session';
+      if (action === 'focus') dialog.onSelect!({value: GOAL_A});
+      else dialog.onConfirm!('fetch records; render table');
+      const dispatched = await waitForCommand(
+        c => c.arguments.startsWith(action + ' '),
+        action,
+      );
+      expect(dispatched.sessionID).toBe(openingSession);
+      expect(dispatched).toMatchObject({
+        agent: 'build',
+        model: 'local/runner',
+        variant: 'none',
+      });
+      expect(commands).toHaveLength(1);
+    });
+  }
+
+  it('a dashboard action still targets the selected card when the route changes', async () => {
+    const {api, waitForRender, waitForCommand} = createMockApi();
+    await initTui(api, {directory: await makeTwoGoalFixture()});
+    const openingSession = api.route.current.params.sessionID;
+    await findCommand(api._layer!, 'fixate-on.dashboard').run();
+    const list = await waitForRender(
+      d => d._dialogType === 'select',
+      'goal list',
+    );
+    list.onSelect!({value: GOAL_A});
+    const detail = await waitForRender(
+      d => d._dialogType === 'alert',
+      'detail',
+    );
+    detail.onConfirm!('');
+    const actions = await waitForRender(
+      d => d.title.startsWith('Actions: '),
+      'actions',
+    );
+    api.route.current.params.sessionID = 'other-session';
+    actions.onSelect!({value: 'clear'});
+    const request = await waitForCommand(
+      c => c.arguments.startsWith('clear '),
+      'clear',
+    );
+    expect(request).toEqual({
+      sessionID: openingSession,
+      arguments: `clear ${GOAL_A}`,
+      command: 'goal',
+    });
+  });
+
+  it('shows a goal from another session as a read-only detail', async () => {
+    const {api, waitForRender, commands} = createMockApi();
+    api.route.current.params.sessionID = 'session-without-goals';
+    await initTui(api, {directory: await makeTwoGoalFixture()});
+    await findCommand(api._layer!, 'fixate-on.dashboard').run();
+    const list = await waitForRender(
+      d => d._dialogType === 'select',
+      'goal list',
+    );
+    list.onSelect!({value: GOAL_A});
+    const detail = await waitForRender(
+      d => d._dialogType === 'alert',
+      'detail',
+    );
+    expect(detail.message).toContain('the first goal');
+    expect(detail.message).toContain("Open this goal's session");
+    expect(detail.onConfirm).toBeUndefined();
+    expect(commands).toHaveLength(0);
+  });
+
+  for (const [verb, title] of [
+    ['edit', 'Edit Goal'],
+    ['checkpoint', 'Save Checkpoint'],
+  ]) {
+    it(`ignores whitespace submitted through the ${verb} prompt`, async () => {
+      const {api, waitForRender, commands} = createMockApi();
+      await initTui(api, {directory: await makeTwoGoalFixture()});
+      await findCommand(api._layer!, `fixate-on.${verb}`).run();
+      const dialog = await waitForRender(
+        d => d._dialogType === 'prompt' && d.title === title,
+        title,
+      );
+      dialog.onConfirm!('   \t ');
+      await Bun.sleep(0);
+      expect(commands).toHaveLength(0);
+    });
+  }
 
   it('edit and checkpoint name the goal resolved before the prompt opens', async () => {
     const {api, waitForRender, waitForCommand} = createMockApi();
@@ -799,7 +1094,7 @@ describe('cockpit navigation flow', () => {
   // call site to `null` left 85 tests green — every assertion drove the helper and
   // none drove the call site. This drives the call site.
   it("every card action on a NON-focused goal dispatches that goal's id", async () => {
-    const {api, waitForRender, waitForCommand} = createMockApi();
+    const {api, waitForRender, waitForCommand, dialogRenders} = createMockApi();
     await initTui(api, {directory: await makeTwoGoalFixture()});
     findCommand(api._layer!, 'fixate-on.dashboard').run();
 
@@ -828,9 +1123,13 @@ describe('cockpit navigation flow', () => {
     expect(actionMenu.title).toBe(`Actions: ${GOAL_B.slice(0, 8)}`);
 
     const choose = (title: string) => {
-      const option = actionMenu.options!.find(o => o.title === title);
+      const active = dialogRenders.at(-1)!;
+      if (active._dialogType === 'alert') active.onConfirm!('');
+      const menu = dialogRenders.at(-1)!;
+      expect(menu.title).toBe(actionMenu.title);
+      const option = menu.options!.find(o => o.title === title);
       expect(option, `the action menu has no ${title}`).toBeDefined();
-      actionMenu.onSelect!({value: option!.value});
+      menu.onSelect!({value: option!.value});
     };
 
     // CONTROL FIRST, and it is a real control rather than a formality: `pause`
@@ -876,3 +1175,52 @@ describe('cockpit navigation flow', () => {
     ).toBe(`checkpoint ${GOAL_B} a note about this goal`);
   });
 });
+
+it('tracks successive changes through list and detail, keeps focus and stops on close', async () => {
+  const dir = await makeEmptyFixture();
+  const sid = 'test-session-123';
+  const a = createGoalState(sid, 'First objective');
+  const b = createGoalState(sid, 'Second objective');
+  const persist = async (revision: number, condition: string) => {
+    await writeSessionState(dir, sid, {
+      version: 1,
+      goals: [a, {...b, revision, condition}],
+      focusedGoalIds: [{sessionID: sid, goalId: b.goalId}],
+    });
+  };
+  await persist(1, 'Initial');
+  const {api, dialogRenders} = createMockApi();
+  await initTui(api, {directory: dir});
+  findCommand(api._layer!, 'fixate-on.dashboard').run();
+  const current = () => dialogRenders.at(-1)!;
+  for (const [revision, condition] of [
+    [2, 'Next'],
+    [3, 'Latest'],
+  ] as const) {
+    await persist(revision, condition);
+    await waitFor(
+      () => Boolean(current().options?.some(o => o.title.includes(condition))),
+      'updated goal list',
+      3500,
+    );
+  }
+  expect(current().current).toBe(b.goalId);
+  current().onSelect!({value: b.goalId});
+  await waitFor(
+    () => Boolean(current().message?.includes('Latest')),
+    'latest goal detail',
+  );
+  await persist(4, 'Edited externally');
+  await waitFor(
+    () => Boolean(current().message?.includes('Edited externally')),
+    'updated goal detail',
+    3500,
+  );
+  const confirm = current().onConfirm;
+  api.ui.dialog.clear();
+  const count = dialogRenders.length;
+  confirm?.('');
+  await persist(5, 'No longer visible');
+  await waitFor(() => api.ui.dialog.open === false, 'closed detail');
+  expect(dialogRenders).toHaveLength(count);
+}, 18000);

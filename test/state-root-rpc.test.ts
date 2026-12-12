@@ -408,8 +408,17 @@ function companionHost(directory: string, client: object, options = {}) {
     },
     ui: {
       dialog: {
-        select: async (opts: {options: Array<{title: string}>}) => {
-          listed = opts.options.map(o => o.title.replace(/^\d+\. /, ''));
+        select: async (opts: {
+          options: Array<{title: string; value: string}>;
+        }) => {
+          listed = opts.options.map((o, index) => {
+            const prefix =
+              opts.options.length > 1
+                ? `${index + 1}. [active] ${o.value.slice(0, 8)} `
+                : `${index + 1}. `;
+            expect(o.title).toStartWith(prefix);
+            return o.title.slice(prefix.length);
+          });
           return undefined;
         },
       },

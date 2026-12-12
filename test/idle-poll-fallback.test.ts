@@ -1,11 +1,17 @@
-// idle-poll-fallback.test.ts — FX-J locks: the continuation loop must wake on
-// hosts that never deliver idle events (stock opencode 1.18.19 delivers ZERO
-// events to the plugin event hook — R2, confirmed by probe-plugin evidence),
-// plus the POL batch from the reset reviews (deferCounts GC, honest
-// defer-pause stop reason, pressure-rung reset on resume, idempotent tool
-// registration retry, sub-second watchdog wording).
-import {describe, expect, test} from 'bun:test';
-import {waitFor} from './wait-for.ts';
+import {
+  BACKGROUND_PAUSE_STOP_REASON,
+  MAX_BACKGROUND_WAIT_MS,
+} from '../src/background-deferral.ts';
+import {bridgeExperimentalIdle} from '../src/plugin-v2-event-bridge.ts';
+import type {PendingIntent} from '../src/state-machine.ts';
+import {handleUpdateGoal} from '../src/tools.ts';
+import {GoalsPlugin} from '../src/plugin.ts';
+import type {RuntimeState} from '../src/session-runtime.ts';
+import * as idlePoll from '../src/idle-poll.ts';
+import {describe, expect, spyOn, test} from 'bun:test';
+import {capturePoller} from './idle-state-fixture.ts';
+import {createV2Activity} from '../src/plugin-v2-activity.ts';
+import {deferred, waitFor} from './wait-for.ts';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -186,6 +192,97 @@ describe('synthetic idle wakes the loop without any host event delivery', () => 
     expect(machine.snapshot().turnCount).toBe(2);
   });
 
+  test('the v1 entry point refuses a first unfinished assistant while native session status is busy', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-v1-idle-'));
+    let hooks: Awaited<ReturnType<typeof GoalsPlugin>> | undefined;
+    let tick!: () => Promise<void>;
+    const prompts: unknown[] = [];
+    let statuses: Record<string, {type: string}> = {
+      'session-1': {type: 'busy'},
+    };
+    let messages = [
+      {
+        info: {id: 'm0', role: 'user', time: {created: 100}},
+        parts: [{type: 'text', text: 'Work on the goal'}],
+      },
+      {
+        info: {id: 'm1', role: 'assistant', time: {created: 200}},
+        parts: [],
+      },
+    ];
+    const factory = spyOn(idlePoll, 'createIdlePoller').mockImplementation(
+      (_interval, sessions, callback) => {
+        tick = async () => {
+          for (const id of sessions()) await callback(id);
+        };
+        return {start: () => {}, stop: () => {}};
+      },
+    );
+    try {
+      hooks = await GoalsPlugin(
+        {
+          directory,
+          client: {
+            session: {
+              status: async () => ({data: statuses}),
+              messages: async () => ({data: messages}),
+              promptAsync: async (input: unknown) => {
+                prompts.push(input);
+                return {};
+              },
+            },
+          },
+        },
+        {
+          persistState: false,
+          kickoffDelayMs: 600_000,
+          idleQuietMs: 0,
+          idleGraceMs: 0,
+          minDelayMs: 0,
+          childSessionJudge: false,
+          goalMessenger: async () => {},
+        },
+      );
+    } finally {
+      factory.mockRestore();
+    }
+    try {
+      await hooks['command.execute.before']!(
+        {
+          sessionID: 'session-1',
+          command: 'goal',
+          arguments: 'add keep working',
+        },
+        {parts: []},
+      );
+      await tick();
+      await tick();
+      expect(prompts).toHaveLength(0);
+      const runtime = (hooks as typeof hooks & {runtime: RuntimeState}).runtime;
+      expect(runtime.sessionGoals.get('session-1')![0].state.turnCount).toBe(0);
+
+      statuses = {};
+      messages = [
+        messages[0],
+        {
+          info: {
+            id: 'm1',
+            role: 'assistant',
+            time: {created: 200, completed: 300},
+            finish: 'stop',
+          },
+          parts: [{type: 'text', text: 'Made progress'}],
+        },
+      ] as typeof messages;
+      await tick();
+      await tick();
+      expect(prompts).toHaveLength(1);
+    } finally {
+      await hooks?.dispose?.();
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  });
+
   test('the sweep skips a session the host never spoke for', async () => {
     // The un-kicked resumption: startup hydrates every persisted session, so
     // the poller's sweep must not synthesize idles for a session with no
@@ -204,14 +301,11 @@ describe('synthetic idle wakes the loop without any host event delivery', () => 
     const deps = makeDeps(makeSessionContext(machine), api);
     deps.runtime!.sessionGoals.set('session-1', [machine]);
     deps.runtime!.recoveryPendingSessions.add('session-1');
-    const hooks = createHooks({
-      ...deps,
-      idlePollerIntervalMs: 20,
-      idleQuietMs: 30,
-      idleGraceMs: 0,
-    });
+    const tick = capturePoller({...deps, idleQuietMs: 0, idleGraceMs: 0});
+    const {hooks} = tick;
     try {
-      await new Promise(r => setTimeout(r, 250));
+      await tick();
+      await tick();
       expect(api.promptsSent.length).toBe(0);
       expect(deps.runtime!.recoveryPendingSessions.has('session-1')).toBe(true);
       expect(machine.snapshot().status).toBe('paused');
@@ -229,14 +323,11 @@ describe('synthetic idle wakes the loop without any host event delivery', () => 
     deps.runtime!.sessionGoals.set('session-1', [machine]);
     deps.runtime!.liveSessions.add('session-1');
     deps.runtime!.backgroundBlockedUntil.set('session-1', Date.now() + 30_000);
-    const hooks = createHooks({
-      ...deps,
-      idlePollerIntervalMs: 20,
-      idleQuietMs: 30,
-      idleGraceMs: 0,
-    });
+    const tick = capturePoller({...deps, idleQuietMs: 0, idleGraceMs: 0});
+    const {hooks} = tick;
     try {
-      await new Promise(r => setTimeout(r, 250));
+      await tick();
+      await tick();
       expect(api.promptsSent.length).toBe(0);
       expect(machine.snapshot().status).toBe('active');
     } finally {
@@ -296,7 +387,7 @@ describe('synthetic idle wakes the loop without any host event delivery', () => 
     expect(api.promptsSent.length).toBe(1);
   });
 
-  test('synthetic poll DOES re-arm a recovery-paused goal (v1 delivers no authentic idles)', async () => {
+  test('a fallback poll re-arms a recovery-paused goal without native idles', async () => {
     // REVERSED 2026-09-24 on evidence. This test previously asserted that a
     // synthetic poll could NOT re-arm a recovery-paused goal, on the rationale
     // that the host's authentic idle is the session-resume boundary. That
@@ -435,18 +526,22 @@ describe('synthetic idle wakes the loop without any host event delivery', () => 
     let inFlight = 0;
     let overlap = false;
     let ticks = 0;
-    const poller = createIdlePoller(1, async () => {
-      ticks += 1;
-      if (inFlight > 0) overlap = true;
-      inFlight += 1;
-      // MODELLED WORK, not a wait-for-effect. A real tick awaits I/O, so it is
-      // in flight when the 1 ms interval next fires; without any await the tick
-      // finishes synchronously, `running` is already false on re-entry, and the
-      // serialization guard is never exercised — the test would then assert
-      // `overlap === false` vacuously. Nothing below waits on this duration.
-      await new Promise(r => setTimeout(r, 5));
-      inFlight -= 1;
-    });
+    const poller = createIdlePoller(
+      1,
+      () => ['session-1'],
+      async () => {
+        ticks += 1;
+        if (inFlight > 0) overlap = true;
+        inFlight += 1;
+        // MODELLED WORK, not a wait-for-effect. A real tick awaits I/O, so it is
+        // in flight when the 1 ms interval next fires; without any await the tick
+        // finishes synchronously, `running` is already false on re-entry, and the
+        // serialization guard is never exercised — the test would then assert
+        // `overlap === false` vacuously. Nothing below waits on this duration.
+        await new Promise(r => setTimeout(r, 5));
+        inFlight -= 1;
+      },
+    );
     poller.start();
     poller.start(); // idempotent: must not arm a second interval
     await waitFor(() => ticks >= 3, 'at least 3 serialized poller ticks');
@@ -458,9 +553,13 @@ describe('synthetic idle wakes the loop without any host event delivery', () => 
     // sleep: a WITNESS poller at the same interval keeps ticking, so once it has
     // advanced the stopped poller's count must be frozen.
     let witnessTicks = 0;
-    const witness = createIdlePoller(1, async () => {
-      witnessTicks += 1;
-    });
+    const witness = createIdlePoller(
+      1,
+      () => ['session-1'],
+      async () => {
+        witnessTicks += 1;
+      },
+    );
     witness.start();
     try {
       await waitFor(() => witnessTicks >= 5, 'the witness poller to advance');
@@ -471,6 +570,134 @@ describe('synthetic idle wakes the loop without any host event delivery', () => 
     expect(overlap).toBe(false);
     expect(ticks).toBeGreaterThan(0);
     expect(witnessTicks).toBeGreaterThanOrEqual(5);
+  });
+});
+
+describe('polling respects current host activity', () => {
+  function fixture(wait?: () => Promise<void>) {
+    const machine = new GoalStateMachine(makeActiveGoal(), {
+      onCommit: async () => {},
+    });
+    const messages = makeWrappedAssistantMessages();
+    const api = makeMockSessionApi(messages);
+    const deps = makeDeps(makeSessionContext(machine), api);
+    const runtime = deps.runtime!;
+    runtime.liveSessions.add('session-1');
+    runtime.sessionGoals.set('session-1', [machine]);
+    const time = {busy: 100, idle: 200};
+    const activity = createV2Activity(
+      runtime,
+      async () => ({id: 'session-1', time: {...time}}),
+      wait,
+    );
+    runtime.prepareSessionIdle = activity.prepareSessionIdle;
+    const tick = capturePoller({...deps, idleQuietMs: 0, idleGraceMs: 0});
+    return {machine, messages, api, deps, runtime, time, activity, tick};
+  }
+
+  for (const observed of [true, false]) {
+    test(`equal host timestamps cannot prompt during ${observed ? 'an observed primary' : 'a restored running session'}`, async () => {
+      let release!: () => void;
+      const running = new Promise<void>(resolve => (release = resolve));
+      const f = fixture(() => running);
+      f.time.busy = f.time.idle;
+      try {
+        if (observed) await f.activity.primary('session-1');
+        await f.tick();
+        await f.tick();
+        await f.tick();
+        expect(f.api.promptsSent).toHaveLength(0);
+        expect(f.machine.snapshot().turnCount).toBe(1);
+      } finally {
+        release();
+      }
+      await running;
+      await f.tick();
+      await f.tick();
+      expect(f.api.promptsSent).toHaveLength(1);
+    });
+  }
+
+  test('a previous settled assistant cannot prompt during a new primary request before its first token', async () => {
+    const f = fixture();
+    f.time.busy = 300;
+    await f.tick();
+    await f.tick();
+    await f.tick();
+    expect(f.api.promptsSent).toHaveLength(0);
+    expect(f.machine.snapshot().turnCount).toBe(1);
+
+    f.time.idle = 400;
+    await f.tick();
+    await f.tick();
+    expect(f.api.promptsSent).toHaveLength(1);
+  });
+
+  test('primary work beginning during the poll message read invalidates that idle observation', async () => {
+    const f = fixture();
+    await f.tick();
+    const {promise: held, resolve: release} = deferred<void>();
+    const {promise: started, resolve: reading} = deferred<void>();
+    f.api.messages = async () => {
+      reading();
+      await held;
+      return f.messages;
+    };
+    const tick = f.tick();
+    await started;
+    await f.activity.primary('session-1');
+    release();
+    await tick;
+    expect(f.api.promptsSent).toHaveLength(0);
+    expect(f.machine.snapshot().turnCount).toBe(1);
+  });
+
+  test('a failed read overtaken by primary work cannot spend a failure or pause', async () => {
+    const f = fixture();
+    await f.machine.mutate(g => (g.promptFailures = 2), {
+      source: 'idle-handler',
+      detail: 'Earlier host reads failed',
+    });
+    const {promise: held, resolve: release} = deferred<void>();
+    const {promise: started, resolve: reading} = deferred<void>();
+    f.api.messages = async () => {
+      reading();
+      await held;
+      throw new Error('Host state read failed');
+    };
+    const tick = f.tick();
+    await started;
+    await f.activity.primary('session-1');
+    release();
+    await tick;
+    expect(f.machine.snapshot().status).toBe('active');
+    expect(f.machine.snapshot().promptFailures).toBe(2);
+    expect(f.api.promptsSent).toHaveLength(0);
+  });
+
+  test('primary work at final prompt admission cancels and releases the unsubmitted continuation', async () => {
+    const f = fixture();
+    await f.tick();
+    const {promise: held, resolve: release} = deferred<void>();
+    const {promise: started, resolve: admitting} = deferred<void>();
+    f.api.promptAsync = async (_sessionID, input, options) => {
+      admitting();
+      await held;
+      options?.assertActive?.();
+      f.api.promptsSent.push({text: String(input.parts[0])});
+      return {};
+    };
+    const tick = f.tick();
+    await started;
+    expect(f.machine.snapshot().turnCount).toBe(2);
+    await f.activity.primary('session-1');
+    release();
+    await tick;
+    expect(f.api.promptsSent).toHaveLength(0);
+    expect(f.machine.snapshot().continuationClaim).toBeNull();
+    expect(f.machine.snapshot().turnCount).toBe(1);
+    expect(f.machine.snapshot().lastContinueAt).toBe(0);
+    expect(f.runtime.promptInFlightSessions.has('session-1')).toBe(false);
   });
 });
 
@@ -542,4 +769,80 @@ describe('sub-second watchdog timeouts render honestly', () => {
     expect(msg).toContain('<1s');
     expect(msg).not.toContain('within 0s');
   });
+});
+
+test('a judge on a poll cannot hold another session past its child deadline', async () => {
+  const a = new GoalStateMachine(makeActiveGoal('waiting'), {});
+  const b = new GoalStateMachine(
+    {...makeActiveGoal('working'), goalId: 'goal-2'},
+    {},
+  );
+  const first = makeSessionContext(a);
+  const second = makeSessionContext(b);
+  const api = makeMockSessionApi(makeWrappedAssistantMessages());
+  const deps = makeDeps(first, api);
+  const runtime = deps.runtime!;
+  deps.getSessionContext = id => (id === first.sessionID ? first : second);
+  for (const m of [a, b]) {
+    runtime.liveSessions.add(m.state.sessionID);
+    runtime.sessionGoals.set(m.state.sessionID, [m]);
+  }
+  let pending: PendingIntent | null = null;
+  first.setPendingIntent = (_id, intent) => {
+    pending = intent;
+  };
+  first.getPendingIntent = () => pending;
+  const release = deferred<void>();
+  let judges = 0;
+  deps.completionJudge = async () => {
+    judges++;
+    await release.promise;
+    return {approved: true, reason: 'All checks passed'};
+  };
+  const activity = createV2Activity(runtime, async ({sessionID}) => ({
+    id: sessionID,
+    time: {busy: 1, idle: 2},
+  }));
+  runtime.prepareSessionIdle = activity.prepareSessionIdle;
+  const tick = capturePoller({...deps, idleGraceMs: 0, idleQuietMs: 0});
+  const sessionID = second.sessionID;
+  await bridgeExperimentalIdle(
+    sessionID,
+    [{kind: 'subagent', sessionID, childSessionID: 'child'}],
+    {
+      hooks: Object.assign(tick.hooks, {runtime}),
+      idleStateBySession: new Map(),
+      lastObservedTurnBySession: new Map(),
+      nextIdleSeq: () => 1,
+    },
+  );
+  expect(
+    JSON.parse(await handleUpdateGoal(first, {status: 'complete'}))
+      .pendingCompletion,
+  ).toBe(true);
+  await tick();
+  const blocked = tick();
+  try {
+    await waitFor(
+      () => judges === 1,
+      'completion judge started on the polling path',
+    );
+    expect(b.state.status).toBe('active');
+    const wait = runtime.backgroundDeferrals!.get(sessionID)!;
+    wait.since = wait.jobSince['subagent:child'] =
+      Date.now() - MAX_BACKGROUND_WAIT_MS - 1;
+    await tick();
+    expect(b.state.stopReason).toBe(BACKGROUND_PAUSE_STOP_REASON);
+    expect(
+      b.state.pendingNotices.filter(
+        n => n.kind === 'background-completion-unreported',
+      ),
+    ).toHaveLength(1);
+    expect(judges).toBe(1);
+    expect(api.promptsSent).toHaveLength(0);
+  } finally {
+    release.resolve();
+    await blocked;
+  }
+  expect(a.state.status).toBe('complete');
 });

@@ -5,6 +5,7 @@
  * with relative timestamps rendered against the active system clock.
  */
 
+import {TERMINAL_STATUSES} from './goal-types.ts';
 import type {GoalTuiSnapshot} from './tui-state.ts';
 import {
   formatNumber,
@@ -17,7 +18,12 @@ import {
   formatBudgetWarning,
 } from './tui-analytics.ts';
 import {brakeCeiling, brakeCeilingFormatted} from './brake-format.ts';
-import {statusTag, stopReasonLabel} from './status-label.ts';
+import {
+  USER_INTERVENTION_STOP_REASON,
+  isSelfResolvingStop,
+  statusTag,
+  stopReasonLabel,
+} from './status-label.ts';
 
 /**
  * A section of the dashboard. Each section has a title (header) and text
@@ -92,10 +98,78 @@ export function goalListRow(
 ): {title: string; description: string} {
   const foreign = isForeignGoal(goal, activeSessionID);
   return {
-    title: `${index + 1}. [${statusTag(goal.status)}] ${goal.condition.substring(0, 60)}`,
+    title: `${index + 1}. [${statusTag(goal.status, goal.stopReason)}] ${goal.condition.substring(0, 60)}`,
     description:
-      (foreign ? `Another session (${foreignSessionLabel(goal)}) | ` : '') +
-      `Tokens: ${goal.totalTokens}/${brakeCeiling(goal.maxTokens)} Turns: ${goal.turnCount}/${brakeCeiling(goal.maxTurns)}`,
+      (foreign
+        ? `Another session (${foreignSessionLabel(goal)}) | `
+        : activeSessionID === null
+          ? `Session: ${foreignSessionLabel(goal)} | `
+          : '') +
+      `Tokens: ${goal.totalTokens}/${brakeCeiling(goal.maxTokens)} Turns: ${goal.turnCount}/${brakeCeiling(goal.maxTurns)}` +
+      (isSelfResolvingStop(goal.status, goal.stopReason)
+        ? ` | ${stopReasonLabel(goal.stopReason)}`
+        : ''),
+  };
+}
+
+export function terminalCardHint(
+  goal: GoalTuiSnapshot,
+  commandName: string | null,
+): string | undefined {
+  if (TERMINAL_STATUSES.has(goal.status))
+    return commandName
+      ? `This goal has ended. Use /${commandName} clear ${goal.goalId} to remove it.`
+      : 'This goal has ended. Check the goal in focus before using Clear.';
+  return undefined;
+}
+
+function sessionLabel(
+  goal: GoalTuiSnapshot,
+  activeSessionID: string | null,
+): string | undefined {
+  if (goal.sessionID === activeSessionID) return;
+  const annotation = activeSessionID === null ? 'read only' : 'another session';
+  return `  Session:    ${foreignSessionLabel(goal)} (${annotation})`;
+}
+
+function cardStopReason(
+  goal: GoalTuiSnapshot,
+  commandName: string | null,
+  owner?: string,
+) {
+  const reason = stopReasonLabel(goal.stopReason, commandName, goal.status);
+  if (
+    !commandName ||
+    goal.status !== 'paused' ||
+    goal.stopReason !== USER_INTERVENTION_STOP_REASON
+  )
+    return reason;
+  return `${owner ? 'Open the owning session first. ' : ''}${reason} ${goal.goalId}`;
+}
+
+export function newGoalHint(commandName: string | null): string {
+  return commandName
+    ? `Use /${commandName} <condition> to set one.`
+    : 'Use Add Goal in the command palette.';
+}
+
+/** Disambiguate siblings even when the host clips the objective and description. */
+export function focusGoalOption(
+  goal: GoalTuiSnapshot,
+  index: number,
+  goals: readonly GoalTuiSnapshot[],
+) {
+  const tag = statusTag(goal.status, goal.stopReason);
+  const prefix =
+    goals.length > 1
+      ? `[${tag}] ${goal.goalId.substring(0, 8)} `
+      : isSelfResolvingStop(goal.status, goal.stopReason)
+        ? `[${tag}] `
+        : '';
+  return {
+    title: `${index + 1}. ${prefix}${goal.condition}`,
+    value: goal.goalId,
+    description: `Status: ${tag}`,
   };
 }
 
@@ -115,8 +189,9 @@ export function dashboardGoalActions(
   send: (command: string) => void,
 ): {onPause: () => void; onResume: () => void; onClear: () => void} {
   const withTarget = (verb: string) => () => {
-    const id = resolveFocusedGoalId(store, targetSessionID());
-    if (id) send(`${verb} ${id}`);
+    const goal = resolveFocusedGoal(store, targetSessionID());
+    if (goal && (verb === 'clear' || !TERMINAL_STATUSES.has(goal.status)))
+      send(`${verb} ${goal.goalId}`);
   };
   return {
     onPause: withTarget('pause'),
@@ -125,24 +200,19 @@ export function dashboardGoalActions(
   };
 }
 
-/**
- * The dashboard footer's text: what the keys will do, and what they will do it to.
- *
- * `targetGoalId` is `resolveFocusedGoalId`'s answer for the session the rows
- * are drawn for. `null` means nothing of that session is on screen, and the
- * footer is navigation alone: an advertised key that does nothing is worse
- * than an absent one.
- */
+/** Advertise operations on the currently displayed session only. */
 export function dashboardFooterText(
-  targetGoalId: string | null,
+  target: Pick<GoalTuiSnapshot, 'status'> | null,
   dashboardChord: string,
   pauseChord: string,
   resumeChord: string,
   clearChord: string,
-  escLabel: string,
+  dismissal: string,
 ): string {
-  const nav = `${dashboardChord} dashboard | ${escLabel} home`;
-  if (!targetGoalId) return nav;
+  const nav = `${dashboardChord} dashboard | ${dismissal}`;
+  if (!target) return nav;
+  if (TERMINAL_STATUSES.has(target.status))
+    return `${clearChord} clear | ${nav}`;
   return `${pauseChord} pause | ${resumeChord} resume | ${clearChord} clear | ${nav}`;
 }
 
@@ -150,20 +220,48 @@ export function dashboardFooterText(
  * Determines which goal the focus pointer should target for a given session.
  * Never targets a goal owned by another session.
  */
-export function resolveFocusedGoalId(
+export function resolveFocusedGoal(
   store: {
     getFocused: (id: string) => GoalTuiSnapshot | undefined;
     getAllSnapshots: () => GoalTuiSnapshot[];
   },
   sessionID: string | null,
-): string | null {
+): GoalTuiSnapshot | null {
   if (sessionID === null) return null;
-  const focused = store.getFocused(sessionID);
-  if (focused) return focused.goalId;
-  const mine = store
-    .getAllSnapshots()
-    .filter(g => !isForeignGoal(g, sessionID));
-  return mine.length > 0 ? mine[mine.length - 1].goalId : null;
+  return (
+    store.getFocused(sessionID) ??
+    store
+      .getAllSnapshots()
+      .filter(g => !isForeignGoal(g, sessionID))
+      .at(-1) ??
+    null
+  );
+}
+
+export function resolveFocusedGoalId(
+  store: Parameters<typeof resolveFocusedGoal>[0],
+  sessionID: string | null,
+): string | null {
+  return resolveFocusedGoal(store, sessionID)?.goalId ?? null;
+}
+
+/** Show the terms a user would accept, including an explicit removal. */
+export function proposalLines(
+  proposal: NonNullable<GoalTuiSnapshot['pendingProposal']>,
+): string[] {
+  const lines = [
+    `Pending proposal [${proposal.proposalId}]: ${proposal.reason}`,
+  ];
+  if (proposal.objective) lines.push(`  Objective: ${proposal.objective}`);
+  if (proposal.successCriteria !== undefined)
+    lines.push(`  Success criteria: ${proposal.successCriteria || '(remove)'}`);
+  if (proposal.constraints !== undefined)
+    lines.push(`  Constraints: ${proposal.constraints || '(remove)'}`);
+  if (Array.isArray(proposal.artifactPointers))
+    lines.push(
+      `  Artifacts: ${proposal.artifactPointers.join(', ') || '(remove)'}`,
+    );
+  return lines;
 }
 
 /**
@@ -178,23 +276,26 @@ export interface GoalCardLine {
 export function goalCardLines(
   goal: GoalTuiSnapshot,
   activeSessionID: string | null,
+  commandName: string | null = 'goal',
 ): GoalCardLine[] {
   const lines: GoalCardLine[] = [];
   lines.push({text: `Objective: ${goal.condition}`});
   // The status line index is fixed at 1 so consumers can reliably apply status-based styling.
-  lines.push({text: `  Status:     ${goal.status}`});
-  if (isForeignGoal(goal, activeSessionID)) {
-    lines.push({
-      subdued: true,
-      text: `  Session:    ${foreignSessionLabel(goal)} (another session)`,
-    });
-  }
+  lines.push({
+    text: `  Status:     ${statusTag(goal.status, goal.stopReason)}`,
+  });
+  const owner = sessionLabel(goal, activeSessionID);
+  if (owner) lines.push({subdued: true, text: owner});
   if (goal.stopReason) {
     lines.push({
       subdued: true,
-      text: `  Stop:       ${stopReasonLabel(goal.stopReason)}`,
+      text: `  Stop:       ${cardStopReason(goal, commandName, owner)}`,
     });
   }
+  const hint = terminalCardHint(goal, commandName);
+  if (hint && !owner) lines.push({subdued: true, text: hint});
+  if (!hint && goal.pendingProposal)
+    lines.push({text: `  Pending proposal: ${goal.pendingProposal.reason}`});
   lines.push({text: `  ${tokenGauge(goal.totalTokens, goal.maxTokens)}`});
   lines.push({
     text: `  Turns:      ${goal.turnCount}/${brakeCeiling(goal.maxTurns)}`,
@@ -202,11 +303,13 @@ export function goalCardLines(
   return lines;
 }
 
-/**
- * The token bar, with its denominator from brake-format.
- */
+// Both views must stay below 100% until the limit is reached.
+function usagePercent(used: number, max: number): number {
+  return max > 0 ? Math.floor((used * 100) / max) : 0;
+}
+
 function tokenGauge(used: number, max: number): string {
-  const pct = max > 0 ? Math.round((used / max) * 100) : 0;
+  const pct = usagePercent(used, max);
   const compact = (n: number): string =>
     n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
   return `Tokens: ${pct}%  ${compact(used)} / ${brakeCeilingFormatted(max, compact)}`;
@@ -219,12 +322,13 @@ function tokenGauge(used: number, max: number): string {
 export function formatGoalStatusDashboard(
   goals: GoalTuiSnapshot[],
   activeSessionID: string | null = null,
+  commandName: string | null = 'goal',
 ): DashboardSection[] {
   if (goals.length === 0) {
     return [
       {
         title: PRODUCT_DISPLAY_NAME,
-        text: 'No active goals. Use /goal <condition> to set one.',
+        text: `No active goals. ${newGoalHint(commandName)}`,
       },
     ];
   }
@@ -241,16 +345,13 @@ export function formatGoalStatusDashboard(
     lines.push(
       ...wrapText(`  Objective:  ${goal.condition}`, 96, '              '),
     );
-    lines.push(`  Status:     ${goal.status}`);
+    lines.push(`  Status:     ${statusTag(goal.status, goal.stopReason)}`);
 
-    if (isForeignGoal(goal, activeSessionID)) {
-      lines.push(
-        `  Session:    ${foreignSessionLabel(goal)} (another session)`,
-      );
-    }
+    const owner = sessionLabel(goal, activeSessionID);
+    if (owner) lines.push(owner);
 
     if (goal.stopReason) {
-      lines.push(`  Stop:       ${stopReasonLabel(goal.stopReason)}`);
+      lines.push(`  Stop:       ${cardStopReason(goal, commandName, owner)}`);
     }
     if (goal.blockedReason) {
       lines.push(`  Blocked:    ${goal.blockedReason}`);
@@ -277,6 +378,8 @@ export function formatGoalStatusDashboard(
       lines.push(`  ${warning}`);
     }
 
+    if (goal.pendingProposal && !TERMINAL_STATUSES.has(goal.status))
+      lines.push('', ...proposalLines(goal.pendingProposal));
     if (goal.lastCheckpoint) {
       lines.push('');
       lines.push(`  Checkpoint: ${goal.lastCheckpoint.summary}`);
@@ -305,9 +408,9 @@ export function formatGoalStatusDashboard(
  * Example: "  Tokens: 50%  100,000 / 200,000"
  */
 export function formatTokenGauge(used: number, max: number): string {
-  const percentage = max > 0 ? (used / max) * 100 : 0;
+  const percentage = usagePercent(used, max);
   const maxLabel = max > 0 ? formatNumber(max) : 'unlimited';
-  return `  Tokens: ${Math.round(percentage)}%  ${formatNumber(used)} / ${maxLabel}`;
+  return `  Tokens: ${percentage}%  ${formatNumber(used)} / ${maxLabel}`;
 }
 
 // History entries whose type is not "mutation" are state-machine transitions

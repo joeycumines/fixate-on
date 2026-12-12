@@ -73,7 +73,8 @@ Exercise every `/goal` subcommand and flag path interactively in live TUI sessio
 | List | `/goal list` and `/goal list all` | Lists live goals with focus and status markers along with archived settled results |
 | Focus | `/goal focus <index \| goalId-prefix>` | Moves focus without changing goal statuses; survives host restarts |
 | Pause and resume | `/goal pause [<id>]` then `/goal resume [<id>]` | Moves `active` to `paused` and back to `active`; records `lastTriagedAssistantMessageID` on resume so older replies cannot re-triage or re-pause; resets the per-run limit window |
-| Edit | `/goal edit <new objective>` | Updates the objective in place, keeps history and limits, and clears pause or block state (terminal goals cannot be edited; if a hard brake already triggered, run `/goal resume` to reset limits) |
+| Edit | `/goal edit <new objective>` | Updates a nonterminal goal in place, keeps history, turn count and token usage, and clears pause or block state |
+| Context limit | Reach `--max-tokens`, then resume and replace the goal | Resume preserves usage and can pause again. On 2.x, the next host reading includes earlier usage in the same session. |
 | Checkpoint | `/goal checkpoint <note>` | Adds a progress note shown in `/goal status`, `/goal history`, and the dashboard |
 | History | `/goal history` and `/goal history --full` | Shows lifecycle events and the latest checkpoint; `--full` includes bookkeeping entries |
 | Proposals | Agent calls `propose_goal_change`, then user runs `/goal reject` or `/goal accept` | Pending proposal shows in status and dashboard; `reject` drops it; `accept` applies the proposed fields |

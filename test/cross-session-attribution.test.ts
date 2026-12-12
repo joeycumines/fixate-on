@@ -392,6 +392,38 @@ describe("the surfaces that show a goal's status also show whose session it is",
     expect(text).not.toContain('yielding to your message');
   });
 
+  test('a terminal goal on Home shows its owner without a clear instruction', () => {
+    const ended = snap({sessionID: THEIRS, status: 'budgetLimited'});
+    const listing = goalListRow(ended, 0, null);
+    expect(listing.description).toContain(THEIRS);
+    for (const text of [
+      cardText(ended, null),
+      formatGoalStatusDashboard([ended], null)
+        .map(s => s.text)
+        .join('\n'),
+    ]) {
+      expect(text).toContain(THEIRS);
+      expect(text).not.toContain('clear ');
+    }
+  });
+
+  test('terminal cards and legacy resume instructions respect the configured command', () => {
+    const ended = snap({status: 'budgetLimited'});
+    const legacy = snap({
+      status: 'paused',
+      stopReason: USER_INTERVENTION_STOP_REASON,
+    });
+    for (const [item, advice] of [
+      [ended, 'clear ' + ended.goalId],
+      [legacy, 'resume'],
+    ] as const) {
+      const output = goalCardLines(item, MINE, 'objective')
+        .map(x => x.text)
+        .join('\n');
+      expect(output).toContain('/objective ' + advice);
+      expect(output).not.toContain('/goal ');
+    }
+  });
   test('with no session route the v2 card claims no ownership either', () => {
     const text = cardText(snap({sessionID: THEIRS}), null);
     expect(text).not.toContain('another session');

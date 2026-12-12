@@ -1,70 +1,64 @@
-// Turns a goal's state into a human-readable label.
-//
-// A `paused` goal can be halted by a brake, stalled by absent progress, or
-// paused by an explicit stop directive. Distinguishing these states prevents
-// ambiguous "paused" displays.
+import {BACKGROUND_PAUSE_STOP_REASON} from './background-deferral.ts';
 
-/**
- * Legacy stop reason: a goal persisted as paused for `user intervention` before
- * the old pause-on-message behavior was removed. Ordinary human messages no
- * longer pause a goal (the idle path holds the continuation instead), so
- * nothing writes this reason any more. It is kept readable so an
- * already-stuck goal is shown and can be resumed explicitly via `/goal resume`,
- * rather than silently re-driven.
- */
+// Persisted by earlier versions. No current event resumes this pause.
 export const USER_INTERVENTION_STOP_REASON = 'user intervention';
 
-/**
- * Stops that the plugin resolves automatically.
- *
- * A goal in one of these states resumes on its own; running `/goal resume`
- * manually would inadvertently reset the goal's turn count to zero.
- *
- * - "recovery": re-armed on the first idle after hydration
- * - "queued": ordered sequence position; started via auto-promote
- *
- * Legacy "user intervention" is deliberately absent: ordinary messages no longer
- * pause a goal, so a paused one is stale state that requires `/goal resume`.
- *
- * Located here because `status-label.ts` is a leaf module shared between the
- * server and TUI, ensuring both sides stay synchronized without duplicate lists.
- */
-export const SELF_RESOLVING_STOP_REASONS: ReadonlySet<string> = new Set([
-  'recovery',
-  'queued',
+// Explicit resume resets the turn window. These waits preserve it.
+const automaticWaits = new Map([
+  [
+    'recovery',
+    {
+      tag: 'paused: awaiting idle',
+      detail:
+        'Restart recovery continues automatically when the session becomes idle.',
+    },
+  ],
+  [
+    'queued',
+    {
+      tag: 'paused: queued',
+      detail:
+        'This goal starts automatically when earlier goals finish in order. If no earlier step remains, resume this goal manually.',
+    },
+  ],
+  [
+    BACKGROUND_PAUSE_STOP_REASON,
+    {
+      tag: 'paused: awaiting background completion',
+      detail:
+        'The goal continues automatically at idle when no blocking jobs remain. On 2.x, a new primary turn also resumes it.',
+    },
+  ],
 ]);
 
-/**
- * Whether this stopped goal will resume without user intervention.
- *
- * Only applies when `status === "paused"`; "recovery" and "queued" re-arm on
- * idle or promotion.
- */
+export const SELF_RESOLVING_STOP_REASONS: ReadonlySet<string> = new Set(
+  automaticWaits.keys(),
+);
+
 export function isSelfResolvingStop(
   status: string,
   stopReason: string | undefined,
 ): boolean {
-  if (status !== 'paused') return false;
-  return SELF_RESOLVING_STOP_REASONS.has(stopReason ?? '');
+  return status === 'paused' && automaticWaits.has(stopReason ?? '');
 }
 
-/**
- * Short status tag for list rows. The tag is simply the goal's status.
- */
-export function statusTag(status: string, _stopReason?: string): string {
-  return status;
+export function statusTag(status: string, stopReason?: string): string {
+  return status === 'paused'
+    ? (automaticWaits.get(stopReason ?? '')?.tag ?? status)
+    : status;
 }
 
-/**
- * Detailed stop reason label for detail cards explaining current state and next step.
- *
- * The legacy `user intervention` token is translated to plain words so it never
- * reaches a reader raw; it now denotes an ordinary pause that requires
- * `/goal resume`. Every other reason passes through unchanged.
- */
-export function stopReasonLabel(stopReason: string): string {
-  if (stopReason === USER_INTERVENTION_STOP_REASON) {
-    return 'paused by an earlier message; run /goal resume';
-  }
-  return stopReason;
+export function stopReasonLabel(
+  stopReason: string,
+  commandName: string | null = 'goal',
+  status = 'paused',
+): string {
+  if (status !== 'paused') return stopReason;
+  if (stopReason === 'max context tokens reached')
+    return 'max context tokens reached (use a higher limit on a new goal or start a new session)';
+  if (stopReason === USER_INTERVENTION_STOP_REASON)
+    return commandName
+      ? `paused by an earlier message; run /${commandName} resume`
+      : 'paused by an earlier message';
+  return automaticWaits.get(stopReason)?.detail ?? stopReason;
 }

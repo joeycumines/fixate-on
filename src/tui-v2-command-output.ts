@@ -6,6 +6,12 @@ import {
 } from './plugin-v2-command-output.ts';
 import {PRODUCT_DISPLAY_NAME} from './tui-components.ts';
 
+import {
+  matchesWorkspace,
+  type TuiLocation,
+  type TuiLocationContext,
+} from './tui-v2-location.ts';
+
 export interface GoalOutputTuiContext {
   client: {
     rpc?: (definition: typeof GOAL_OUTPUT_RPC) => {
@@ -15,11 +21,8 @@ export interface GoalOutputTuiContext {
       ) => Promise<unknown>;
     };
   };
-  location?: {directory: string};
-  data: {
-    session?: {
-      get(id: string): {location?: {directory?: string}} | undefined;
-    };
+  location?: {directory: string; workspaceID?: string};
+  data: TuiLocationContext['data'] & {
     on(type: string, handler: (event: unknown) => void): () => void;
   };
   ui: {
@@ -50,22 +53,37 @@ export function wireGoalCommandOutput(
   let disposed = false;
   let recovery: ReceiptRecovery | undefined;
 
-  const display = (input: unknown): GoalCommandOutput | null => {
+  const display = (
+    input: unknown,
+    location?: TuiLocation,
+  ): GoalCommandOutput | null => {
     if (disposed) return null;
     try {
       const output = parseGoalCommandOutput(input);
       if (!output || seen.has(output.id)) return null;
       const route = context.ui.router.current();
-      if (
-        output.kind === 'command' &&
-        route.type === 'session' &&
-        route.sessionID === output.sessionID
-      ) {
+      const active =
+        route.type === 'session' && route.sessionID === output.sessionID;
+      if (!active && !matchesWorkspace(context, output.sessionID, location))
+        return null;
+      if (output.kind === 'command' && active) {
         showReceipt(output.text);
       } else {
+        // A receipt may be an entire handback or diff. Keep its complete
+        // contents on the passive RPC channel and out of other sessions.
+        const lines = output.text.split(/\r?\n/, 4);
+        const message =
+          output.text.length <= 160 && lines.length <= 3
+            ? output.text
+            : (lines
+                .find(line => line.trim())
+                ?.trim()
+                .slice(0, 120) || 'Goal update') + '…';
         context.ui.toast.show({
-          title: PRODUCT_DISPLAY_NAME,
-          message: output.text,
+          title: active
+            ? PRODUCT_DISPLAY_NAME
+            : PRODUCT_DISPLAY_NAME + ' · ' + output.sessionID,
+          message,
           variant: 'info',
           sessionID: output.sessionID,
         });
@@ -135,7 +153,11 @@ export function wireGoalCommandOutput(
       context.data.on(`rpc.${GOAL_OUTPUT_RPC.id}.output`, event => {
         if (disposed) return;
         const pending = recovery;
-        const output = display((event as {data?: unknown} | null)?.data);
+        const envelope = event as {
+          location?: TuiLocation;
+          data?: unknown;
+        } | null;
+        const output = display(envelope?.data, envelope?.location);
         // Invalid, duplicate or unsuccessfully displayed events do not replace
         // a receipt. Capture before display, which may itself trigger reconnect.
         if (

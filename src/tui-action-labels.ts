@@ -21,8 +21,6 @@ const MUTATING_ROOTS = new Set([
   'sequence',
   'accept',
   'reject',
-  'handback',
-  'review-payload',
 ]);
 
 export function isMutatingGoalCommand(command: string): boolean {
@@ -44,13 +42,14 @@ export function watchdogTimeoutMessage(
   host: GoalHostKind,
   command: string,
   timeoutMs: number,
+  commandName: string | null = 'goal',
 ): string {
   const seconds = Math.round(timeoutMs / 1000);
   const shown = seconds < 1 ? '<1s' : `${seconds}s`;
   const root = command.trim().split(/\s+/)[0];
   const retry =
-    host === 'v1'
-      ? `Retry from the Goal palette or /goal ${root}.`
+    host === 'v1' && commandName
+      ? `Retry from the Goal palette or /${commandName} ${root}.`
       : 'Retry from the Goal palette.';
   return `Goal action "${root}" did not land within ${shown}. ${retry}`;
 }
@@ -60,8 +59,8 @@ export function watchdogTimeoutMessage(
  * has not loaded.
  */
 export const DEGRADED_MODE_MESSAGE =
-  `${PRODUCT_DISPLAY_NAME} is not loaded: actions from this palette cannot take effect. ` +
-  'Check the server plugin loaded, then reopen this palette.';
+  `No confirmation from ${PRODUCT_DISPLAY_NAME}. If the server plugin is not loaded, palette actions cannot take effect. ` +
+  'Check the server plugin and the goal status before retrying.';
 
 export interface DegradedModeDetector {
   readonly isDegraded: boolean;
@@ -97,6 +96,7 @@ export function createDegradedModeDetector(): DegradedModeDetector {
 
 export interface GoalWatchdogs {
   readonly armedCount: number;
+  dispose(): void;
 
   /** Arms (or re-arms) the watchdog for a session and root command pair. */
   arm(sessionID: string, command: string, timeoutMs?: number): void;
@@ -116,6 +116,7 @@ export function createGoalWatchdogs(
   host: GoalHostKind,
   notifyTimeout: (message: string) => void,
   defaultTimeoutMs = 15000,
+  commandName?: () => string | null,
 ): GoalWatchdogs {
   const active = new Map<
     string,
@@ -130,7 +131,9 @@ export function createGoalWatchdogs(
       if (existing) clearTimeout(existing.timer);
       const timer = setTimeout(() => {
         active.delete(key);
-        notifyTimeout(watchdogTimeoutMessage(host, command, timeoutMs));
+        notifyTimeout(
+          watchdogTimeoutMessage(host, command, timeoutMs, commandName?.()),
+        );
       }, timeoutMs);
       active.set(key, {timer, command, sessionID});
     },
@@ -149,6 +152,10 @@ export function createGoalWatchdogs(
         clearTimeout(w.timer);
         active.delete(key);
       }
+    },
+    dispose() {
+      for (const {timer} of active.values()) clearTimeout(timer);
+      active.clear();
     },
     get armedCount() {
       return active.size;

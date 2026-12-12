@@ -3,6 +3,7 @@
  * entry; recovery replays committed entries. Snapshots serve as checkpoints.
  */
 
+import type {Hash} from 'node:crypto';
 import type {
   ClaimCheckPath,
   ClaimCheckVerdict,
@@ -20,8 +21,13 @@ import type {
   RunBaseline,
   TransitionSource,
 } from './state-machine.ts';
+import {
+  MAX_COMMAND_ARGUMENT_LENGTH,
+  MAX_GOAL_OBJECTIVE_LENGTH,
+} from './goal-types.ts';
 import type {UsageSnapshot} from './accounting.ts';
 import {
+  contextTokens,
   normalizeUsage,
   toNonNegativeInteger,
   USAGE_TOKEN_FIELDS,
@@ -38,7 +44,6 @@ import {
 
 // Bounds: state files are untrusted input, so lengths are capped and
 // symlinks/non-regular files are rejected.
-export const MAX_GOAL_OBJECTIVE_LENGTH = 4000;
 export const MAX_GOAL_META_LENGTH = 2000;
 const MAX_GOAL_BLOCKER_LENGTH = 4000;
 const MAX_LAST_ASSISTANT_TEXT_LENGTH = 16_000;
@@ -49,6 +54,15 @@ const MAX_MESSAGE_IDS_PER_GOAL = 2000;
 export function capString(value: unknown, max: number): string {
   const s = String(value ?? '');
   return s.length > max ? s.slice(0, max) : s;
+}
+
+/** A partial request for a decision must be distinguishable from a complete one. */
+export function capBlockedReason(text: string): string {
+  if (text.length <= MAX_GOAL_BLOCKER_LENGTH) return text;
+  return (
+    text.slice(0, MAX_GOAL_BLOCKER_LENGTH - 1).replace(/[\uD800-\uDBFF]$/, '') +
+    '…'
+  );
 }
 
 /**
@@ -88,8 +102,13 @@ export async function safeFileExists(path: string): Promise<boolean> {
  */
 export async function readBoundedText(
   path: string,
+  version?: Hash,
 ): Promise<{text: string; truncated: boolean}> {
-  return portableReadBounded(path, MAX_STATE_FILE_BYTES);
+  const result = await portableReadBounded(path, MAX_STATE_FILE_BYTES);
+  // Bind the handoff check to exactly the data we decoded. A ledger can
+  // rotate during a read by a process that does not yet hold the lease.
+  version?.update(path).update('\0').update(result.text).update('\0');
+  return result;
 }
 
 /**
@@ -97,6 +116,11 @@ export async function readBoundedText(
  * (no Sets — messageIDs is an array).
  */
 export interface SerializedGoal {
+  trackingRevision?: number;
+  /** A queued replacement inherits the original step, even across a restart. */
+  sequenceStepId?: string;
+  /** Next step at terminal commit. Empty when there was none, absent on older records. */
+  successorStepId?: string;
   goalId: string;
   runId: string;
   revision: number;
@@ -137,6 +161,7 @@ export interface SerializedGoal {
   noProgressTurns: number;
   noToolCallTurns: number;
   promptFailures: number;
+  executionFailures?: number;
   recoveryTurns: number;
   attestationFaults?: number;
   attestationRetryAt?: number;
@@ -215,6 +240,10 @@ export interface WalEntry {
 export interface WalTransition {
   source: TransitionSource;
   goalId: string;
+  /** Successor of a replacement step in an ordered session. */
+  beforeGoalId?: string;
+  /** The creation and any removals it replaces form one replay unit. */
+  creation?: {head: string; size: number; ordered: boolean};
   fromStatus: GoalStatus;
   toStatus: GoalStatus;
   stopReason: string;
@@ -377,6 +406,14 @@ export function deserializeGoal(raw: unknown): GoalState {
     goalId: capString(source.goalId, MAX_GOAL_META_LENGTH),
     runId: capString(source.runId, MAX_GOAL_META_LENGTH),
     revision: toNonNegativeInteger(source.revision),
+    sequenceStepId:
+      capString(source.sequenceStepId, MAX_GOAL_META_LENGTH) || undefined,
+    successorStepId:
+      typeof source.successorStepId === 'string'
+        ? capString(source.successorStepId, MAX_GOAL_META_LENGTH)
+        : undefined,
+    trackingRevision:
+      toNonNegativeInteger(source.trackingRevision) || undefined,
     condition: capString(source.condition, MAX_GOAL_OBJECTIVE_LENGTH),
     successCriteria: capString(
       source.successCriteria,
@@ -495,6 +532,14 @@ export function deserializeGoal(raw: unknown): GoalState {
     noProgressTurns: toNonNegativeInteger(source.noProgressTurns),
     noToolCallTurns: toNonNegativeInteger(source.noToolCallTurns),
     promptFailures: toNonNegativeInteger(source.promptFailures),
+    ...(source.executionFailures
+      ? {
+          executionFailures: Math.min(
+            toNonNegativeInteger(source.executionFailures),
+            toNonNegativeInteger(source.promptFailures),
+          ),
+        }
+      : {}),
     // Completion-gate recovery state defaults for older state files.
     recoveryTurns: toNonNegativeInteger(source.recoveryTurns),
     attestationFaults: toNonNegativeInteger(source.attestationFaults),
@@ -568,15 +613,7 @@ export function deserializeGoal(raw: unknown): GoalState {
           .map(normalizeHistoryEntry)
           .filter((n): n is GoalLifecycleEvent => n !== null)
       : [],
-    lastCheckpoint: isPlainObject(source.lastCheckpoint)
-      ? {
-          summary: capString(
-            source.lastCheckpoint.summary,
-            MAX_GOAL_META_LENGTH,
-          ),
-          timestamp: toNonNegativeInteger(source.lastCheckpoint.timestamp),
-        }
-      : null,
+    lastCheckpoint: normalizeCheckpoint(source.lastCheckpoint),
     checkpoints: Array.isArray(source.checkpoints)
       ? source.checkpoints
           .slice(0, MAX_PERSISTED_ENTRIES)
@@ -636,7 +673,7 @@ export function serializeResult(
     evidence,
     blockedReason: goal.blockedReason,
     turnCount: goal.turnCount,
-    totalTokens: goal.totalTokens,
+    totalTokens: contextTokens(goal),
     tokenBudget: goal.tokenBudget,
     createdAt: goal.createdAt,
     usage: normalizeUsage(goal.usage),
@@ -648,6 +685,18 @@ export function serializeResult(
     history: [...goal.history],
     lastClaim: goal.lastClaim ?? null,
   };
+}
+
+export function removedGoalResult(goal: GoalState): GoalResult {
+  const evidence =
+    goal.lastClaim?.check.evidence?.slice(0, 20).join('\n').slice(0, 16_000) ??
+    '';
+  return serializeResult(
+    goal,
+    goal.status === 'complete' ? 'achieved' : 'cleared',
+    goal.stopReason,
+    evidence,
+  );
 }
 
 export function deserializeResult(raw: unknown): GoalResult {
@@ -678,12 +727,7 @@ export function deserializeResult(raw: unknown): GoalResult {
     startedAt: toNonNegativeInteger(source.startedAt),
     finishedAt: toNonNegativeInteger(source.finishedAt),
     lastStatus: String(source.lastStatus ?? ''),
-    lastCheckpoint: isPlainObject(source.lastCheckpoint)
-      ? {
-          summary: String(source.lastCheckpoint.summary ?? ''),
-          timestamp: toNonNegativeInteger(source.lastCheckpoint.timestamp),
-        }
-      : null,
+    lastCheckpoint: normalizeCheckpoint(source.lastCheckpoint),
     checkpoints: Array.isArray(source.checkpoints)
       ? source.checkpoints
           .map(normalizeCheckpoint)
@@ -763,6 +807,26 @@ export function parseWalEntry(raw: unknown): WalEntry {
     transition: {
       source: String(rawTransition.source ?? 'recovery') as TransitionSource,
       goalId: String(rawTransition.goalId ?? ''),
+      ...(typeof rawTransition.beforeGoalId === 'string'
+        ? {
+            beforeGoalId: capString(
+              rawTransition.beforeGoalId,
+              MAX_GOAL_META_LENGTH,
+            ),
+          }
+        : {}),
+      ...(isPlainObject(rawTransition.creation)
+        ? {
+            creation: {
+              head: capString(
+                rawTransition.creation.head,
+                MAX_GOAL_META_LENGTH,
+              ),
+              size: toNonNegativeInteger(rawTransition.creation.size),
+              ordered: rawTransition.creation.ordered === true,
+            },
+          }
+        : {}),
       fromStatus: validGoalStatus(rawTransition.fromStatus),
       toStatus: validGoalStatus(rawTransition.toStatus),
       stopReason: String(rawTransition.stopReason ?? ''),
@@ -801,7 +865,7 @@ export function normalizeHistoryEntry(raw: unknown): GoalLifecycleEvent | null {
 export function normalizeCheckpoint(raw: unknown): GoalProgressNote | null {
   if (!isPlainObject(raw)) return null;
   return {
-    summary: String((raw as Record<string, unknown>).summary ?? ''),
+    summary: capString(raw.summary, MAX_COMMAND_ARGUMENT_LENGTH),
     timestamp: toNonNegativeInteger((raw as Record<string, unknown>).timestamp),
   };
 }

@@ -18,9 +18,10 @@ import {
   SessionStateManager,
 } from '../src/session-state-manager.ts';
 import {sessionStatePaths} from '../src/session-paths.ts';
-import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, rename, rm, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
+import {deferred} from './wait-for.ts';
 import type {PersistedState} from '../src/persistence.ts';
 import type {GoalState, PendingIntent} from '../src/state-machine.ts';
 import {createGoalState, GoalStateMachine} from '../src/state-machine.ts';
@@ -242,6 +243,7 @@ test('removeGoal WAL failure clears persisted ordering with the last goal', asyn
     // fails. A ledger path occupied by a DIRECTORY fails the same open the
     // append needs, and does so on every platform.
     const ledger = sessionStatePaths(dir, 'session-1').ledgerPath;
+    await rename(ledger, ledger + '.before-removal');
     await mkdir(ledger, {recursive: true});
     await expect(
       manager.removeGoal('session-1', goal.state.goalId),
@@ -270,11 +272,19 @@ test('createGoal rolls back when its WAL append fails, including focused state',
       persistCalls += 1;
       return true;
     });
+    const writing = deferred<void>();
+    const release = deferred<void>();
+    const append = manager.writeWalEntry.bind(manager);
+    manager.writeWalEntry = async (...args) => {
+      writing.resolve();
+      await release.promise;
+      return append(...args);
+    };
     const first = manager.createGoal('session-1', 'first', {});
-    // Macrotask FLUSH (0 ms), not a timing guess: it yields to the event loop so
-    // already-scheduled macrotasks run. Deliberate — do not "convert".
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await writing.promise;
     const second = manager.createGoal('session-1', 'second', {});
+    release.resolve();
+    expect(manager.getFocusedGoalId('session-1')).toBe(second.state.goalId);
     await manager.drainWalWrites();
     expect(
       runtime.sessionGoals.get('session-1')?.map(m => m.state.goalId),
@@ -289,6 +299,81 @@ test('createGoal rolls back when its WAL append fails, including focused state',
 });
 
 describe('multi-goal execution: one idle drives EVERY unfinished goal', () => {
+  test('a host that wakes on the first prompt gives each active goal a turn', async () => {
+    const session = new MultiGoalSession([
+      ['goal-A', 'First objective alpha'],
+      ['goal-B', 'Second objective beta'],
+    ]);
+    const {api, calls} = makeApi();
+    let idle = true;
+    let turn = 0;
+    const deps = makeDeps(session, api);
+    deps.sessionApi.messages = async () => [
+      {
+        role: 'assistant',
+        id: 'answer-' + turn,
+        parts: [{type: 'text', text: 'Work on task ' + turn}],
+      },
+    ];
+    const submit = deps.sessionApi.promptAsync;
+    deps.sessionApi.promptAsync = async (...args) => {
+      idle = false;
+      return submit(...args);
+    };
+    const hooks = createHooks(deps);
+    for (; turn < 2; turn++) {
+      idle = true;
+      await hooks.event!(
+        {type: 'session.idle', sessionID: session.sessionID},
+        () => idle,
+      );
+    }
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.text).toContain('First objective alpha');
+    expect(calls[1]!.text).toContain('Second objective beta');
+    expect(session.machines.map(m => m.state.turnCount)).toEqual([2, 2]);
+  });
+
+  test('a newer idle overtaking a read is retained once while duplicate reports collapse', async () => {
+    const session = new MultiGoalSession([
+      ['goal-A', 'Pick up after the reply'],
+    ]);
+    const {api, calls} = makeApi();
+    const deps = makeDeps(session, api);
+    const reading = deferred<void>();
+    const release = deferred<void>();
+    let reads = 0;
+    deps.sessionApi.messages = async () => {
+      const old = ++reads === 1;
+      if (old) {
+        reading.resolve();
+        await release.promise;
+      }
+      return [
+        {
+          role: 'assistant',
+          id: old ? 'old-answer' : 'new-answer',
+          parts: [{type: 'text', text: 'Here is progress.'}],
+        },
+      ];
+    };
+    const hooks = createHooks(deps);
+    let activity = 1;
+    const event = {type: 'session.idle', sessionID: session.sessionID};
+    const first = hooks.event!(event, () => activity === 1);
+    await reading.promise;
+    activity++;
+    await hooks.event!(event, () => activity === 2);
+    await hooks.event!(event, () => activity === 2);
+    release.resolve();
+    await first;
+    expect(calls).toHaveLength(1);
+    expect(reads).toBe(2);
+    expect(session.machines[0]!.state.lastAssistantMessageID).toBe(
+      'new-answer',
+    );
+  });
+
   test('two active goals -> two continuation prompts, each with its own objective', async () => {
     const session = new MultiGoalSession([
       ['goal-A', 'First objective alpha'],
@@ -353,7 +438,7 @@ describe('multi-goal execution: one idle drives EVERY unfinished goal', () => {
     runtime.focusedGoalId.set('session-1', focused.state.goalId);
 
     // While the focused goal is still runnable, nothing promotes.
-    expect(await manager.autoPromote('session-1')).toBeNull();
+    expect(await manager.autoPromote('session-1', focused)).toBeNull();
     expect(queued.state.status).toBe('paused');
 
     // The focused goal settles terminally: the QUEUED candidate promotes.
@@ -363,7 +448,7 @@ describe('multi-goal execution: one idle drives EVERY unfinished goal', () => {
       },
       {source: 'update_goal', detail: 'settled'},
     );
-    const promoted = await manager.autoPromote('session-1');
+    const promoted = await manager.autoPromote('session-1', focused);
     expect(promoted?.state.goalId).toBe(queued.state.goalId);
     expect(queued.state.status).toBe('active');
     expect(queued.state.stopReason).toBe('');
@@ -380,7 +465,7 @@ describe('multi-goal execution: one idle drives EVERY unfinished goal', () => {
       },
       {source: 'update_goal', detail: 'settled'},
     );
-    expect(await manager.autoPromote('session-1')).toBeNull();
+    expect(await manager.autoPromote('session-1', queued)).toBeNull();
     expect(userPaused.state.status).toBe('paused');
     expect(userPaused.state.stopReason).toBe('explicit pause');
   });
@@ -406,6 +491,68 @@ describe('multi-goal execution: one idle drives EVERY unfinished goal', () => {
     expect(calls.length).toBe(1);
     expect(calls[0]!.text).toContain('Active sequence head');
     expect(b.state.status).toBe('paused');
+  });
+
+  test('promotion cannot overtake an earlier pause of its queued candidate', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'promotion-pause-order-'));
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const queuedMutation = deferred<void>();
+    try {
+      const {runtime, manager} = await makeManagerForTest(
+        directory,
+        async () => true,
+      );
+      manager.addOrderedSession('session-1');
+      const focused = manager.createGoal('session-1', 'completed head', {})!;
+      const queued = manager.createGoal('session-1', 'queued successor', {})!;
+      await focused.transition('complete', {
+        source: 'idle-handler',
+        detail: 'Head completed',
+      });
+      await queued.mutate(
+        goal => {
+          goal.status = 'paused';
+          goal.stopReason = 'queued';
+        },
+        {source: 'slash-command', detail: 'Queue successor'},
+      );
+      runtime.focusedGoalId.set('session-1', focused.state.goalId);
+      const persist = manager.persistFn;
+      manager.persistFn = async id => {
+        entered.resolve();
+        await release.promise;
+        return persist(id);
+      };
+      const holding = queued.mutate(() => {}, {
+        source: 'chat-message',
+        detail: 'Hold the candidate',
+      });
+      await entered.promise;
+      const mutate = queued.mutate.bind(queued);
+      queued.mutate = (...args) => {
+        const result = mutate(...args);
+        queuedMutation.resolve();
+        return result;
+      };
+      const stopped = queued.pause({
+        source: 'slash-command',
+        stopReason: 'explicit pause',
+        detail: 'User paused the queued goal',
+        restate: {stopReasons: new Set(['queued'])},
+      });
+      const promoting = manager.autoPromote('session-1', focused);
+      await queuedMutation.promise;
+      release.resolve();
+      await Promise.all([holding, stopped]);
+      expect(await promoting).toBeNull();
+      expect(queued.state.status).toBe('paused');
+      expect(queued.state.stopReason).toBe('explicit pause');
+      expect(runtime.focusedGoalId.get('session-1')).toBe(focused.state.goalId);
+    } finally {
+      release.resolve();
+      await rm(directory, {recursive: true, force: true});
+    }
   });
 });
 
@@ -1041,4 +1188,39 @@ describe('goal-scoped clear', () => {
     expect(session.machines.length).toBe(1);
     expect(text.length).toBeGreaterThan(0);
   });
+});
+
+test('a focus request behind a terminal commit keeps the previous selection', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'focus-terminal-'));
+  const {manager} = await makeManagerForTest(directory, async () => true);
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  try {
+    const prev = manager.createGoal('session-1', 'Finish this step', {});
+    const current = manager.createGoal('session-1', 'Keep this selection', {});
+    await manager.drainWalWrites();
+    const hold = prev.mutate(() => {}, {
+      source: 'idle-handler',
+      detail: 'bookkeeping',
+      skipRevision: true,
+    });
+    const saved = manager.chainWalWrite.bind(manager);
+    manager.chainWalWrite = async (...args) => {
+      entered.resolve();
+      await release.promise;
+      await saved(...args);
+    };
+    await entered.promise;
+    const ending = prev.transition('budgetLimited', {source: 'idle-handler'});
+    const selecting = manager.focusGoal('session-1', prev.state.goalId);
+    release.resolve();
+    const [, settled, focus] = await Promise.all([hold, ending, selecting]);
+    expect(settled.ok).toBe(true);
+    expect(focus).toEqual({ok: false, reason: 'terminal'});
+    expect(manager.getMachine('session-1')).toBe(current);
+  } finally {
+    release.resolve();
+    await manager.drainWalWrites();
+    await rm(directory, {recursive: true, force: true});
+  }
 });

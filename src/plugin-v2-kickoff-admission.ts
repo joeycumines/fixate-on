@@ -57,6 +57,7 @@ export type GuardedV2KickoffDispatch = (
   sessionID: string,
   dispatch: V2KickoffDispatch,
   assertActive: () => void,
+  assertIdle?: () => void,
 ) => Promise<void>;
 
 export async function registerV2KickoffAdmission(args: {
@@ -477,6 +478,7 @@ export async function registerV2KickoffAdmission(args: {
     sessionID,
     original,
     assertActive,
+    assertIdle,
   ) => {
     if (unavailable) throw unsupported();
     const invoke = async (
@@ -541,6 +543,9 @@ export async function registerV2KickoffAdmission(args: {
             'NOT SAVED — kickoff input guard could not be saved; no prompt was sent.',
           );
         assertActive();
+        // The host can start work synchronously on this input. Keep checking
+        // command ownership after sending, but only require idle before it.
+        assertIdle?.();
         hostInvoked = true;
         const result = await session[method]({
           ...payload,
@@ -607,7 +612,10 @@ export async function registerV2KickoffAdmission(args: {
       dispatch: original,
       selectAgent: args.selectAgent,
       recordKickoffText: args.recordKickoffText,
-      assertActive,
+      assertActive: () => {
+        assertActive();
+        assertIdle?.();
+      },
     });
   };
   return {

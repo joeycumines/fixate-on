@@ -1,5 +1,9 @@
 import type {GoalState, PendingIntent} from './state-machine.ts';
-import {chargedTokens} from './accounting.ts';
+import {
+  chargedTokens,
+  contextLimitReached,
+  contextTokens,
+} from './accounting.ts';
 
 export type ContinuationDecision =
   | {type: 'continue'; budgetWrapup: boolean; budgetLimit: boolean}
@@ -89,8 +93,7 @@ export function budgetWrapupNeeded(
 ): boolean {
   if (goal.budgetWrapupSent) return false;
   if (goal.maxTokens <= 0) return false;
-  const cumulativeTokens = goal.totalTokens + goal.compactionBaselineTokens;
-  return cumulativeTokens >= Math.floor(goal.maxTokens * wrapupRatio);
+  return contextTokens(goal) >= Math.floor(goal.maxTokens * wrapupRatio);
 }
 
 export function turnLimitReached(goal: GoalState): boolean {
@@ -119,10 +122,7 @@ export function durationLimitReached(goal: GoalState): boolean {
 export function stopReason(goal: GoalState): string | null {
   if (turnLimitReached(goal)) return 'max turns reached';
   if (durationLimitReached(goal)) return 'max stall reached';
-  if (goal.maxTokens > 0) {
-    const cumulativeTokens = goal.totalTokens + goal.compactionBaselineTokens;
-    if (cumulativeTokens >= goal.maxTokens) return 'max context tokens reached';
-  }
+  if (contextLimitReached(goal)) return 'max context tokens reached';
   return null;
 }
 
@@ -218,7 +218,9 @@ export function decideContinuation(
   if (isLowProgressTurn(ctx, progressThreshold)) {
     const progressPauseThreshold =
       goal.noProgressTurnsBeforePause ?? opts.noProgressTurnsBeforePause;
-    if (goal.noProgressTurns >= progressPauseThreshold) {
+    // Zero requests a pause on the first counted stall. A repeated
+    // observation with no eligible turn cannot spend the brake.
+    if (goal.noProgressTurns >= Math.max(1, progressPauseThreshold)) {
       return {
         type: 'pause',
         reason: `Goal auto-continue paused after ${goal.noProgressTurns} low-progress turn(s).`,

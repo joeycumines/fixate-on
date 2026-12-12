@@ -85,6 +85,38 @@ describe('claim outcomes become plain sentences', () => {
 });
 
 describe('tiered /goal status', () => {
+  test('an active retry cannot read as done, and a resumed goal cannot read as still blocked', async () => {
+    const goal = createGoalState('report', 'Recheck the decision');
+    goal.lastClaim = makeClaim({
+      outcome: {status: 'unverifiable-claim', detail: 'No reply', timestamp: 0},
+    });
+    for (const report of [formatStatusHeadline(goal), formatStatus(goal)]) {
+      expect(report).not.toContain('Done');
+      expect(report).toContain('no attestation could be obtained');
+    }
+    goal.lastClaim = makeClaim({
+      outcome: {
+        status: 'blocked-acknowledged',
+        detail: 'Choose a policy',
+        timestamp: 0,
+      },
+    });
+    const machine = new GoalStateMachine(goal);
+    await machine.transition('blocked', {source: 'update_goal'});
+    expect(formatStatusHeadline(machine.snapshot())).toContain(
+      'waiting for you',
+    );
+    await machine.transition('active', {source: 'slash-command'});
+    for (const report of [
+      formatStatusHeadline(machine.snapshot()),
+      formatStatus(machine.snapshot()),
+    ]) {
+      expect(report).not.toContain('Paused as blocked');
+      expect(report).not.toContain('waiting for you');
+    }
+    expect(formatStatus(machine.snapshot())).toContain('Choose a policy');
+  });
+
   test('headline is <=6 lines with state, brakes, and next duty', async () => {
     const machine = new GoalStateMachine(
       createGoalState('s-tier', 'Build the widget', {

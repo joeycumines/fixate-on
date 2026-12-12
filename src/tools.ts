@@ -5,12 +5,18 @@
  * model claims durable and checked before terminal states are applied.
  */
 
+import {GoalCreation} from './goal-creation.ts';
 import type {
   FocusResult,
   GoalProposal,
   PendingIntent,
 } from './state-machine.ts';
-import {MAX_LIVE_GOALS, TERMINAL_STATUSES} from './state-machine.ts';
+import {
+  exceedsGoalTermLimit,
+  MAX_LIVE_GOALS,
+  MAX_GOAL_OBJECTIVE_LENGTH,
+  TERMINAL_STATUSES,
+} from './goal-types.ts';
 import {
   hasPendingCompletion,
   noGoalResponse,
@@ -21,8 +27,6 @@ import {
   toThreadGoal,
   toThreadGoalFromResult,
 } from './tools-serialize.ts';
-
-const MAX_OBJECTIVE_LENGTH = 4000;
 
 export async function handleGetGoal(
   session: ToolSessionContext,
@@ -60,10 +64,10 @@ export async function handleCreateGoal(
       error: 'objective is required and must be a non-empty string',
     });
   }
-  if (objective.length > MAX_OBJECTIVE_LENGTH) {
+  if (objective.length > MAX_GOAL_OBJECTIVE_LENGTH) {
     return serializeToolResponse({
       ...noGoalResponse(),
-      error: `objective must be at most ${MAX_OBJECTIVE_LENGTH} characters`,
+      error: `objective must be at most ${MAX_GOAL_OBJECTIVE_LENGTH} characters`,
     });
   }
 
@@ -87,6 +91,25 @@ export async function handleCreateGoal(
     ? rawPointers.map(p => String(p).trim()).filter(Boolean)
     : undefined;
 
+  if (exceedsGoalTermLimit({artifactPointers}))
+    return serializeToolResponse({
+      ...noGoalResponse(),
+      error: `Each artifact pointer must be at most ${MAX_GOAL_OBJECTIVE_LENGTH} characters.`,
+    });
+
+  if (session.prepareGoalUsage) {
+    try {
+      await session.prepareGoalUsage(!!tokenBudget);
+    } catch (error) {
+      return serializeToolResponse({
+        ...noGoalResponse(),
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Could not read session usage.',
+      });
+    }
+  }
   // Terminal goals (such as complete or budgetLimited) do not block creation of a new goal.
   const activeGoals = session.listActiveGoals();
   const unfinishedGoals = activeGoals.filter(
@@ -111,11 +134,21 @@ export async function handleCreateGoal(
     });
   }
 
+  const creation = new GoalCreation();
   const machine = session.createGoal(objective, {
+    creation,
     tokenBudget,
     artifactPointers,
   });
   const goal = machine.snapshot();
+  try {
+    await creation.committed();
+  } catch {
+    return serializeToolResponse({
+      ...noGoalResponse(),
+      error: 'Goal creation failed. Check the session storage before retrying.',
+    });
+  }
   const persisted = await session.persist();
   if (!persisted) {
     try {
@@ -254,6 +287,23 @@ export async function handleProposeGoalChange(
     });
   }
 
+  if (
+    exceedsGoalTermLimit({
+      objective,
+      successCriteria,
+      constraints,
+      artifactPointers,
+      reason,
+    })
+  )
+    return serializeToolResponse({
+      goal: toThreadGoal(goal, session.sessionID),
+      remainingTokens: remainingTokens(goal),
+      completionBudgetReport: null,
+      pendingCompletion: false,
+      error: `Each proposed term, artifact pointer and reason must be at most ${MAX_GOAL_OBJECTIVE_LENGTH} characters.`,
+    });
+
   const proposal: GoalProposal = {
     proposalId: crypto.randomUUID().slice(0, 8),
     proposedAt: Date.now(),
@@ -270,7 +320,13 @@ export async function handleProposeGoalChange(
       g.lastStatus = `Proposal pending [${proposal.proposalId}]: ${proposal.reason}`;
     },
     {
+      publishAfterAppend: true,
       source: 'propose_goal_change',
+      guard: current =>
+        !TERMINAL_STATUSES.has(current.status) &&
+        current.runId === goal.runId &&
+        current.revision === goal.revision &&
+        session.getMachine() === machine,
       detail: `Proposed term changes [${proposal.proposalId}]: ${proposal.reason}`,
     },
   );
@@ -293,8 +349,7 @@ export async function handleProposeGoalChange(
     completionBudgetReport: null,
     pendingCompletion: false,
     pendingProposal: proposal,
-    // Inform the caller if durability failed (e.g. state file locked or over read ceiling),
-    // since an unpersisted proposal exists only in memory and cannot be reviewed after restart.
+    // The ledger entry can survive a failed snapshot.
     error: proposalPersisted
       ? undefined
       : session.isOwnedElsewhere?.()
@@ -302,7 +357,7 @@ export async function handleProposeGoalChange(
         : 'the proposal was recorded in memory but could not be persisted; the host log names the cause (the state file may be over the read ceiling or unreadable), so it may not survive a restart.',
     message: proposalPersisted
       ? `Proposal [${proposal.proposalId}] recorded and queued for human review. Run continues under existing terms until human receipt via /goal accept.`
-      : `Proposal [${proposal.proposalId}] was NOT persisted — ${session.isOwnedElsewhere?.() ? "another process owns this session's file" : "this host could not write this session's file (see the host log for the cause)"}, so this proposal will not survive a restart and there is nothing for /goal accept to review.`,
+      : `Proposal [${proposal.proposalId}] is pending in memory. The snapshot failed. Check the pending proposal before retrying, as the ledger may restore it on restart.`,
   });
 }
 
@@ -455,6 +510,19 @@ export async function handleUpdateGoal(
     });
   }
 
+  // Focus can move ahead of execution. A queued step cannot settle a
+  // claim, and a pending claim would prevent focusing the running step.
+  if (goal.status === 'paused' && goal.stopReason === 'queued') {
+    return serializeToolResponse({
+      goal: toThreadGoal(goal, session.sessionID),
+      remainingTokens: remainingTokens(goal),
+      completionBudgetReport: null,
+      pendingCompletion: false,
+      error:
+        'The focused goal is queued. Use list_goals and focus_goal to select the running goal before calling update_goal.',
+    });
+  }
+
   if (status === 'complete') {
     if (
       goal.status !== 'active' &&
@@ -522,6 +590,9 @@ export async function handleUpdateGoal(
       remainingTokens: remainingTokens(goal),
       completionBudgetReport: null,
       pendingCompletion: true,
+      message: intentPersisted
+        ? 'Request received. The claim is checked after this turn ends. Finish your reply without polling or resubmitting. For local checks, include the exact short command and result in your final reply so the verifier can match the run. Never quote sensitive input.'
+        : undefined,
       error: intentPersisted
         ? undefined
         : session.isOwnedElsewhere?.()
@@ -587,21 +658,43 @@ export async function handleUpdateGoal(
   const priorText = goal.lastBlockedAttemptText ?? '';
   const sameBlocker =
     goal.blockedTurns > 0 && isSameBlocker(priorText, blockerText);
-  const streak = sameBlocker ? goal.blockedTurns + 1 : 1;
-  const nextBlockedTurns = streak;
-  if (nextBlockedTurns < goal.maxBlockedTurns) {
-    await machine.mutate(
-      g => {
-        g.blockedTurns = nextBlockedTurns;
-        g.blockedAssertedThisTurn = true;
-        g.lastBlockedAttemptText = blockerText;
-      },
-      {
-        source: 'update_goal',
-        detail: `blocked attempt ${nextBlockedTurns}/${goal.maxBlockedTurns}; continuing`,
-        skipPersist: true,
-      },
-    );
+  const nextBlockedTurns = sameBlocker ? goal.blockedTurns + 1 : 1;
+  const reached = nextBlockedTurns >= goal.maxBlockedTurns;
+  const changed = await machine.mutate(
+    g => {
+      g.blockedTurns = reached ? 0 : nextBlockedTurns;
+      g.lastBlockedAttemptText = reached ? '' : blockerText;
+      if (!reached) g.blockedAssertedThisTurn = true;
+    },
+    {
+      source: 'update_goal',
+      detail: reached
+        ? 'blocked threshold met; accepting blocked intent'
+        : `blocked attempt ${nextBlockedTurns}/${goal.maxBlockedTurns}; continuing`,
+      skipPersist: true,
+      guard: g =>
+        g.revision === goal.revision &&
+        g.runId === goal.runId &&
+        session.getMachine() === machine &&
+        !hasPendingCompletion(session, g),
+    },
+  );
+  const blockedGoal = machine.snapshot();
+  if (
+    !changed.ok ||
+    blockedGoal.revision !== changed.revision ||
+    session.getMachine() !== machine ||
+    hasPendingCompletion(session, blockedGoal)
+  ) {
+    return serializeToolResponse({
+      goal: toThreadGoal(blockedGoal, session.sessionID),
+      remainingTokens: remainingTokens(blockedGoal),
+      completionBudgetReport: null,
+      pendingCompletion: hasPendingCompletion(session, blockedGoal),
+      error: 'Goal changed before the blocker could be recorded.',
+    });
+  }
+  if (!reached) {
     return serializeToolResponse({
       goal: toThreadGoal(machine.snapshot(), session.sessionID),
       remainingTokens: remainingTokens(goal),
@@ -614,19 +707,6 @@ export async function handleUpdateGoal(
         're-state the blocker and call update_goal(blocked) again on your next turn.',
     });
   }
-  // Threshold reached: reset streak and queue blocked transition intent.
-  await machine.mutate(
-    g => {
-      g.blockedTurns = 0;
-      g.lastBlockedAttemptText = '';
-    },
-    {
-      source: 'update_goal',
-      detail: 'blocked threshold met; accepting blocked intent',
-      skipPersist: true,
-    },
-  );
-  const blockedGoal = machine.snapshot();
   const blockIntent: PendingIntent = {
     goalId: blockedGoal.goalId,
     runId: blockedGoal.runId,
@@ -790,6 +870,9 @@ export interface ToolDefinition {
  */
 export async function createGoalToolDefinitions(
   getSessionContext: (sessionID: string) => ToolSessionContext | undefined,
+  prepareMutation?: (
+    sessionID: string,
+  ) => Promise<string | undefined> | undefined,
 ): Promise<Record<string, ToolDefinition> | null> {
   const z = await loadZod();
   if (!z) return null;
@@ -844,7 +927,7 @@ export async function createGoalToolDefinitions(
 
   const updateGoalTool: ToolDefinition = {
     description:
-      'Update the existing goal.\n' +
+      'Update the focused goal. If a different goal is focused, use list_goals and focus_goal to select the goal you worked on first.\n' +
       'Use this tool only to mark the goal achieved or genuinely blocked.\n' +
       'Set status to `complete` only when the objective has actually been achieved and no required work remains.\n' +
       'Set status to `blocked` only when the same blocking condition has repeated for at least three consecutive goal turns, ' +
@@ -955,13 +1038,24 @@ export async function createGoalToolDefinitions(
     },
   };
 
+  const writing = (tool: ToolDefinition): ToolDefinition => ({
+    ...tool,
+    async execute(args, ctx) {
+      const sessionID = ctx?.sessionID?.trim();
+      const acquiring = sessionID && prepareMutation?.(sessionID);
+      const error = acquiring && (await acquiring);
+      if (error) return serializeToolResponse({...noGoalResponse(), error});
+      return tool.execute(args, ctx);
+    },
+  });
+
   return {
     get_goal: getGoalTool,
-    create_goal: createGoalTool,
-    update_goal: updateGoalTool,
-    propose_goal_change: proposeGoalChangeTool,
+    create_goal: writing(createGoalTool),
+    update_goal: writing(updateGoalTool),
+    propose_goal_change: writing(proposeGoalChangeTool),
     list_goals: listGoalsTool,
-    focus_goal: focusGoalTool,
+    focus_goal: writing(focusGoalTool),
   };
 }
 

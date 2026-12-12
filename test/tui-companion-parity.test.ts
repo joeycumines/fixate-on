@@ -39,12 +39,19 @@ describe('outcome-neutral labels (single source)', () => {
       'focus g1',
       'add obj',
       'sequence a;b',
-      'handback',
-      'review-payload',
     ]) {
       expect(isMutatingGoalCommand(cmd)).toBe(true);
     }
-    for (const cmd of ['list', 'history', 'status', 'dashboard', '']) {
+    for (const cmd of [
+      'list',
+      'history',
+      'status',
+      'dashboard',
+      'handback',
+      'review',
+      'review-payload',
+      '',
+    ]) {
       expect(isMutatingGoalCommand(cmd)).toBe(false);
     }
   });

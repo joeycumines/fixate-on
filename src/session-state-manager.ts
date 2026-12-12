@@ -13,6 +13,12 @@ import type {
   GoalState,
   TransitionSource,
 } from './state-machine.ts';
+import {
+  awaitsPromotion,
+  carriesRecoveryIntent,
+  savedIntentRevision,
+} from './goal-types.ts';
+import {recoverBackgroundNotice} from './background-pause.ts';
 import {GoalStateMachine} from './state-machine.ts';
 import {
   type GoalResult,
@@ -27,6 +33,8 @@ import {
   appendWalEntry,
   createAbortedEntry,
   createCommittedEntry,
+  peekWalSeq,
+  readWalEntries,
   rotateLedgerIfNeeded,
 } from './persistence-wal.ts';
 import type {GoalBroadcaster} from './tui-state.ts';
@@ -40,7 +48,10 @@ import {
   removeGoalOwned,
   replaceGoalsOwned,
 } from './session-lifecycle.ts';
-import type {SessionLifecycleHost} from './session-lifecycle-types.ts';
+import type {
+  LedgerTransition,
+  SessionLifecycleHost,
+} from './session-lifecycle-types.ts';
 import type {
   DefaultGoalOptions,
   RuntimeState,
@@ -146,7 +157,8 @@ export class SessionStateManager implements SessionLifecycleHost {
     logError: (message: string, error?: unknown) => Promise<void>,
   ) {
     this.runtime = runtime;
-    this.persistFn = persistFn;
+    this.persistFn = (id, confirmation) =>
+      this.checkpoint(persistFn, id, confirmation);
     this.stateRoot = stateRoot;
     this.persistEnabled = stateRoot.length > 0;
     this.prepareSession = prepareSession;
@@ -197,19 +209,49 @@ export class SessionStateManager implements SessionLifecycleHost {
   createOnCommit(): (
     snapshot: Readonly<GoalState>,
     transition: CommitTransition,
+    publish?: () => void,
   ) => Promise<void> {
-    const baseCommit = async (
-      snapshot: Readonly<GoalState>,
-      transition: CommitTransition,
-    ) => {
-      await this.chainWalWrite(snapshot, transition);
-      await this.persistFn(snapshot.sessionID);
-    };
-    if (!this.broadcaster) return baseCommit;
     const broadcaster = this.broadcaster;
-    return async (snapshot, transition) => {
-      await baseCommit(snapshot, transition);
-      await broadcaster.onCommit(snapshot, transition);
+    return async (snapshot, transition, publish) => {
+      const apply = () => {
+        publish?.();
+        const key = `${snapshot.sessionID}:${snapshot.goalId}`;
+        const intent = this.runtime.pendingIntents.get(key);
+        if (!intent || intent.revision >= snapshot.revision) return;
+        if (
+          intent.revision === snapshot.revision - 1 &&
+          intent.runId === snapshot.runId &&
+          carriesRecoveryIntent(
+            transition.source,
+            transition.previousStopReason,
+            snapshot,
+          )
+        ) {
+          this.runtime.pendingIntents.set(key, {
+            ...intent,
+            revision: snapshot.revision,
+          });
+        } else this.runtime.pendingIntents.delete(key);
+      };
+      // Publish the claim alongside the state, including immediate stops.
+      if (!publish) apply();
+      // Keep the local recovery pause and matching intent while a foreign
+      // lease prevents this host from publishing or driving the session.
+      if (
+        transition.source === 'recovery' &&
+        this.runtime.canDriveSession?.(snapshot.sessionID) === false
+      )
+        return;
+      await this.chainWalWrite(
+        snapshot,
+        transition,
+        publish ? apply : undefined,
+      );
+      await this.persistFn(snapshot.sessionID);
+      if (
+        !this.invalidatedBySession.get(snapshot.sessionID)?.has(snapshot.goalId)
+      )
+        await broadcaster?.onCommit(snapshot, transition);
     };
   }
 
@@ -273,7 +315,8 @@ export class SessionStateManager implements SessionLifecycleHost {
   }
 
   /**
-   * Returns all active state machines for a session, ordered from oldest to newest.
+   * Returns the session's machines in creation order, with replacements in
+   * ordered sessions retaining the replaced step's position.
    * Multi-goal workflows execute across all live machines; focus is a UX/dashboard
    * emphasis rather than an execution gate.
    */
@@ -364,6 +407,15 @@ export class SessionStateManager implements SessionLifecycleHost {
     });
   }
 
+  /** A bare clear already removed its single target. Finish housekeeping
+   * only if no subsequent creation has taken ownership of the session. */
+  async clearEmptySession(sessionID: string): Promise<void> {
+    return this.withSessionLifecycle(sessionID, async () => {
+      if (this.runtime.sessionGoals.get(sessionID)?.length) return;
+      await this.clearSessionOwned(sessionID);
+    });
+  }
+
   /** Best-effort synchronous session clear for non-async hook callers. */
   clearSessionQueued(sessionID: string): void {
     void this.clearSession(sessionID).catch(error => {
@@ -390,10 +442,86 @@ export class SessionStateManager implements SessionLifecycleHost {
     this.runtime.sessionOrdered = new Set(sessions);
   }
 
-  async autoPromote(sessionID: string): Promise<GoalStateMachine | null> {
+  async autoPromote(
+    sessionID: string,
+    predecessor: GoalStateMachine,
+  ): Promise<GoalStateMachine | null> {
     return this.withSessionLifecycle(sessionID, () =>
-      this.autoPromoteOwned(sessionID),
+      autoPromoteOwned(this, sessionID, predecessor),
     );
+  }
+
+  /** Settle and park a single session so a failed write can be fenced locally. */
+  async recoverSession(sessionID: string): Promise<void> {
+    if (this.runtime.canDriveSession?.(sessionID) !== false)
+      await this.recoverSettlements(sessionID);
+
+    // Read the post-settlement machines. Promotion can have published an
+    // active successor in place of a queued snapshot from initial hydration.
+    for (const machine of this.listMachines(sessionID)) {
+      if (this.runtime.canDriveSession?.(sessionID) !== false)
+        await recoverBackgroundNotice(machine);
+      const goal = machine.state;
+      if (
+        goal.status === 'active' ||
+        (goal.status === 'paused' && goal.stopReason === 'recovery')
+      )
+        this.runtime.recoveryPendingSessions.add(sessionID);
+      // An existing recovery pause keeps its pending intent's revision.
+      if (
+        goal.status !== 'active' &&
+        !goal.finalizing &&
+        !goal.continuationClaim
+      )
+        continue;
+      await machine.mutate(
+        g => {
+          if (g.status === 'active') {
+            g.status = 'paused';
+            g.pausedAt = Date.now();
+            g.stopReason = 'recovery';
+            g.lastStatus = 'Recovered after restart (paused).';
+          }
+          g.finalizing = false;
+          g.continuationClaim = null;
+        },
+        {source: 'recovery', detail: 'Loaded from persisted state'},
+      );
+    }
+  }
+
+  async recoverSettlements(sessionID: string): Promise<void> {
+    const goals = this.listMachines(sessionID);
+    const complete = goals.filter(m => m.state.status === 'complete');
+    const first = goals.findIndex(m => !m.isTerminal());
+    const previous = goals[first - 1];
+    const promote =
+      this.isOrdered(sessionID) &&
+      awaitsPromotion(previous?.state, goals[first]?.state);
+    if (promote || complete.length) {
+      // A committed WAL record can precede the snapshot. Apply the same
+      // checkpoint requirement as uninterrupted settlement.
+      if (!(await this.persist(sessionID)))
+        throw new Error('Failed to checkpoint settlement during recovery');
+      if (promote) await this.autoPromote(sessionID, previous);
+      for (const machine of complete) {
+        const id = machine.state.goalId;
+        await this.removeGoal(sessionID, id, 'recovery');
+        await this.completeSettlement(id);
+      }
+    }
+    for (const receipt of this.getUnconvergedSettlements()) {
+      if (
+        receipt.sessionID === sessionID &&
+        this.runtime.sessionArchive
+          .get(sessionID)
+          ?.some(
+            result =>
+              result.goalId === receipt.goalId && result.state === 'achieved',
+          )
+      )
+        await this.completeSettlement(receipt.goalId);
+    }
   }
 
   /**
@@ -430,34 +558,25 @@ export class SessionStateManager implements SessionLifecycleHost {
    * Scoping by session ID prevents state cross-contamination between session files.
    */
   getPersistedState(sessionID: string): PersistedState {
+    const machines = this.runtime.sessionGoals.get(sessionID) ?? [];
+    const focused = this.runtime.focusedGoalId.get(sessionID);
+    const ordered = this.runtime.sessionOrdered.has(sessionID);
     const liveGoals: typeof this.persistedState.goals = [];
-    for (const machine of this.runtime.sessionGoals.get(sessionID) ?? []) {
+    for (const machine of machines) {
       // Defer checkpointing until create WAL commit succeeds to prevent crash resurrection of snapshot-only goals.
       if (this.pendingCreateIds.has(machine.state.goalId)) continue;
       liveGoals.push(serializeGoal(machine.snapshot()));
     }
     this.persistedState.goals = liveGoals;
 
-    // Project focus pointers only if they reference an active, non-removed goal.
-    this.persistedState.focusedGoalIds = [
-      ...this.runtime.focusedGoalId.entries(),
-    ]
-      .filter(
-        ([pointerSessionID, goalId]) =>
-          pointerSessionID === sessionID &&
-          (this.runtime.sessionGoals.get(pointerSessionID) ?? []).some(
-            m => m.state.goalId === goalId,
-          ),
-      )
-      .map(([, goalId]) => ({sessionID, goalId}));
+    this.persistedState.focusedGoalIds =
+      focused && liveGoals.some(g => g.goalId === focused)
+        ? [{sessionID, goalId: focused}]
+        : [];
     this.persistedState.invalidatedGoalIds = [
       ...(this.invalidatedBySession.get(sessionID) ?? []),
     ];
-    this.persistedState.sessionOrdered = this.runtime.sessionOrdered.has(
-      sessionID,
-    )
-      ? [sessionID]
-      : [];
+    this.persistedState.sessionOrdered = ordered ? [sessionID] : [];
     this.persistedState.settlementReceipts = this.settlementReceipts
       .filter(receipt => receipt.sessionID === sessionID)
       .slice(-256);
@@ -479,7 +598,7 @@ export class SessionStateManager implements SessionLifecycleHost {
         machine: import('./state-machine.ts').GoalStateMachine;
       }
     >();
-    for (const machine of this.runtime.sessionGoals.get(sessionID) ?? []) {
+    for (const machine of machines) {
       liveById.set(machine.state.goalId, {sessionID, machine});
     }
     const persistedIntents: SerializedPendingIntent[] = [];
@@ -500,7 +619,15 @@ export class SessionStateManager implements SessionLifecycleHost {
       if (!keySessionID || keyGoalId !== intent.goalId) continue;
       if (entry.sessionID !== keySessionID) continue;
       if (entry.machine.state.sessionID !== keySessionID) continue;
-      persistedIntents.push(serializePendingIntent(keySessionID, intent));
+      const goal = entry.machine.state;
+      if (intent.revision !== goal.revision || intent.runId !== goal.runId)
+        continue;
+      persistedIntents.push(
+        serializePendingIntent(keySessionID, {
+          ...intent,
+          revision: savedIntentRevision(goal),
+        }),
+      );
     }
     this.persistedState.pendingIntents = persistedIntents;
     this.persistedState.unconfirmedKickoffInputs = [
@@ -528,46 +655,111 @@ export class SessionStateManager implements SessionLifecycleHost {
     return this.persistFn(sessionID, confirmation);
   }
 
-  async chainWalWrite(
+  /**
+   * Rotation may discard the only copy of an uncheckpointed transition,
+   * including a notice at the same goal revision. Only rotate a ledger that
+   * stayed unchanged through a successful snapshot. Serialize rotation with
+   * later appends and avoid waiting on an enclosing rollback or clear.
+   */
+  private async checkpoint(
+    save: SessionStateManager['persistFn'],
+    id: string,
+    confirmation?: KickoffHistoryCommit,
+  ): Promise<boolean> {
+    if (
+      !this.persistEnabled ||
+      this.ledgerMaxBytes <= 0 ||
+      this.pendingWalWrite
+    )
+      return save(id, confirmation);
+    const path = sessionStatePaths(this.stateRoot, id).ledgerPath;
+    const sequence = peekWalSeq(path);
+    const saved = await save(id, confirmation);
+    if (
+      !saved ||
+      !sequence ||
+      this.pendingWalWrite ||
+      peekWalSeq(path) !== sequence
+    )
+      return saved;
+    await this.enqueueWalWrite(() =>
+      rotateLedgerIfNeeded(
+        path,
+        this.ledgerMaxBytes,
+        this.ledgerRetentionFiles,
+      ).catch(error =>
+        this.logError('WAL rotation failed after checkpoint', error),
+      ),
+    );
+    return true;
+  }
+
+  /** Order all appends, rollbacks and rotations. Only the operation's owner
+   * receives its error. A later writer waits for settlement, even if it writes
+   * a different session whose ledger is healthy. */
+  enqueueWalWrite(write: () => Promise<void>): Promise<void> {
+    const result = (this.pendingWalWrite ?? Promise.resolve()).then(write);
+    const finish = () => {
+      if (this.pendingWalWrite === tail) this.pendingWalWrite = null;
+    };
+    const tail = result.then(finish, finish);
+    this.pendingWalWrite = tail;
+    return result;
+  }
+
+  chainWalWrite(
     snapshot: GoalState,
     transition: CommitTransition,
+    publish?: () => void,
   ): Promise<void> {
-    const walPromise = (this.pendingWalWrite ?? Promise.resolve()).then(() =>
-      this.writeWalEntry(snapshot, 'committed', transition),
-    );
-    this.pendingWalWrite = walPromise;
-    try {
-      await walPromise;
-    } finally {
-      if (this.pendingWalWrite === walPromise) {
-        this.pendingWalWrite = null;
+    return this.enqueueWalWrite(async () => {
+      // A chat stop targets both sides of a pending replacement. By the time
+      // the writer reaches this record, one side may already be retired.
+      if (
+        transition.source === 'chat-message' &&
+        this.invalidatedBySession.get(snapshot.sessionID)?.has(snapshot.goalId)
+      )
+        return;
+      try {
+        await this.writeWalEntry(snapshot, 'committed', transition);
+      } catch (error) {
+        // A late failure can leave a complete record on disk. While
+        // this writer owns the queue, reconcile only its exact last record.
+        if (!publish) throw error;
+        const path = sessionStatePaths(
+          this.stateRoot,
+          snapshot.sessionID,
+        ).ledgerPath;
+        const last = (await readWalEntries(path, 0)).at(-1);
+        if (
+          !last ||
+          last.seq !== peekWalSeq(path) ||
+          last.phase !== 'committed' ||
+          last.removed ||
+          last.transition.source !== transition.source ||
+          JSON.stringify(last.snapshot) !==
+            JSON.stringify(serializeGoal(snapshot))
+        )
+          throw error;
       }
-    }
+      publish?.();
+    });
   }
 
   async drainWalWrites(): Promise<void> {
-    while (this.pendingWalWrite) {
-      const walPromise = this.pendingWalWrite;
-      try {
-        await walPromise;
-      } catch {
-        // Suppress errors during drain; WAL writes are best-effort during shutdown.
-      }
-      if (this.pendingWalWrite === walPromise) {
-        this.pendingWalWrite = null;
-      }
-    }
+    while (this.pendingWalWrite) await this.pendingWalWrite;
   }
 
   async writeWalEntry(
     snapshot: GoalState,
     phase: 'committed' | 'aborted',
-    transition: CommitTransition,
+    transition: LedgerTransition,
     removed?: boolean,
   ): Promise<void> {
     if (!this.persistEnabled) return;
     // Abort if the session lease cannot be acquired to avoid conflicting ledger writes across processes.
-    if (!(await this.prepareSession(snapshot.sessionID))) return;
+    if (!(await this.prepareSession(snapshot.sessionID)))
+      throw new Error('NOT SAVED — this host does not own the session file.');
 
     const ledgerPath = sessionStatePaths(
       this.stateRoot,
@@ -588,6 +780,8 @@ export class SessionStateManager implements SessionLifecycleHost {
     const walTransition: WalTransition = {
       source: transition.source,
       goalId: snapshot.goalId,
+      beforeGoalId: transition.beforeGoalId,
+      creation: transition.creation,
       fromStatus: transition.from,
       toStatus: transition.to,
       stopReason: snapshot.stopReason,
@@ -599,27 +793,7 @@ export class SessionStateManager implements SessionLifecycleHost {
         ? createCommittedEntry(snapshot, walTransition, ledgerPath, removed)
         : createAbortedEntry(snapshot, walTransition, ledgerPath);
     try {
-      // Append entry before rotating to ensure transition durability if rotation encounters errors.
       await appendWalEntry(ledgerPath, entry);
-      // Retain tombstones during zero-retention mode until checkpointing completes to avoid re-creation windows.
-      if (!(
-        this.ledgerRetentionFiles === 0 &&
-        (removed || this.pendingInvalidationCheckpoints.has(snapshot.goalId))
-      )) {
-        try {
-          await rotateLedgerIfNeeded(
-            ledgerPath,
-            this.ledgerMaxBytes,
-            this.ledgerRetentionFiles,
-          );
-        } catch (rotationError) {
-          // Entry is already durable; do not treat rotation errors as a commit failure.
-          await this.logError(
-            'WAL rotation failed after durable append',
-            rotationError,
-          );
-        }
-      }
     } catch (error) {
       await this.logError('WAL write failed', error);
       throw error;
@@ -651,11 +825,5 @@ export class SessionStateManager implements SessionLifecycleHost {
 
   private async clearSessionOwned(sessionID: string): Promise<void> {
     return clearSessionOwned(this, sessionID);
-  }
-
-  private async autoPromoteOwned(
-    sessionID: string,
-  ): Promise<GoalStateMachine | null> {
-    return autoPromoteOwned(this, sessionID);
   }
 }
