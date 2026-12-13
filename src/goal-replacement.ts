@@ -55,10 +55,10 @@ export class GoalReplacement {
 
   finish(): void {
     const pending = this.mgr.runtime.pendingReplacements;
-    if (pending.get(this.sessionID) === this) {
-      pending.delete(this.sessionID);
-      this.release();
-    }
+    // Waiters must always wake: a replacement that a newer one superseded
+    // still owns every promise awaiting this.ready.
+    if (pending.get(this.sessionID) === this) pending.delete(this.sessionID);
+    this.release();
   }
 }
 

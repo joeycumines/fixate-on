@@ -490,3 +490,28 @@ for (const finalStop of [false, true]) {
     }
   });
 }
+
+test('a superseded replacement still releases every waiter of its ready promise', async () => {
+  const {GoalReplacement} = await import('../src/goal-replacement.ts');
+  const {createRuntimeState} = await import('../src/session-runtime.ts');
+  const runtime = createRuntimeState();
+  const mgr = {
+    runtime,
+    maxArchived: 10,
+    persistedState: {goals: []},
+  } as unknown as import('../src/session-lifecycle-types.ts').SessionLifecycleHost;
+  const first = new GoalReplacement(mgr, 'ses_superseded');
+  const second = new GoalReplacement(mgr, 'ses_superseded');
+  expect(runtime.pendingReplacements.get('ses_superseded')).toBe(second);
+  let released = false;
+  void first.ready.then(() => {
+    released = true;
+  });
+  first.finish();
+  await first.ready;
+  expect(released).toBe(true);
+  // The newer replacement keeps ownership until it finishes.
+  expect(runtime.pendingReplacements.get('ses_superseded')).toBe(second);
+  second.finish();
+  expect(runtime.pendingReplacements.has('ses_superseded')).toBe(false);
+});
