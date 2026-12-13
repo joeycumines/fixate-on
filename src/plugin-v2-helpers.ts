@@ -371,6 +371,22 @@ export function unwrapV2Data(response: unknown): unknown {
   return response;
 }
 
+/**
+ * Whether an undo waits to be restored or committed. A failed read throws:
+ * the caller must not report a turn the host may never start.
+ */
+export async function hasStagedRevert(
+  get: V2SessionOp | undefined,
+  sessionID: string,
+): Promise<boolean> {
+  if (!get) return false;
+  const response = await get({sessionID});
+  const error = (response as {error?: unknown} | null | undefined)?.error;
+  if (error != null) throw error;
+  const row = unwrapV2Data(response) as {revert?: unknown} | null | undefined;
+  return row?.revert != null;
+}
+
 /** Extracts `sessionID` from flat or legacy `{ path: { id } }` shim inputs. */
 export function extractV2SessionIDArg(
   input: Record<string, unknown>,

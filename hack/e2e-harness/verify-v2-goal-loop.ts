@@ -924,6 +924,128 @@ async function runCase4NaturalStopWithoutUpdateGoal(opencode2Bin: string): Promi
   checkPluginWarnings(stderr);
 }
 
+async function runCase5ResumeAfterUndo(opencode2Bin: string): Promise<void> {
+  const dirs = prepareIsolatedCase('case5-resume-after-undo');
+  const logs: RequestLog[] = [];
+  let seq = 0;
+  let rejectTurns = false;
+  let rejected = 0;
+  const llm = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      if (!new URL(req.url).pathname.endsWith('/chat/completions')) return new Response('not found', {status: 404});
+      const body = (await req.json()) as Record<string, unknown>;
+      if (rejectTurns) {
+        rejected += 1;
+        return Response.json({error: {message: 'rejected by the mock provider'}}, {status: 400});
+      }
+      seq += 1;
+      const {log, response} = classifyAndRespond(seq, body, () => ({content: `Still working, note ${seq}`}));
+      logs.push(log);
+      return response;
+    },
+  });
+  writeFileSync(
+    join(dirs.opencodeConfigDir, 'opencode.json'),
+    JSON.stringify({
+      $schema: 'https://opencode.ai/config.json',
+      provider: {
+        mock: {
+          npm: '@ai-sdk/openai-compatible',
+          name: 'MockProvider',
+          env: ['MOCK_API_KEY'],
+          options: {baseURL: `http://127.0.0.1:${llm.port}/v1`},
+          models: {'mock-model': {name: 'Mock Model', limit: {context: 131072, output: 8192}}},
+        },
+      },
+      plugins: [
+        {
+          package: `file://${PLUGIN_DIR}`,
+          // Leave time to stage an undo between turns, then let the poller act.
+          options: {minDelayMs: 3000, idlePollerIntervalMs: 500, idleQuietMs: 500},
+        },
+      ],
+      model: 'mock/mock-model',
+    }),
+  );
+  const srv = await bootServe(
+    opencode2Bin,
+    dirs.workDir,
+    makeEnv(dirs, dirs.workDir, join(dirs.dir, 'events.jsonl')),
+  );
+  let stderr = '';
+  try {
+    const call = async (method: string, path: string, body?: unknown) => {
+      const response = await fetch(`${srv.baseUrl}/api/session${path}`, {
+        method,
+        headers: srv.headers,
+        ...(body === undefined ? {} : {body: JSON.stringify(body)}),
+      });
+      const text = await response.text();
+      return {ok: response.ok, status: response.status, data: text ? JSON.parse(text).data : undefined};
+    };
+    const sid = (await call('POST', '', {})).data.id as string;
+    const goal = async (text: string) => {
+      const result = await call('POST', `/${sid}/command`, {name: 'goal', text});
+      assert(result.ok, `case5 /goal ${text} failed: ${result.status}`);
+    };
+    const agentTurns = () => logs.filter(l => l.kind === 'agent').length;
+    const nextTurn = (after: number, label: string) =>
+      pollUntil(() => (agentTurns() > after ? true : null), 8_000, label);
+    const status = () =>
+      (readSessionState(dirs.workDir, sid) as {goals?: Array<{status?: string}>} | null)?.goals?.[0]?.status;
+    const stageUndo = async () => {
+      const messages = (await call('GET', `/${sid}/context`)).data as Array<{id: string; type: string}>;
+      const last = messages.findLast(m => m.type === 'user' || m.type === 'synthetic');
+      assert(last, 'case5 has no message to undo');
+      const staged = await call('POST', `/${sid}/revert/stage`, {messageID: last.id});
+      assert(staged.ok, `case5 could not stage an undo: ${staged.status}`);
+      return last.id;
+    };
+    const undone = async () => (await call('GET', `/${sid}`)).data.revert?.messageID as string | undefined;
+
+    await goal('Monitor progress cleanly');
+    await nextTurn(0, 'case5 first goal turn');
+
+    // The TUI interrupts and drains the session before it stages an undo.
+    await call('POST', `/${sid}/interrupt`, {});
+    await fetch(`${srv.baseUrl}/api/experimental/session/${sid}/wait`, {method: 'POST', headers: srv.headers});
+    await pollUntil(() => (status() === 'paused' ? true : null), 8_000, 'case5 pause after interrupt');
+    await stageUndo();
+    const beforeResume = agentTurns();
+    await goal('resume');
+    await nextTurn(beforeResume, 'case5 turn after resuming a paused goal');
+    assert((await undone()) === undefined, 'case5 resume from pause left the undo staged');
+
+    // A failed turn leaves the goal active with the session idle. An undo at
+    // that point must hold it: nothing may start, queue or discard the undo.
+    rejectTurns = true;
+    await pollUntil(() => (rejected > 0 ? true : null), 10_000, 'case5 failed turn');
+    await fetch(`${srv.baseUrl}/api/experimental/session/${sid}/wait`, {method: 'POST', headers: srv.headers});
+    const held = await stageUndo();
+    rejectTurns = false;
+    const beforeHold = agentTurns();
+    await Bun.sleep(8_000);
+    assert(status() === 'active', `case5 goal left active state: ${status()}`);
+    assert(agentTurns() === beforeHold, 'case5 automatic continuation ran over a staged undo');
+    assert((await undone()) === held, 'case5 automatic continuation discarded the staged undo');
+    const queued = (await call('GET', `/${sid}/inbox`)).data as unknown[];
+    assert(queued.length === 0, `case5 stranded ${queued.length} input(s) behind the undo`);
+
+    await goal('resume');
+    await nextTurn(beforeHold, 'case5 turn after resuming a running goal');
+    assert((await undone()) === undefined, 'case5 resume left the undo staged');
+    // The goal loop must keep driving after the resumed turn.
+    await nextTurn(agentTurns(), 'case5 continuation after the resumed turn');
+    await goal('pause');
+    console.log('PASS[v2-case5]: an undo holds automatic work, and /goal resume starts a turn from active and paused goals');
+  } finally {
+    stderr = await srv.stop();
+    llm.stop(true);
+  }
+  checkPluginWarnings(stderr);
+}
+
 async function main(): Promise<void> {
   assert(existsSync(join(REPO_ROOT, 'plugin', 'fixate-on', 'plugin.js')), 'missing plugin/fixate-on/plugin.js — run bun run bundle first');
   assert(existsSync(join(PLUGIN_DIR, 'server.js')) && existsSync(join(PLUGIN_DIR, 'tui.js')), `invalid plugin-dir at ${PLUGIN_DIR}`);
@@ -937,6 +1059,7 @@ async function main(): Promise<void> {
   await runCase2CompactionBrakeAndWorkspaceScope(opencode2Bin);
   await runCase3StandaloneRunContinuation(opencode2Bin);
   await runCase4NaturalStopWithoutUpdateGoal(opencode2Bin);
+  await runCase5ResumeAfterUndo(opencode2Bin);
   rmSync(ISOLATED_BASE, {recursive: true, force: true});
   console.log('ALL V2 GOAL LOOP VERIFICATIONS PASSED');
 }

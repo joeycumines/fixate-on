@@ -106,7 +106,11 @@ export async function mapV2EventToHandlers(
     !hooks.runtime?.canDriveSession ||
     hooks.runtime.canDriveSession(sessionID) !== false;
   if (sessionID && canDriveSession) {
-    if (ev.type === 'session.execution.started')
+    // An undo also ends the idle that a delayed continuation relies on.
+    if (
+      ev.type === 'session.execution.started' ||
+      ev.type === 'session.revert.staged'
+    )
       deps.activity?.executionStarted(sessionID);
     if (ev.type === 'session.deleted') deps.activity?.clear(sessionID);
   }

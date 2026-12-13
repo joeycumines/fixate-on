@@ -36,6 +36,7 @@ async function readTime(get: V2SessionOp, sessionID: string) {
   const row = checkResponse(await get({sessionID})) as {
     id?: unknown;
     time?: {created?: unknown; busy?: unknown; idle?: unknown};
+    revert?: unknown;
   } | null;
   if (
     row?.id !== sessionID ||
@@ -47,7 +48,12 @@ async function readTime(get: V2SessionOp, sessionID: string) {
   const {idle, busy} = row.time;
   if (idle !== undefined && !timestamp(idle)) return;
   if (busy !== undefined && !timestamp(busy)) return;
-  return {idle, busy, created: row.time.created};
+  return {
+    idle,
+    busy,
+    created: row.time.created,
+    undoStaged: row.revert != null,
+  };
 }
 
 /**
@@ -121,6 +127,9 @@ export function createV2Activity(
       try {
         const time = await readTime(get, id);
         if (!time) return;
+        // The host keeps input in the inbox without starting a turn until the
+        // user restores the undone messages or sends something new.
+        if (time.undoStaged) return;
         // This process has drained the session, and the turn began before this
         // plugin did: no execution here can still end it.
         const abandoned =

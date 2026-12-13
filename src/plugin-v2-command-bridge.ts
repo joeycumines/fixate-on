@@ -45,7 +45,7 @@ import {
 } from './session-runtime.ts';
 import type {PluginOptions} from './plugin-runtime.ts';
 import type {RecentKickoffTextTracker} from './plugin-v2-command.ts';
-import type {V2Context} from './plugin-v2-helpers.ts';
+import {hasStagedRevert, type V2Context} from './plugin-v2-helpers.ts';
 import type {GuardedV2KickoffDispatch} from './plugin-v2-kickoff-admission.ts';
 
 export interface V2CommandBridgeDeps {
@@ -154,6 +154,16 @@ export async function registerV2GoalCommandBridge(
               if (!runtime) {
                 throw new Error('Goal runtime is unavailable.');
               }
+              // An undo holds a running goal until new input arrives. An
+              // explicit resume is that input, so it must start a turn.
+              const undoHeld =
+                res.ok &&
+                command.action === 'resume' &&
+                !res.enteredActive &&
+                (await hasStagedRevert(
+                  ctx.session.get?.bind(ctx.session),
+                  sessionID,
+                ));
               const interventionAtStart = activationBaseline(
                 observedTurn,
                 runtime.userInterventions.get(sessionID),
@@ -199,6 +209,15 @@ export async function registerV2GoalCommandBridge(
               ) {
                 res.enteredActive = !retained.inFlight;
                 res.activatedGoal = retained.inFlight ? null : target;
+                res.after = target;
+              } else if (
+                undoHeld &&
+                target?.status === 'active' &&
+                target.runId === res.targetRunId &&
+                target.revision === res.targetRevision
+              ) {
+                res.enteredActive = true;
+                res.activatedGoal = target;
                 res.after = target;
               }
               assertV2CommandCanDispatch({

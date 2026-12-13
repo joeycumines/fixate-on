@@ -506,6 +506,7 @@ export async function registerV2KickoffAdmission(args: {
       session: {
         prompt: payload => invoke('prompt', payload),
         synthetic: payload => invoke('synthetic', payload),
+        get: session.get?.bind(session),
       },
       sessionID,
       dispatch: original,

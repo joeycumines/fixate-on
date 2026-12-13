@@ -585,14 +585,25 @@ describe('polling respects current host activity', () => {
     runtime.liveSessions.add('session-1');
     runtime.sessionGoals.set('session-1', [machine]);
     const time = {busy: 100, idle: 200};
+    const host: {revert?: {messageID: string}} = {};
     const activity = createV2Activity(
       runtime,
-      async () => ({id: 'session-1', time: {...time}}),
+      async () => ({id: 'session-1', time: {...time}, ...host}),
       wait,
     );
     runtime.prepareSessionIdle = activity.prepareSessionIdle;
     const tick = capturePoller({...deps, idleQuietMs: 0, idleGraceMs: 0});
-    return {machine, messages, api, deps, runtime, time, activity, tick};
+    return {
+      machine,
+      messages,
+      api,
+      deps,
+      runtime,
+      time,
+      host,
+      activity,
+      tick,
+    };
   }
 
   for (const observed of [true, false]) {
@@ -622,6 +633,22 @@ describe('polling respects current host activity', () => {
     const f = fixture(async () => {});
     f.time.busy = 300;
     await f.tick();
+    await f.tick();
+    await f.tick();
+    expect(f.api.promptsSent).toHaveLength(1);
+  });
+
+  test('automatic continuation waits while an undo is staged', async () => {
+    const f = fixture(async () => {});
+    f.host.revert = {messageID: 'msg_undone'};
+    await f.tick();
+    await f.tick();
+    await f.tick();
+    expect(f.api.promptsSent).toHaveLength(0);
+    expect(f.machine.snapshot().status).toBe('active');
+    expect(f.machine.snapshot().turnCount).toBe(1);
+
+    delete f.host.revert;
     await f.tick();
     await f.tick();
     expect(f.api.promptsSent).toHaveLength(1);
