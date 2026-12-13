@@ -966,3 +966,49 @@ test('1.x first response ending before the kickoff deadline leaves its limit dec
     await rm(directory, {recursive: true, force: true});
   }
 });
+
+test('a staged undo holds automatic work on 1.x until the user restores or replaces it', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'fixate-v1-undo-'));
+  const sid = 'session-undo';
+  let info: () => Promise<unknown> = async () => ({data: {id: sid}});
+  const hooks = await GoalsPlugin(
+    {
+      directory,
+      client: {
+        session: {status: async () => ({data: {}}), get: () => info()},
+      },
+    },
+    {persistState: false, idlePoller: false, childSessionJudge: false},
+  );
+  const runtime = (hooks as typeof hooks & {runtime: RuntimeState}).runtime;
+  const updated = (revert?: {messageID: string}) =>
+    hooks.event({
+      event: {
+        type: 'session.updated',
+        properties: {sessionID: sid, info: {id: sid, revert}},
+      },
+    });
+  try {
+    const waiting = await runtime.prepareSessionIdle!(sid);
+    await updated();
+    expect(waiting?.()).toBe(true);
+
+    const revert = {messageID: 'msg_undone'};
+    info = async () => ({data: {id: sid, revert}});
+    await updated(revert);
+    expect(waiting?.()).toBe(false);
+    expect(await runtime.prepareSessionIdle!(sid)).toBeUndefined();
+
+    info = async () => {
+      throw new Error('Session unavailable');
+    };
+    expect(await runtime.prepareSessionIdle!(sid)).toBeUndefined();
+
+    info = async () => ({data: {id: sid}});
+    await updated();
+    expect((await runtime.prepareSessionIdle!(sid))?.()).toBe(true);
+  } finally {
+    await hooks.dispose?.();
+    await rm(directory, {recursive: true, force: true});
+  }
+});

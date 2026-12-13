@@ -222,7 +222,7 @@ Sending an ordinary message while a goal is active yields the turn to you. The g
 
 Messages queued by the host also leave the goal active. The plugin records a notice and history entry, and continues the loop once the turn settles.
 
-On OpenCode 2.x, automatic continuation waits while an undo is staged, so `/redo` can still restore the messages. `/goal resume`, or any other goal command that starts work, makes the undo permanent and starts a turn, as sending a message does.
+Automatic continuation waits while an undo is staged, so `/redo` can still restore the messages. `/goal resume`, or any other goal command that starts work, makes the undo permanent and starts a turn, as sending a message does. On OpenCode 1.x every goal command does this, because the host runs it as a prompt.
 
 > A goal persisted as `paused` with the legacy `user intervention` stop reason — from an older plugin version whose message handling paused goals — is not resumed automatically. Run `/goal resume` to continue it.
 

@@ -9,6 +9,7 @@
 import GoalsPluginV2Default from './plugin-v2.ts';
 import {GoalsPlugin as createGoalsRuntime} from './plugin-runtime.ts';
 import {readHumanMessage} from './human-turn.ts';
+import {createOpenCodeSessionApi} from './session-api.ts';
 import type {RuntimeState} from './session-runtime.ts';
 import type {GoalStateMachine} from './state-machine.ts';
 
@@ -49,7 +50,7 @@ export async function GoalsPlugin(
   const hooks = await createGoalsRuntime(...args);
   const {runtime} = hooks as Hooks & {runtime: RuntimeState};
   const {session} = (args[0]?.client ?? {}) as {
-    session?: {status?: () => Promise<unknown>};
+    session?: {status?: () => Promise<unknown>; get?: unknown};
   };
   const activity = new Map<string, {busy: boolean}>();
   // 1.x reports context overflow *before* attempting compaction, and a
@@ -90,13 +91,26 @@ export async function GoalsPlugin(
   };
   if (typeof session?.status === 'function') {
     const read = session.status.bind(session);
+    const api =
+      typeof session.get === 'function'
+        ? createOpenCodeSessionApi(args[0]?.client, {
+            preferredShape: args[1]?.sdkShape === 'flat' ? 'flat' : 'legacy',
+          })
+        : undefined;
     runtime.prepareSessionIdle = async sessionID => {
       const current = permission(sessionID);
       if (!current()) return;
       try {
         if (isIdleStatus(await read(), sessionID) && current()) {
-          if (!pending.has(sessionID)) return current;
-          await settleError(sessionID);
+          if (pending.has(sessionID)) {
+            await settleError(sessionID);
+            return;
+          }
+          // Any prompt makes the host delete undone messages. Only the user
+          // can decide that, by sending input or running a command.
+          const info = (await api?.get(sessionID)) as
+            {revert?: unknown} | null | undefined;
+          if (info?.revert == null && current()) return current;
         }
       } catch {
         // A failed probe grants no permission. The next tick can retry.
@@ -207,6 +221,14 @@ export async function GoalsPlugin(
           if (pending.has(id)) return settleError(id);
           if (runtime.sessionGoals.has(id) || activity.has(id))
             guard = permission(id);
+        } else if (
+          event.type === 'session.updated' &&
+          activity.has(id) &&
+          (event.properties?.info as {revert?: unknown} | undefined)?.revert !=
+            null
+        ) {
+          // An undo can arrive while a continuation waits out its delay.
+          activity.set(id, {busy: activity.get(id)!.busy});
         } else if (event.type === 'session.deleted') {
           activity.delete(id);
           pending.delete(id);
