@@ -1370,6 +1370,55 @@ test('a background re-arm WAL failure cannot fail an existing native primary req
   }
 });
 
+test('a failed kickoff retries after a stopped server left its turn unfinished', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'fixate-abandoned-turn-'));
+  const harness = createV2CommandTestCtx({
+    directory: ws,
+    options: {kickoffDelayMs: 4597, idlePoller: false},
+  });
+  harness.ctx.session.wait = async () => {};
+  const get = harness.ctx.session.get;
+  for (const time of [
+    {created: 1, busy: 3, idle: 2},
+    {created: 1, busy: 3},
+  ]) {
+    const sid = `s-abandoned-${time.idle ?? 'first'}`;
+    harness.ctx.session.get = async input => ({
+      ...((await get(input)) as object),
+      time,
+    });
+    let calls = 0;
+    harness.ctx.session.synthetic = async input => {
+      if (++calls === 1) throw new Error('admission rejected');
+      return {id: input.id, type: 'synthetic'};
+    };
+    const dispose = await setup(harness.ctx);
+    const scheduled = captureTimeout(4597);
+    try {
+      await expect(
+        harness.registeredByAdd.get('goal')!.execute!({
+          sessionID: sid,
+          prompt: {text: 'Finish the work'},
+          delivery: 'steer',
+        }),
+      ).rejects.toThrow(/admission rejected/i);
+      for (let i = 0; i < 3 && calls === 1; i++) {
+        scheduled.fire();
+        await waitFor(
+          () => calls > 1 || scheduled.pendingCount > 0,
+          'retried kickoff',
+        );
+      }
+      expect(calls).toBe(2);
+    } finally {
+      await dispose();
+      scheduled.restore();
+    }
+  }
+  harness.closeEvents();
+  rmSync(ws, {recursive: true, force: true});
+});
+
 for (const phase of ['busy', 'before submission', 'first input']) {
   test(`retained kickoff waits for the host and keeps the original file at ${phase}`, async () => {
     const ws = mkdtempSync(join(tmpdir(), 'fixate-retained-activity-'));
@@ -1383,6 +1432,7 @@ for (const phase of ['busy', 'before submission', 'first input']) {
     let blocked = phase === 'busy',
       competing = phase === 'before submission';
     const waiting = deferred<void>();
+    const turnStart = Date.now() + 1;
     let waits = 0;
     harness.ctx.session.wait = async () => {
       waits++;
@@ -1394,7 +1444,7 @@ for (const phase of ['busy', 'before submission', 'first input']) {
       time:
         phase === 'first input'
           ? {created: 1, updated: 1}
-          : {created: 1, busy: 3, idle: blocked ? 2 : 4},
+          : {created: 1, busy: turnStart, idle: turnStart + (blocked ? -1 : 1)},
     });
     const primary = () =>
       harness.hooksByName.get('context')!({
@@ -1405,13 +1455,12 @@ for (const phase of ['busy', 'before submission', 'first input']) {
         system: [],
         tools: {},
       });
-    harness.ctx.session.context = async () => {
+    harness.ctx.session.switchAgent = async () => {
       if (calls.length && competing) {
         competing = false;
         blocked = true;
         await primary();
       }
-      return [];
     };
     harness.ctx.session.prompt = async input => {
       calls.push(input);
@@ -1429,12 +1478,22 @@ for (const phase of ['busy', 'before submission', 'first input']) {
         'host submission or deferred kickoff',
       );
     };
+    const command = (text: string, attached = {}) =>
+      harness.registeredByAdd.get('goal')!.execute!({
+        sessionID: sid,
+        prompt: {text, ...attached},
+        delivery: 'steer',
+      });
     try {
+      if (competing) {
+        // A goal that has run carries its agent, which each admission selects.
+        await command('Use the attached requirements');
+        await primary();
+        await command('pause');
+      }
       await expect(
-        harness.registeredByAdd.get('goal')!.execute!({
-          sessionID: sid,
-          prompt: {text: 'Use the attached requirements', files},
-          delivery: 'steer',
+        command(competing ? 'resume' : 'Use the attached requirements', {
+          files,
         }),
       ).rejects.toThrow(/admission rejected/i);
       if (blocked) await primary();

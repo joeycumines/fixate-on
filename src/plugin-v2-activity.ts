@@ -54,6 +54,8 @@ async function readTime(get: V2SessionOp, sessionID: string) {
  * Native idle runs inside the execution, before session.wait can resolve.
  * Fallbacks instead need the coordinator to have drained its pending wakes.
  * time.busy is absent on early v2 and may tie time.idle in newer projections.
+ * A server stopped mid-turn never records that turn's end, so its time.busy
+ * stays ahead of time.idle until the session next runs.
  */
 export function createV2Activity(
   runtime: RuntimeState,
@@ -61,6 +63,7 @@ export function createV2Activity(
   wait?: V2SessionDomain['wait'],
 ) {
   const observations = new Map<string, Observation>();
+  const startedAt = Date.now();
   let disposed = false;
   const owns = (id: string) =>
     !disposed && !runtime.disposed && runtime.canDriveSession?.(id) !== false;
@@ -118,6 +121,11 @@ export function createV2Activity(
       try {
         const time = await readTime(get, id);
         if (!time) return;
+        // This process has drained the session, and the turn began before this
+        // plugin did: no execution here can still end it.
+        const abandoned =
+          observed.settled && time.busy !== undefined && time.busy < startedAt;
+        if (abandoned) return current() ? current : undefined;
         if (time.idle === undefined) {
           // A rejected first submission can leave a new session with neither
           // timestamp. Only a drained native waiter can authorize its retry.

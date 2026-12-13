@@ -8,6 +8,10 @@
  * - State file snapshot writing (`writeStateFile`)
  */
 
+import {
+  isKickoffInputText,
+  type UnconfirmedKickoffInput,
+} from './kickoff-input-text.ts';
 import type {Hash} from 'node:crypto';
 import {carriesRecoveryIntent, savedIntentRevision} from './goal-types.ts';
 import {type GoalState, TERMINAL_STATUSES} from './state-machine.ts';
@@ -249,8 +253,7 @@ export interface RecoveredState {
   sessionOrdered: string[];
   invalidatedGoalIds: string[];
   pendingIntents: SerializedPendingIntent[];
-  unconfirmedKickoffInputs?: Array<{sessionID: string; inputID: string}>;
-  kickoffInputHistoryKnown?: boolean;
+  unconfirmedKickoffInputs?: UnconfirmedKickoffInput[];
   settlementReceipts: SettlementReceipt[];
   focusedGoalIds: Array<{sessionID: string; goalId: string}>;
   /**
@@ -265,8 +268,7 @@ export interface RecoveredState {
    * erase snapshot-only records (results, focus pointers, settlement receipts).
    */
   snapshotOverCeiling: boolean;
-  snapshotReadable?: boolean;
-  /** Existing snapshot-only records cannot be reconstructed from the goal WAL. */
+  /** The file exists but cannot be parsed. The goal WAL lacks its other records. */
   snapshotUnreadable?: boolean;
 }
 
@@ -309,32 +311,24 @@ export async function recoverState(
         );
       }
       const raw = JSON.parse(text);
-      const unconfirmed = raw.unconfirmedKickoffInputs;
-      if (
-        raw.kickoffInputHistoryKnown !== undefined &&
-        typeof raw.kickoffInputHistoryKnown !== 'boolean'
-      )
-        throw new Error('invalid kickoff input history marker');
-      if (
-        unconfirmed !== undefined &&
-        (!Array.isArray(unconfirmed) ||
-          unconfirmed.some(
-            (entry: unknown) =>
-              !entry ||
-              typeof entry !== 'object' ||
-              typeof (entry as {sessionID?: unknown}).sessionID !== 'string' ||
-              !SESSION_ID_PATTERN.test(
-                (entry as {sessionID: string}).sessionID,
-              ) ||
-              typeof (entry as {inputID?: unknown}).inputID !== 'string' ||
-              !(entry as {inputID: string}).inputID.trim() ||
-              (entry as {inputID: string}).inputID.trim() !==
-                (entry as {inputID: string}).inputID,
-          ))
-      ) {
-        // Losing one of these guards could replay an input cancelled before a
-        // crash. Refuse to overwrite the snapshot rather than dropping it.
-        throw new Error('invalid unconfirmed kickoff input records');
+      // A malformed guard matches no host input, so dropping it loses nothing.
+      const unconfirmedKickoffInputs: UnconfirmedKickoffInput[] = [];
+      for (const entry of Array.isArray(raw.unconfirmedKickoffInputs)
+        ? raw.unconfirmedKickoffInputs
+        : []) {
+        const {sessionID, inputID, text} = entry ?? {};
+        if (
+          typeof sessionID === 'string' &&
+          SESSION_ID_PATTERN.test(sessionID) &&
+          typeof inputID === 'string' &&
+          inputID !== '' &&
+          inputID.trim() === inputID
+        )
+          unconfirmedKickoffInputs.push({
+            sessionID,
+            inputID,
+            ...(isKickoffInputText(text) ? {text} : {}),
+          });
       }
       const version = Number(raw.version ?? STATE_VERSION);
       if (version !== STATE_VERSION) {
@@ -342,8 +336,7 @@ export async function recoverState(
       }
       snapshot = {
         version,
-        unconfirmedKickoffInputs: unconfirmed ?? [],
-        kickoffInputHistoryKnown: raw.kickoffInputHistoryKnown,
+        unconfirmedKickoffInputs,
         goals: Array.isArray(raw.goals)
           ? raw.goals.slice(0, MAX_PERSISTED_ENTRIES)
           : [],
@@ -662,17 +655,13 @@ export async function recoverState(
     invalidatedGoalIds: [...invalidatedGoalIds],
     pendingIntents,
     unconfirmedKickoffInputs: snapshot.unconfirmedKickoffInputs ?? [],
-    kickoffInputHistoryKnown:
-      snapshotReadable && snapshot.kickoffInputHistoryKnown !== false,
     settlementReceipts: snapshot.settlementReceipts ?? [],
     focusedGoalIds: Array.from(focused, ([sessionID, goalId]) => ({
       sessionID,
       goalId,
     })),
     snapshotOverCeiling,
-    snapshotReadable,
-    snapshotUnreadable:
-      !snapshotReadable && (exists || wal.entries.length > 0 || wal.truncated),
+    snapshotUnreadable: exists && !snapshotReadable,
     ledgerOverCeiling: wal.truncated,
   };
 }
@@ -690,8 +679,7 @@ export async function writeStateFile(
   pendingIntents: SerializedPendingIntent[] = [],
   settlementReceipts: SettlementReceipt[] = [],
   focusedGoalIds: Array<{sessionID: string; goalId: string}> = [],
-  unconfirmedKickoffInputs: Array<{sessionID: string; inputID: string}> = [],
-  kickoffInputHistoryKnown?: boolean,
+  unconfirmedKickoffInputs: UnconfirmedKickoffInput[] = [],
   commit?: PortableWriteCommit,
 ): Promise<boolean> {
   const cappedIntents = pendingIntents
@@ -707,12 +695,7 @@ export async function writeStateFile(
     pendingIntents: cappedIntents,
     settlementReceipts: settlementReceipts.slice(-256),
     focusedGoalIds: focusedGoalIds.slice(0, MAX_PERSISTED_ENTRIES),
-    // These guards cannot be truncated until the host confirms their input
-    // can no longer execute. Admission enforces a cap without eviction.
     unconfirmedKickoffInputs,
-    ...(kickoffInputHistoryKnown !== undefined
-      ? {kickoffInputHistoryKnown}
-      : {}),
   };
   try {
     // portableWriteFile applies permissions through the open descriptor to avoid symlink replacement races.

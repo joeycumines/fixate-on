@@ -6,6 +6,7 @@
  * continuation prompts when goals become active.
  */
 
+import {confirmKickoffRecord} from './kickoff-input-text.ts';
 import {ActivationStops} from './activation-stops.ts';
 import {handleCommandOutcome, formatCommandHeader} from './commands.ts';
 import {pausedAfterActivation} from './kickoff-preparation.ts';
@@ -118,36 +119,26 @@ export function createKickoffWiring(args: {
     !runtime.disposed &&
     runtime.pendingKickoffDispatch?.get(sessionID)?.get(pending.goalId) ===
       pending;
-  runtime.persistKickoffInputHistory = async sessionID => {
-    if (runtime.disposed || runtime.canDriveSession?.(sessionID) === false)
-      return false;
-    return stateManager.persist(sessionID, {
-      assertActive: () => {
-        if (runtime.disposed || runtime.canDriveSession?.(sessionID) === false)
-          throw new Error(
-            'Session ownership changed before history was saved.',
-          );
-      },
-      // Stage known=true in this checkpoint and publish it only when replacement
-      // succeeds. A failed concurrent certification never rolls back another
-      // successful writer's admission history.
-      accepted: () => runtime.kickoffInputHistoryKnownSessions.add(sessionID),
-    });
-  };
-  runtime.persistKickoffInput = async (sessionID, inputID, unconfirmed) => {
+  runtime.persistKickoffInput = async (
+    sessionID,
+    inputID,
+    unconfirmed,
+    text,
+  ) => {
     let ids = runtime.unconfirmedKickoffInputs.get(sessionID);
     if (!ids)
-      runtime.unconfirmedKickoffInputs.set(sessionID, (ids = new Set()));
-    if (unconfirmed) ids.add(inputID);
+      runtime.unconfirmedKickoffInputs.set(sessionID, (ids = new Map()));
+    const saved = text ?? ids.get(inputID);
+    if (unconfirmed) ids.set(inputID, saved);
     if (runtime.disposed || runtime.canDriveSession?.(sessionID) === false)
       return false;
     if (!unconfirmed) ids.delete(inputID);
     try {
-      const saved = await runtime.persistKickoffInputHistory!(sessionID);
-      if (!saved && !unconfirmed) ids.add(inputID);
-      return saved;
+      const persisted = await stateManager.persist(sessionID);
+      if (!persisted && !unconfirmed) ids.set(inputID, saved);
+      return persisted;
     } catch (error) {
-      if (!unconfirmed) ids.add(inputID);
+      if (!unconfirmed) ids.set(inputID, saved);
       throw error;
     }
   };
@@ -157,9 +148,18 @@ export function createKickoffWiring(args: {
       accepted: () => {
         // The staged snapshot omits this ID, but every ordinary writer retains
         // it until the guarded atomic replacement has actually succeeded.
-        runtime.unconfirmedKickoffInputs
-          .get(sessionID)
-          ?.delete(confirmation.inputID);
+        // Other admissions hold this map, so update it in place.
+        const ids = runtime.unconfirmedKickoffInputs.get(sessionID);
+        const records = confirmKickoffRecord(
+          [...(ids ?? [])].map(([inputID, text]) => ({
+            sessionID,
+            inputID,
+            text,
+          })),
+          confirmation.inputID,
+        );
+        ids?.delete(confirmation.inputID);
+        for (const {inputID, text} of records) ids?.set(inputID, text);
         confirmation.accepted();
       },
     });

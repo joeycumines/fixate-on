@@ -618,6 +618,24 @@ describe('polling respects current host activity', () => {
     });
   }
 
+  test('a turn abandoned by a stopped server does not keep the session busy', async () => {
+    const f = fixture(async () => {});
+    f.time.busy = 300;
+    await f.tick();
+    await f.tick();
+    await f.tick();
+    expect(f.api.promptsSent).toHaveLength(1);
+  });
+
+  test('a turn started after the plugin keeps the session busy once the host has drained', async () => {
+    const f = fixture(async () => {});
+    f.time.busy = Date.now() + 1;
+    await f.tick();
+    await f.tick();
+    await f.tick();
+    expect(f.api.promptsSent).toHaveLength(0);
+  });
+
   test('a previous settled assistant cannot prompt during a new primary request before its first token', async () => {
     const f = fixture();
     f.time.busy = 300;

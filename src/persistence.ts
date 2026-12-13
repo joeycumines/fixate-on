@@ -3,6 +3,7 @@
  * entry; recovery replays committed entries. Snapshots serve as checkpoints.
  */
 
+import {type UnconfirmedKickoffInput} from './kickoff-input-text.ts';
 import type {Hash} from 'node:crypto';
 import type {
   ClaimCheckPath,
@@ -279,10 +280,8 @@ export interface PersistedState {
   sessionOrdered: string[];
   invalidatedGoalIds?: string[];
   pendingIntents?: SerializedPendingIntent[];
-  /** Host inputs whose admission is not durably confirmed; never evict by age. */
-  unconfirmedKickoffInputs?: Array<{sessionID: string; inputID: string}>;
-  /** False preserves unknown prior host admission history across local writes. */
-  kickoffInputHistoryKnown?: boolean;
+  /** Host inputs whose admission is not durably confirmed. */
+  unconfirmedKickoffInputs?: UnconfirmedKickoffInput[];
   /**
    * Durable settlement receipts.
    *

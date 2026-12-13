@@ -5,6 +5,7 @@
  * without requiring the full session state manager.
  */
 
+import type {KickoffInputText} from './kickoff-input-text.ts';
 import type {ActivationStops} from './activation-stops.ts';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import type {
@@ -62,21 +63,11 @@ export const DEFAULT_GOAL_OPTIONS: Required<DefaultGoalOptions> = {
   languageTriage: true,
 };
 
-export interface KickoffHistoryCommit {
-  /** Omit when certifying clean history without acknowledging a host input. */
-  inputID?: string;
+export interface KickoffInputConfirmation {
+  inputID: string;
   assertActive: () => void;
   /** Called synchronously with the successful snapshot replacement. Must not throw. */
   accepted: () => void;
-}
-
-export interface KickoffInputConfirmation extends KickoffHistoryCommit {
-  inputID: string;
-}
-
-export interface KickoffInputHistory {
-  known: boolean;
-  unconfirmed: ReadonlySet<string>;
 }
 
 export interface SlashCommandResult {
@@ -250,13 +241,14 @@ export interface RuntimeState {
     }
   >;
   /** Durable guards for native host inputs that may have arrived after cancellation. */
-  unconfirmedKickoffInputs: Map<string, Set<string>>;
-  /** Sessions whose admission history was read or written without loss. */
-  kickoffInputHistoryKnownSessions: Set<string>;
+  unconfirmedKickoffInputs: Map<
+    string,
+    Map<string, KickoffInputText | undefined>
+  >;
   /** Only a current session lease makes the cached admission history authoritative. */
   ownsKickoffInputHistory?: (sessionID: string) => boolean;
-  /** Refresh foreign-session admission receipts without acquiring or writing its lease. */
-  readKickoffInputHistory?: (sessionID: string) => Promise<KickoffInputHistory>;
+  /** Read a foreign session's unconfirmed input IDs without acquiring or writing its lease. */
+  readKickoffInputHistory?: (sessionID: string) => Promise<ReadonlySet<string>>;
   /** Matches only this plugin instance's own model-hook cancellation receipts. */
   isKickoffCancellationError?: (sessionID: string, error: unknown) => boolean;
   /** Persist an input guard before host admission, or its acknowledged removal. */
@@ -264,9 +256,8 @@ export interface RuntimeState {
     sessionID: string,
     inputID: string,
     unconfirmed: boolean,
+    text?: KickoffInputText,
   ) => Promise<boolean>;
-  /** Establish a clean, fully observed admission history before compaction. */
-  persistKickoffInputHistory?: (sessionID: string) => Promise<boolean>;
   /** Atomically install an accepted input receipt while its initiating command is current. */
   confirmKickoffInput?: (
     sessionID: string,
@@ -448,7 +439,6 @@ export function createRuntimeState(): RuntimeState {
     pendingKickoffDispatch: new Map(),
     pendingReplacements: new Map(),
     unconfirmedKickoffInputs: new Map(),
-    kickoffInputHistoryKnownSessions: new Set(),
     seenIdleEventIDs: new Set(),
     backgroundBlockedUntil: new Map(),
     backgroundDeferrals: new Map(),

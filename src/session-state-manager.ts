@@ -55,7 +55,7 @@ import type {
 import type {
   DefaultGoalOptions,
   RuntimeState,
-  KickoffHistoryCommit,
+  KickoffInputConfirmation,
 } from './session-runtime.ts';
 
 const MAX_ARCHIVED_PER_SESSION = 10;
@@ -76,7 +76,7 @@ export class SessionStateManager implements SessionLifecycleHost {
   persistedState: PersistedState;
   persistFn: (
     sessionID: string,
-    confirmation?: KickoffHistoryCommit,
+    confirmation?: KickoffInputConfirmation,
   ) => Promise<boolean>;
 
   /**
@@ -143,7 +143,7 @@ export class SessionStateManager implements SessionLifecycleHost {
     runtime: RuntimeState,
     persistFn: (
       sessionID: string,
-      confirmation?: KickoffHistoryCommit,
+      confirmation?: KickoffInputConfirmation,
     ) => Promise<boolean>,
     stateRoot: string,
     initialState: PersistedState | undefined,
@@ -174,12 +174,15 @@ export class SessionStateManager implements SessionLifecycleHost {
       this.invalidatedBySession.set(sessionID, new Set(ids));
     }
     this.settlementReceipts = [...(initialState?.settlementReceipts ?? [])];
-    for (const {sessionID, inputID} of initialState?.unconfirmedKickoffInputs ??
-      []) {
+    for (const {
+      sessionID,
+      inputID,
+      text,
+    } of initialState?.unconfirmedKickoffInputs ?? []) {
       let ids = runtime.unconfirmedKickoffInputs.get(sessionID);
       if (!ids)
-        runtime.unconfirmedKickoffInputs.set(sessionID, (ids = new Set()));
-      ids.add(inputID);
+        runtime.unconfirmedKickoffInputs.set(sessionID, (ids = new Map()));
+      ids.set(inputID, text);
     }
     // Seed live focus pointers from persisted state so focus survives restarts.
     for (const entry of this.persistedState.focusedGoalIds ?? []) {
@@ -632,9 +635,11 @@ export class SessionStateManager implements SessionLifecycleHost {
     this.persistedState.pendingIntents = persistedIntents;
     this.persistedState.unconfirmedKickoffInputs = [
       ...(this.runtime.unconfirmedKickoffInputs.get(sessionID) ?? []),
-    ].map(inputID => ({sessionID, inputID}));
-    this.persistedState.kickoffInputHistoryKnown =
-      this.runtime.kickoffInputHistoryKnownSessions.has(sessionID);
+    ].map(([inputID, text]) => ({
+      sessionID,
+      inputID,
+      ...(text ? {text} : {}),
+    }));
     return this.persistedState;
   }
 
@@ -645,7 +650,7 @@ export class SessionStateManager implements SessionLifecycleHost {
   /** Checkpoints only after pending lifecycle commits can enter the projection. */
   async persist(
     sessionID: string,
-    confirmation?: KickoffHistoryCommit,
+    confirmation?: KickoffInputConfirmation,
   ): Promise<boolean> {
     // Creation is synchronous in memory but queued in the WAL. Projecting before
     // that commit omits pendingCreateIds and can leave a successfully added goal
@@ -664,7 +669,7 @@ export class SessionStateManager implements SessionLifecycleHost {
   private async checkpoint(
     save: SessionStateManager['persistFn'],
     id: string,
-    confirmation?: KickoffHistoryCommit,
+    confirmation?: KickoffInputConfirmation,
   ): Promise<boolean> {
     if (
       !this.persistEnabled ||

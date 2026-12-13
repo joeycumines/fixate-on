@@ -35,10 +35,7 @@ test('foreign context confirmed while the current input waits is retained', asyn
       sid === 'parent' ? false : owner(sid);
     f.hooks.runtime.readKickoffInputHistory = async sid => {
       if (sid !== 'parent') throw new Error('unexpected foreign session');
-      return {
-        known: true,
-        unconfirmed: new Set(parentPending ? ['parent-input'] : []),
-      };
+      return new Set(parentPending ? ['parent-input'] : []);
     };
     const confirm = f.hooks.runtime.confirmKickoffInput!;
     f.hooks.runtime.confirmKickoffInput = async (sid, receipt) => {
@@ -122,7 +119,6 @@ test('a foreign process refreshes admission history for the original session and
         ipc(message) {
           const event = message as {
             kind: string;
-            known?: boolean;
             owner?: boolean;
             error?: string;
             ids: string[];
@@ -144,7 +140,7 @@ test('a foreign process refreshes admission history for the original session and
       readyReject(error);
       resultReject(error);
     });
-    expect(await ready).toEqual({kind: 'ready', known: true, owner: false});
+    expect(await ready).toEqual({kind: 'ready', owner: false});
     f.afterPromptHook = async () => {
       entered.resolve();
       await release.promise;

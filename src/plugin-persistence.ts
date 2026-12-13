@@ -4,6 +4,7 @@
  * persistence (`persistFn`), and startup recovery across all existing sessions.
  */
 
+import {confirmKickoffRecord} from './kickoff-input-text.ts';
 import {createHash} from 'node:crypto';
 import {needsBackgroundNotice} from './background-pause.ts';
 import {TERMINAL_STATUSES} from './goal-types.ts';
@@ -28,7 +29,10 @@ import {
   sessionStatePaths,
 } from './session-paths.ts';
 import {MAX_STATE_FILE_BYTES, portableFileSize} from './fs-portable.ts';
-import type {RuntimeState, KickoffHistoryCommit} from './session-runtime.ts';
+import type {
+  RuntimeState,
+  KickoffInputConfirmation,
+} from './session-runtime.ts';
 import type {SessionStateManager} from './session-state-manager.ts';
 import {mergeRecovered, type PluginOptions} from './plugin-options.ts';
 
@@ -39,7 +43,7 @@ export interface PersistenceWiring {
   ) => Promise<boolean>;
   persistFn: (
     sessionID?: string,
-    confirmation?: KickoffHistoryCommit,
+    confirmation?: KickoffInputConfirmation,
   ) => Promise<boolean>;
   unreadableSessions: Set<string>;
   refusedSessions: Map<string, string>;
@@ -104,24 +108,23 @@ export async function createPersistenceWiring(args: {
     (heldLeases.has(sessionID) &&
       runtime.canDriveSession?.(sessionID) !== false);
   runtime.readKickoffInputHistory = async sessionID => {
-    if (!persistState) return {known: false, unconfirmed: new Set()};
+    if (!persistState) return new Set();
     const paths = pathsForSession(sessionID);
     // A foreign owner can admit inputs after this process's startup scan. Read
     // the same strictly validated snapshot fields again, after fetching host
-    // history; never infer acceptance from this process's stale clean cache.
+    // history, instead of relying on this process's older copy.
     const state = await recoverState(
       paths.statePath,
       paths.ledgerPath,
       pluginOptions.ledgerRetentionFiles,
     );
-    return {
-      known: state.kickoffInputHistoryKnown === true,
-      unconfirmed: new Set(
-        (state.unconfirmedKickoffInputs ?? [])
-          .filter(record => record.sessionID === sessionID)
-          .map(record => record.inputID),
-      ),
-    };
+    if (state.snapshotUnreadable)
+      throw new Error('Saved kickoff inputs could not be read.');
+    return new Set(
+      (state.unconfirmedKickoffInputs ?? [])
+        .filter(record => record.sessionID === sessionID)
+        .map(record => record.inputID),
+    );
   };
 
   // State persistence writes are serialized via a promise chain to prevent race conditions.
@@ -139,7 +142,7 @@ export async function createPersistenceWiring(args: {
 
   const persistFn = (
     sessionID?: string,
-    confirmation?: KickoffHistoryCommit,
+    confirmation?: KickoffInputConfirmation,
   ): Promise<boolean> => {
     if (runtime.disposed) return Promise.resolve(false);
     if (!persistState) {
@@ -170,11 +173,11 @@ export async function createPersistenceWiring(args: {
           state.settlementReceipts,
           state.focusedGoalIds,
           confirmation
-            ? state.unconfirmedKickoffInputs?.filter(
-                record => record.inputID !== confirmation.inputID,
+            ? confirmKickoffRecord(
+                state.unconfirmedKickoffInputs ?? [],
+                confirmation.inputID,
               )
             : state.unconfirmedKickoffInputs,
-          confirmation ? true : state.kickoffInputHistoryKnown,
           confirmation
             ? {
                 beforeInstall: confirmation.assertActive,
@@ -376,13 +379,11 @@ export async function createPersistenceWiring(args: {
           version,
         );
         recoveredVersions.set(sessionID, version.digest('hex'));
-        if (recovered.kickoffInputHistoryKnown)
-          runtime.kickoffInputHistoryKnownSessions.add(sessionID);
         if (recovered.snapshotUnreadable && !recovered.snapshotOverCeiling) {
           console.error(
             `[fixate-on] session ${sessionID}'s state snapshot could not be recovered. ` +
-              'Snapshot-only records, including unconfirmed kickoff inputs, cannot be reconstructed from the goal ledger. ' +
-              'This host will not overwrite the missing or unreadable snapshot; restore it or start a new session.',
+              'Its archived results cannot be reconstructed from the goal ledger, so this host will not overwrite it. ' +
+              `Repair it or move it aside, then reload the plugin: ${paths.statePath}`,
           );
           unreadableSessions.add(sessionID);
         }

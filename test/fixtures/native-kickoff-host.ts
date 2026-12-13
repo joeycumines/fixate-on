@@ -47,6 +47,7 @@ export async function createNativeKickoffFixture(
     maxPromptFailures?: number;
     rejectHooks?: string[];
     omitHistory?: boolean;
+    failHistory?: boolean;
   } = {},
 ) {
   const stateRoot = join(directory, 'state');
@@ -77,7 +78,6 @@ export async function createNativeKickoffFixture(
     string,
     Array<(input: HookInput) => Promise<void> | void>
   >();
-  const forks = new Map<string, string>();
   let calls = 0;
   let beforePromptHook: () => Promise<void> = async () => {};
   let afterPromptHook: () => Promise<void> = async () => {};
@@ -98,13 +98,12 @@ export async function createNativeKickoffFixture(
         },
       };
     },
-    context: async ({sessionID}: {sessionID: string}) =>
-      history.get(sessionID) ?? [],
+    context: async ({sessionID}: {sessionID: string}) => {
+      if (options.failHistory) throw new Error('history unavailable');
+      return history.get(sessionID) ?? [];
+    },
     get: async ({sessionID}: {sessionID: string}) => ({
       id: sessionID,
-      ...(forks.has(sessionID)
-        ? {fork: {sessionID: forks.get(sessionID)}}
-        : {}),
     }),
     prompt: async (payload: Record<string, unknown>) => {
       calls++;
@@ -168,7 +167,6 @@ export async function createNativeKickoffFixture(
     hooks,
     execute,
     history,
-    forks,
     get calls() {
       return calls;
     },
@@ -217,7 +215,6 @@ export async function createNativeKickoffFixture(
         ),
       ) as {
         unconfirmedKickoffInputs?: Array<{sessionID: string; inputID: string}>;
-        kickoffInputHistoryKnown?: boolean;
       };
     },
     async dispose() {

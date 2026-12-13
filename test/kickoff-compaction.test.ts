@@ -2,8 +2,8 @@ import {expect, test} from 'bun:test';
 import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {describeKickoffText} from '../src/kickoff-input-text.ts';
 import {createV2KickoffInputID} from '../src/plugin-v2-kickoff-admission.ts';
-import {SessionStateManager} from '../src/session-state-manager.ts';
 import {
   attachment,
   createNativeKickoffFixture as fixture,
@@ -18,101 +18,52 @@ const checkpoint = (text = 'Admissible summary'): RawMessage => ({
   text,
 });
 
-test('ordinary clean history is saved before compaction and remains usable after restart', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'fixate-ordinary-compaction-'));
+test('a session compacted before goal tracking accepts messages, compaction and goals', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'fixate-untracked-checkpoint-'));
   let f = await fixture(directory);
   try {
-    f.history.set('s', [
-      {id: 'ordinary-1', type: 'user', text: 'First ordinary task'},
-      {id: 'answer-1', type: 'assistant', text: 'First answer'},
-      {id: 'ordinary-2', type: 'user', text: 'Second ordinary task'},
-    ]);
-    expect(await f.context('s', 'compaction')).toHaveLength(3);
-    expect(f.snapshot('s').kickoffInputHistoryKnown).toBe(true);
-    expect(f.snapshot('s').unconfirmedKickoffInputs).toEqual([]);
-    f.history.set('s', [checkpoint()]);
-    expect(await f.context('s', 'generate')).toHaveLength(1);
+    // The host can already hold checkpoints and goal inputs when the plugin has
+    // no state of its own, in the session itself or in a fork of it.
+    for (const sid of ['s', 'fork'])
+      f.history.set(sid, [
+        checkpoint(),
+        {
+          id: `earlier-${sid}`,
+          type: 'user',
+          text: 'Earlier goal',
+          metadata: {
+            fixateOnKickoffInput: {sessionID: 's', inputID: 'earlier-input'},
+          },
+        },
+        {id: `answer-${sid}`, type: 'assistant', text: 'Earlier answer'},
+        {id: `continue-${sid}`, type: 'user', text: 'Continue'},
+      ]);
+    for (const sid of ['s', 'fork']) {
+      for (const kind of ['context', 'compaction', 'generate'] as const)
+        expect(await f.context(sid, kind)).toHaveLength(4);
+      expect((await f.title(sid, 'opaque')).result).toBeUndefined();
+      await f.execute({sessionID: sid, prompt: {text: 'New objective'}});
+      expect(await f.context(sid)).toHaveLength(5);
+    }
+    expect(f.calls).toBe(2);
     const history = f.history;
     await f.dispose();
     f = await fixture(directory, history);
-    expect(await f.context('s')).toHaveLength(1);
+    for (const sid of ['s', 'fork'])
+      expect(await f.context(sid)).toHaveLength(5);
   } finally {
     await f.dispose();
     rmSync(directory, {recursive: true, force: true});
   }
 });
 
-test('a failed earlier history certification cannot undo a later successful checkpoint', async () => {
-  const directory = mkdtempSync(
-    join(tmpdir(), 'fixate-history-certification-'),
-  );
-  let f = await fixture(directory);
-  const entered = deferred();
-  const release = deferred();
-  const persist = SessionStateManager.prototype.persist;
-  let first = true;
-  let earlier: Promise<boolean> | undefined;
+test('an unreadable host history does not reject an ordinary message', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'fixate-unreadable-history-'));
+  const f = await fixture(directory, undefined, {failHistory: true});
   try {
-    SessionStateManager.prototype.persist = async function (sid, commit) {
-      if (sid === 's' && first) {
-        first = false;
-        entered.resolve();
-        await release.promise;
-        return false;
-      }
-      return persist.call(this, sid, commit);
-    };
-    earlier = f.hooks.runtime.persistKickoffInputHistory!('s');
-    await entered.promise;
-    expect(await f.hooks.runtime.persistKickoffInputHistory!('s')).toBe(true);
-    release.resolve();
-    expect(await earlier).toBe(false);
-    expect(f.hooks.runtime.kickoffInputHistoryKnownSessions.has('s')).toBe(
-      true,
-    );
-    expect(f.snapshot('s').kickoffInputHistoryKnown).toBe(true);
-    SessionStateManager.prototype.persist = persist;
-    f.history.set('s', [checkpoint()]);
-    const history = f.history;
-    await f.dispose();
-    f = await fixture(directory, history);
-    expect(await f.context('s')).toHaveLength(1);
-  } finally {
-    release.resolve();
-    await earlier?.catch(() => {});
-    SessionStateManager.prototype.persist = persist;
-    await f.dispose();
-    rmSync(directory, {recursive: true, force: true});
-  }
-});
-
-test('confirmed compaction and its copied fork checkpoint preserve usable history', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'fixate-confirmed-compaction-'));
-  let f = await fixture(directory);
-  try {
-    await f.execute({
-      sessionID: 's',
-      prompt: {text: 'Accepted original', files: [attachment]},
-    });
-    expect(await f.context('s', 'compaction')).toHaveLength(1);
-    const completed = checkpoint();
-    f.history.set('s', [completed]);
-    const copied = {...completed, id: `${createV2KickoffInputID()}_1`};
-    f.history.set('fork', [copied]);
-    f.forks.set('fork', 's');
-    expect(await f.context('fork')).toHaveLength(1);
-    const history = f.history;
-    await f.dispose();
-    f = await fixture(directory, history);
-    f.forks.set('fork', 's');
-    expect(await f.context('s')).toHaveLength(1);
-    expect(await f.context('fork')).toHaveLength(1);
-    await f.execute({
-      sessionID: 'fork',
-      prompt: {text: 'Work using the accepted checkpoint', files: [attachment]},
-    });
-    expect(await f.context('fork', 'compaction')).toHaveLength(2);
-    expect(f.snapshot('fork').kickoffInputHistoryKnown).toBe(true);
+    f.history.set('s', [{id: 'ordinary', type: 'user', text: 'Continue'}]);
+    for (const kind of ['context', 'compaction', 'generate'] as const)
+      expect(await f.context('s', kind)).toHaveLength(1);
   } finally {
     await f.dispose();
     rmSync(directory, {recursive: true, force: true});
@@ -134,7 +85,6 @@ for (const stop of [false, true]) {
       f.history.set('s', [
         {id: 'ordinary', type: 'user', text: 'Earlier task'},
       ]);
-      await f.context('s', 'compaction');
       f.history.set('s', [checkpoint()]);
       const confirm = f.hooks.runtime.confirmKickoffInput!;
       f.hooks.runtime.confirmKickoffInput = async (sid, confirmation) => {
@@ -182,7 +132,7 @@ for (const stop of [false, true]) {
   });
 }
 
-test('a late cancelled input prevents checkpoint replay after summary or cached-summary application', async () => {
+test('compaction leaves out a cancelled input and the session stays usable', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'fixate-late-compaction-'));
   let f = await fixture(directory);
   const entered = deferred();
@@ -191,11 +141,8 @@ test('a late cancelled input prevents checkpoint replay after summary or cached-
   try {
     f.history.set('s', [
       {id: 'ordinary', type: 'user', text: 'A prior accepted task'},
+      {id: 'answer', type: 'assistant', text: 'A prior answer'},
     ]);
-    // The host may finish this model request, or apply a precomputed result,
-    // after another input has arrived. The kept tail is reconstructed from raw
-    // rows when the checkpoint is read, rather than from this hooked request.
-    await f.context('s', 'compaction');
     f.afterPromptHook = async () => {
       entered.resolve();
       await release.promise;
@@ -203,7 +150,7 @@ test('a late cancelled input prevents checkpoint replay after summary or cached-
     command = Promise.resolve(
       f.execute({
         sessionID: 's',
-        prompt: {text: 'Cancelled during summary', files: [attachment]},
+        prompt: {text: 'Cancelled input', files: [attachment]},
       }),
     );
     await entered.promise;
@@ -213,46 +160,53 @@ test('a late cancelled input prevents checkpoint replay after summary or cached-
     );
     release.resolve();
     await expect(command).rejects.toThrow('Goal changed before kickoff');
-    f.history.get('s')!.push({
-      id: 'genuine-followup',
-      type: 'user',
-      text: 'This current input may still run before compaction',
+    const summarized = await f.context('s', 'compaction');
+    expect(summarized).toHaveLength(2);
+    expect(JSON.stringify(summarized)).not.toContain('Cancelled input');
+    // The host keeps the newest rows as text inside its checkpoint.
+    const kept = f.history.get('s')!.map(row => {
+      const label = row.type === 'assistant' ? 'Assistant' : 'User';
+      return `[${label}]: ${row.text}${row.metadata ? '\n[Attached text/plain: required.txt]' : ''}`;
     });
-    expect(await f.context('s')).toHaveLength(2);
-    const notices: string[] = [];
-    f.hooks.runtime.announceKickoffFailure = async (_sid, text) => {
-      notices.push(text);
-    };
-    await expect(f.context('s', 'compaction')).rejects.toThrow(
-      'start a new session and resubmit',
-    );
+    expect(kept.join()).toContain('Cancelled input');
     const completed = checkpoint(
-      '<summary>Safe prefix</summary><recent-context>Cancelled during summary</recent-context>',
+      `<conversation-checkpoint>\n<recent-context>\n${[...kept, '[User]: A later task'].join('\n\n')}\n</recent-context>\n</conversation-checkpoint>`,
     );
-    f.history.set('s', [completed]);
-    f.history.set('fork', [
-      {...completed, id: `${createV2KickoffInputID()}_4`},
+    f.history.set('s', [
+      completed,
+      {id: 'next', type: 'user', text: 'Continue'},
     ]);
-    f.forks.set('fork', 's');
-    for (const sid of ['s', 'fork']) {
-      for (const kind of ['context', 'compaction', 'generate'] as const)
-        await expect(f.context(sid, kind)).rejects.toThrow(
-          'Goal history cannot be compacted or replayed',
-        );
-      expect((await f.title(sid, 'Opaque title with old text')).result).toBe(
-        'Goal',
-      );
+    f.history.set('fork', [
+      {...completed, id: 'copied-checkpoint'},
+      {id: 'fork-next', type: 'user', text: 'Continue'},
+    ]);
+    for (let restart = 0; restart < 2; restart++) {
+      for (const sid of ['s', 'fork'])
+        for (const kind of ['context', 'compaction', 'generate'] as const) {
+          const messages = await f.context(sid, kind);
+          expect(messages).toHaveLength(2);
+          expect(messages[0]).toMatchObject({
+            content: [
+              {
+                text: '<conversation-checkpoint>\n<recent-context>\n[User]: A prior accepted task\n\n[Assistant]: A prior answer\n\n[User]: A later task\n</recent-context>\n</conversation-checkpoint>',
+              },
+            ],
+          });
+        }
+      const history = f.history;
+      await f.dispose();
+      f = await fixture(directory, history);
     }
-    expect(notices).toHaveLength(2); // one passive receipt per affected session
-    expect(notices.every(text => !text.includes('[fixate-on:'))).toBe(true);
-    const history = f.history;
+    await f.execute({sessionID: 's', prompt: {text: 'New objective'}});
+    expect(await f.context('s')).toHaveLength(3);
     await f.dispose();
-    f = await fixture(directory, history);
-    f.forks.set('fork', 's');
-    await expect(f.context('s')).rejects.toThrow('kickoff admission history');
-    await expect(f.context('fork')).rejects.toThrow(
-      'kickoff admission history',
+    // Without host history an opaque title prompt cannot be checked.
+    f = await fixture(directory, f.history, {failHistory: true});
+    expect(JSON.stringify(await f.context('s'))).not.toContain(
+      'Cancelled input',
     );
+    expect((await f.title('s', 'Cancelled input')).result).toBe('Goal');
+    expect((await f.title('other', 'Ordinary task')).result).toBeUndefined();
   } finally {
     release.resolve();
     await command?.catch(() => {});
@@ -261,44 +215,36 @@ test('a late cancelled input prevents checkpoint replay after summary or cached-
   }
 });
 
-test('an existing unknown checkpoint cannot certify itself through compaction or new admission', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'fixate-unknown-checkpoint-'));
-  const f = await fixture(directory);
+test('a checkpoint keeps an accepted kickoff whose first attempt was rejected', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'fixate-retried-checkpoint-'));
+  let f = await fixture(directory);
   try {
-    f.history.set('s', [checkpoint()]);
-    for (const kind of ['context', 'compaction', 'generate'] as const)
-      await expect(f.context('s', kind)).rejects.toThrow(
-        'kickoff admission history is unresolved',
-      );
-    await expect(
-      Promise.resolve(
-        f.execute({
-          sessionID: 's',
-          prompt: {text: 'New objective', files: [attachment]},
-        }),
+    // One kickoff can reach the host twice with the same text: a rejected call
+    // keeps its guard, and the retry gets a new ID.
+    const text = describeKickoffText('Retried input');
+    await f.hooks.runtime.persistKickoffInput!('s', 'rejected', true, text);
+    await f.hooks.runtime.persistKickoffInput!('s', 'retried', true, text);
+    f.history.set('s', [
+      checkpoint(
+        '<conversation-checkpoint>\n<recent-context>\n[User]: Retried input\n</recent-context>\n</conversation-checkpoint>',
       ),
-    ).rejects.toThrow('kickoff admission history is unresolved');
-    expect(f.calls).toBe(0);
-    expect(f.hooks.runtime.kickoffInputHistoryKnownSessions.has('s')).toBe(
-      false,
-    );
-  } finally {
-    await f.dispose();
-    rmSync(directory, {recursive: true, force: true});
-  }
-});
-
-test('an unknown copied-checkpoint ID cannot borrow its parent history', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'fixate-checkpoint-id-'));
-  const f = await fixture(directory);
-  try {
-    f.history.set('s', [{id: 'user', type: 'user', text: 'Ordinary task'}]);
-    await f.context('s', 'compaction');
-    f.forks.set('fork', 's');
-    f.history.set('fork', [{...checkpoint(), id: 'unsupported-fork-id'}]);
-    await expect(f.context('fork')).rejects.toThrow(
-      'kickoff admission history is unresolved',
-    );
+      {id: 'next', type: 'user', text: 'Continue'},
+    ]);
+    expect(JSON.stringify(await f.context('s'))).not.toContain('Retried input');
+    await f.hooks.runtime.confirmKickoffInput!('s', {
+      inputID: 'retried',
+      assertActive: () => {},
+      accepted: () => {},
+    });
+    for (let restart = 0; restart < 2; restart++) {
+      expect(JSON.stringify(await f.context('s'))).toContain('Retried input');
+      f.history.get('s')!.push({id: 'rejected', type: 'user', text: 'x'});
+      expect(await f.context('s')).toHaveLength(2);
+      f.history.get('s')!.pop();
+      const history = f.history;
+      await f.dispose();
+      f = await fixture(directory, history);
+    }
   } finally {
     await f.dispose();
     rmSync(directory, {recursive: true, force: true});
