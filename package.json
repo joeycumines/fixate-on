@@ -1,6 +1,6 @@
 {
   "name": "fixate-on",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "A goal-tracking plugin for OpenCode: holds an objective in context, auto-continues idle sessions, and checks completion claims before settling them.",
   "license": "MIT",
   "author": {
