@@ -24,13 +24,25 @@
 // tracks the active session's store while staying open, ignores other-session
 // traffic, and stops refreshing once genuinely closed.
 
-import {expect, test} from 'bun:test';
+import {afterEach, expect, test} from 'bun:test';
+import {mkdtemp, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import GoalTuiPluginV2 from '../src/tui-v2.ts';
 import {
   encodeGoalToolMetadata,
   type GoalTuiEvent,
   type GoalTuiSnapshot,
 } from '../src/tui-state.ts';
+
+const directories: string[] = [];
+afterEach(async () => {
+  await Promise.all(
+    directories
+      .splice(0)
+      .map(directory => rm(directory, {recursive: true, force: true})),
+  );
+});
 
 // Snapshot helper (satisfies the GoalTuiSnapshot contract)
 
@@ -92,10 +104,16 @@ interface V2Command {
   run: (input?: string, event?: unknown) => void | boolean | Promise<void>;
 }
 
-function createMockContext() {
+async function createMockContext() {
+  const directory = await mkdtemp(join(tmpdir(), 'fixate-v2-live-dashboard-'));
+  directories.push(directory);
   const handlers = new Map<string, (event: unknown) => void>();
   const alertCalls: Array<{alert: AlertRecord; resolve: () => void}> = [];
   const showCalls: Array<{onClose?: () => void}> = [];
+  const selectCalls: Array<{
+    title: string;
+    options: Array<{title: string; value: string; description?: string}>;
+  }> = [];
   const toasts: {variant?: string; title?: string; message: string}[] = [];
   let clearCalls = 0;
   let capturedCommands: V2Command[] = [];
@@ -122,7 +140,10 @@ function createMockContext() {
     },
     confirm: async () => true, // unused by dashboard
     prompt: async () => undefined, // unused by dashboard
-    select: async () => undefined, // unused by dashboard
+    select: async (opts: (typeof selectCalls)[number]) => {
+      selectCalls.push(opts);
+      return undefined;
+    },
     show: (_render: () => unknown, onClose?: () => void) => {
       const prev = showCalls.at(-1);
       showCalls.push({onClose});
@@ -136,7 +157,8 @@ function createMockContext() {
   };
 
   const ctx = {
-    options: {logLevel: 'error'},
+    options: {logLevel: 'error', workspaceDirectory: directory},
+    location: {directory},
     client: {
       session: {
         synthetic: async () => ({}),
@@ -200,6 +222,7 @@ function createMockContext() {
       if (cur) cur.resolve();
     },
     showCount: () => showCalls.length,
+    selections: () => selectCalls,
     clearCount: () => clearCalls,
     replaceDialog: () => dialog.show(() => undefined),
     hasSubscription: (type: string) => handlers.has(type),
@@ -233,9 +256,48 @@ function createMockContext() {
   };
 }
 
+test('focus choices put automatic wait conditions before long objectives', async () => {
+  const h = await createMockContext();
+  const dispose = await GoalTuiPluginV2.setup(h.stub);
+  try {
+    const cases = [
+      ['recovery', 'paused: awaiting idle'],
+      [
+        'background completion unreported',
+        'paused: awaiting background completion',
+      ],
+      ['queued', 'paused: queued'],
+      ['explicit pause', 'paused'],
+    ];
+    h.emitEvents(
+      cases.map(([stopReason], index) =>
+        makeEvent({
+          snapshot: makeSnapshot({
+            goalId: `choice-${index}`,
+            condition:
+              'A long objective that fills the host choice row before its inline description',
+            status: 'paused',
+            stopReason,
+          }),
+        }),
+      ),
+    );
+    await h.find('fixate-on.focus')!.run();
+    const choices = h.selections().at(-1)!.options;
+    for (const [index, [, label]] of cases.entries()) {
+      expect(choices[index].title).toStartWith(
+        `${index + 1}. [${label}] choice-${index} A long objective`,
+      );
+      expect(choices[index].value).toBe(`choice-${index}`);
+    }
+  } finally {
+    dispose();
+  }
+});
+
 test('companion disposal closes its receipt without clearing a replacement dialog', async () => {
   for (const replaced of [false, true]) {
-    const host = createMockContext();
+    const host = await createMockContext();
     const dispose = await GoalTuiPluginV2.setup(host.stub);
     try {
       host.emitReceipt();
@@ -252,22 +314,14 @@ test('companion disposal closes its receipt without clearing a replacement dialo
   }
 });
 
-// Drain alert promise-resolution microtasks so close state settles
-// deterministically before asserting on subsequent behavior.
-// Macrotask FLUSH (0 ms), not a timing guess: yields so already-scheduled
-// macrotasks run. Deliberate — do not "convert" to waitFor (there is no
-// condition to await; the point is to drain the queue).
-const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
-
 test('live dashboard tracks active-session events, stays open while replaced, and stops when closed', async () => {
-  const h = createMockContext();
+  const h = await createMockContext();
   const dispose = await GoalTuiPluginV2.setup(h.stub);
   try {
     // 0. Open the dashboard with an empty store → show #1 (dialog.show).
     const dash = h.find('fixate-on.dashboard')!;
     expect(dash).toBeTruthy();
     await dash.run();
-    await flush();
     expect(h.showCount()).toBe(1);
 
     // 1. A create event lands for the active session → live refresh (show #2).
@@ -283,7 +337,6 @@ test('live dashboard tracks active-session events, stays open while replaced, an
         }),
       }),
     ]);
-    await flush();
     expect(h.showCount()).toBe(2);
 
     // 2. A transition event for the same session → ANOTHER refresh (show #3).
@@ -305,7 +358,6 @@ test('live dashboard tracks active-session events, stays open while replaced, an
         },
       }),
     ]);
-    await flush();
     expect(h.showCount()).toBe(3);
 
     // 3. Traffic for a DIFFERENT session must NOT refresh the live dashboard.
@@ -320,13 +372,11 @@ test('live dashboard tracks active-session events, stays open while replaced, an
         }),
       }),
     ]);
-    await flush();
     expect(h.showCount()).toBe(3); // no repaint for other session
 
     // 4. A GENUINE user close (onClose of the current show) closes the
     // dashboard. Subsequent events for the active session do NOT revive it.
     h.closeCurrentShow();
-    await flush();
     h.emitEvents([
       makeEvent({
         kind: 'transition',
@@ -344,7 +394,6 @@ test('live dashboard tracks active-session events, stays open while replaced, an
         },
       }),
     ]);
-    await flush();
     expect(h.showCount()).toBe(3); // closed → no show #4
   } finally {
     dispose();

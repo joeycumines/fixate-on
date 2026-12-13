@@ -1,5 +1,10 @@
 /** Passive command receipts. OpenCode synthetic messages are executable input. */
 
+// CommandInfo exposes only name and description. The user can rename the
+// command, and the built-in command accepts a different set of arguments.
+export const GOAL_COMMAND_DESCRIPTION =
+  'Set or manage the persistent thread goal [status|pause|resume|clear|list|history]';
+
 export interface GoalCommandOutput {
   id: string;
   sessionID: string;

@@ -167,7 +167,7 @@ for (const stop of [false, true]) {
 }
 
 for (const method of ['prompt', 'synthetic'] as const) {
-  test(`a stop during ${method} preparation cannot reach the model or compaction`, async () => {
+  test(`a stop during ${method} preparation cannot reach the model or a compaction summary`, async () => {
     const directory = mkdtempSync(join(tmpdir(), 'fixate-host-preparation-'));
     const f = await fixture(directory);
     const entered = deferred();
@@ -199,9 +199,7 @@ for (const method of ['prompt', 'synthetic'] as const) {
       );
       expect(f.history.get('s')).toHaveLength(1); // The host may retain an inert receipt.
       await expect(f.context('s')).rejects.toThrow('Cancelled goal kickoff');
-      await expect(f.context('s', 'compaction')).rejects.toThrow(
-        'Goal history cannot be compacted or replayed',
-      );
+      expect(await f.context('s', 'compaction')).toEqual([]);
       const generated = await f.context('s', 'generate', [
         {
           role: 'user',
@@ -514,7 +512,7 @@ for (const damage of [
   'erased-directory',
   'erased-after-compaction',
 ] as const) {
-  test(`lost admission history stays denied after ${damage} and a new native command`, async () => {
+  test(`lost admission records do not block the session after ${damage}`, async () => {
     const directory = mkdtempSync(
       join(tmpdir(), 'fixate-admission-lost-history-'),
     );
@@ -590,29 +588,30 @@ for (const damage of [
           },
         ]);
       }
-      const guardedSession =
-        damage === 'erased-after-compaction' ? 'fork' : 's';
       f = await fixture(directory, history);
-      await expect(f.context(guardedSession)).rejects.toThrow(
-        'Cancelled goal kickoff',
-      );
-      await expect(
-        Promise.resolve(
-          f.execute({
-            sessionID: 's',
-            prompt: {text: 'genuinely new task', files: [attachment]},
-          }),
-        ),
-      ).rejects.toThrow();
-      expect(f.calls).toBe(0);
-      expect(f.hooks.runtime.kickoffInputHistoryKnownSessions.has('s')).toBe(
-        false,
-      );
-      await f.dispose();
-      f = await fixture(directory, history);
-      await expect(f.context(guardedSession)).rejects.toThrow(
-        'Cancelled goal kickoff',
-      );
+      for (const sid of history.keys()) {
+        for (const kind of ['context', 'compaction', 'generate'] as const)
+          expect(await f.context(sid, kind)).toHaveLength(1);
+        history.get(sid)!.push({
+          id: `msg_continue_${sid}`,
+          type: 'user',
+          text: 'Continue',
+        });
+        expect(await f.context(sid)).toHaveLength(2);
+      }
+      const replacement = f.execute({
+        sessionID: 's',
+        prompt: {text: 'genuinely new task', files: [attachment]},
+      });
+      if (damage === 'invalid-json' || damage === 'unsupported-version') {
+        // The file may hold archived results, so goals wait for its repair.
+        await expect(Promise.resolve(replacement)).rejects.toThrow('NOT SAVED');
+        expect(f.calls).toBe(0);
+      } else {
+        await replacement;
+        expect(f.calls).toBe(1);
+        expect(await f.context('s')).toHaveLength(3);
+      }
     } finally {
       release.resolve();
       await command?.catch(() => {});
@@ -622,7 +621,7 @@ for (const damage of [
   });
 }
 
-test('disabling persistence permits local admission but cannot certify old inputs after restart', async () => {
+test('memory-only goals keep earlier inputs and accept new goals after a restart', async () => {
   const directory = mkdtempSync(
     join(tmpdir(), 'fixate-admission-memory-only-'),
   );
@@ -636,16 +635,13 @@ test('disabling persistence permits local admission but cannot certify old input
     const history = f.history;
     await f.dispose();
     f = await fixture(directory, history, {persistState: false});
-    await expect(f.context('s')).rejects.toThrow('Cancelled goal kickoff');
-    await expect(
-      Promise.resolve(
-        f.execute({
-          sessionID: 's',
-          prompt: {text: 'new task', files: [attachment]},
-        }),
-      ),
-    ).rejects.toThrow('Previous kickoff admission history is unavailable');
-    expect(f.calls).toBe(0);
+    expect(await f.context('s')).toHaveLength(1);
+    await f.execute({
+      sessionID: 's',
+      prompt: {text: 'new task', files: [attachment]},
+    });
+    expect(f.calls).toBe(1);
+    expect(await f.context('s')).toHaveLength(2);
   } finally {
     await f.dispose();
     rmSync(directory, {recursive: true, force: true});
@@ -815,28 +811,24 @@ test('an accepted input with a failed admission receipt is paused without automa
   }
 });
 
-test('the unconfirmed-input cap refuses new admission without forgetting old guards', async () => {
+test('a full set of unconfirmed inputs drops its oldest entry to admit a new goal', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'fixate-admission-bound-'));
   const f = await fixture(directory);
   try {
-    const ids = new Set(
-      Array.from(
-        {length: MAX_UNCONFIRMED_KICKOFF_INPUTS},
-        (_, index) => `msg_old_${index}`,
-      ),
+    const ids = new Map(
+      Array.from({length: MAX_UNCONFIRMED_KICKOFF_INPUTS}, (_, index) => [
+        `msg_old_${index}`,
+        undefined,
+      ]),
     );
     f.hooks.runtime.unconfirmedKickoffInputs.set('s', ids);
-    await expect(
-      Promise.resolve(
-        f.execute({
-          sessionID: 's',
-          prompt: {text: 'inspect requirements', files: [attachment]},
-        }),
-      ),
-    ).rejects.toThrow('too many unconfirmed goal inputs');
-    expect(f.calls).toBe(0);
-    expect(ids.size).toBe(MAX_UNCONFIRMED_KICKOFF_INPUTS);
-    expect(ids.has('msg_old_0')).toBe(true);
+    await f.execute({
+      sessionID: 's',
+      prompt: {text: 'inspect requirements', files: [attachment]},
+    });
+    expect(f.calls).toBe(1);
+    expect(ids.has('msg_old_0')).toBe(false);
+    expect(ids.size).toBe(MAX_UNCONFIRMED_KICKOFF_INPUTS - 1);
   } finally {
     await f.dispose();
     rmSync(directory, {recursive: true, force: true});

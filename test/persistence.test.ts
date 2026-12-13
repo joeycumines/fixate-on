@@ -1,5 +1,5 @@
 import {afterEach, beforeEach, describe, expect, test} from 'bun:test';
-import {mkdtemp, rm} from 'node:fs/promises';
+import {copyFile, mkdtemp, rm} from 'node:fs/promises';
 import {
   deserializeGoal,
   deserializeResult,
@@ -914,8 +914,7 @@ function makeDurableManager(dir: string): {
   statePath: string;
   ledgerPath: string;
 } {
-  const statePath = join(dir, 'state.json');
-  const ledgerPath = join(dir, 'state.json.ledger.jsonl');
+  const {statePath, ledgerPath} = sessionStatePaths(dir, 's1');
   // The persistence callback below reads the manager it is being constructed
   // with, so the reference is circular: a `const` cannot be built from its own
   // initialiser, and `let` assigned once is exactly what `prefer-const` objects
@@ -950,6 +949,69 @@ function makeDurableManager(dir: string): {
   self.manager = manager;
   return {manager, statePath, ledgerPath};
 }
+
+test('a cumulative checkpoint survives older ledger entries and a later uncheckpointed notice', async () => {
+  const {manager, statePath, ledgerPath} = makeDurableManager(tmpDir);
+  const machine = manager.createGoal('s1', 'Track cumulative progress', {});
+  await manager.persist('s1');
+  const baseline = {...machine.state.usage};
+  await machine.updateCumulativeUsage(
+    {...baseline, input: 180, output: 20},
+    baseline,
+  );
+  await manager.persist('s1');
+  const checkpoint = await Bun.file(statePath).text();
+  const restore = async () =>
+    (await recoverState(statePath, ledgerPath)).goals[0];
+  const saved = await restore();
+  expect(saved.lastSessionUsage).toMatchObject({input: 180, output: 20});
+  expect(saved.usage).toMatchObject({input: 180, output: 20});
+  await machine.mutate(
+    g => {
+      g.pendingNotices.push({
+        kind: 'usage-baseline',
+        message: 'Resumed accounting',
+        timestamp: Date.now(),
+      });
+    },
+    {source: 'idle-handler', detail: 'Usage notice', skipRevision: true},
+  );
+  await Bun.write(statePath, checkpoint);
+  const after = await restore();
+  expect(after.pendingNotices.map(n => n.message)).toContain(
+    'Resumed accounting',
+  );
+  expect(after.lastSessionUsage).toEqual(saved.lastSessionUsage);
+});
+
+test('recovery of earlier snapshots preserves spent context even when the wall clock went backwards', async () => {
+  const goal = createGoalState('s1', 'Resume before recharging');
+  const {statePath, ledgerPath} = sessionStatePaths(tmpDir, 's1');
+  await ensureSessionDir(tmpDir, 's1');
+  await appendWalEntry(
+    ledgerPath,
+    createCommittedEntry(
+      goal,
+      {
+        source: 'create_goal',
+        goalId: goal.goalId,
+        fromStatus: 'active',
+        toStatus: 'active',
+        stopReason: '',
+        blockedReason: '',
+        detail: 'Started work',
+      },
+      ledgerPath,
+    ),
+  );
+  goal.updatedAt -= 1000;
+  goal.totalTokens = 235;
+  goal.usage.input = 235;
+  await writeStateFile(statePath, [goal], [], []);
+  const [restored] = (await recoverState(statePath, ledgerPath)).goals;
+  expect(restored.totalTokens).toBe(235);
+  expect(restored.usage.input).toBe(235);
+});
 
 test('clearSession is durable across restart (create -> persist -> clear -> recover = zero goals)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'goal-clear-dur-'));
@@ -1039,6 +1101,37 @@ test('replaceGoals replaces only the FOCUSED goal and leaves the others running'
     ).toBe(true);
   } finally {
     await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('ordered replacement keeps its position in both the checkpoint and replay from a stale snapshot', async () => {
+  const {manager, statePath, ledgerPath} = makeDurableManager(tmpDir);
+  const head = manager.createGoal('s1', 'Draft', {});
+  for (const objective of ['Revise', 'Submit']) {
+    const step = manager.createGoal('s1', objective, {});
+    await step.transition('paused', {
+      source: 'slash-command',
+      stopReason: 'queued',
+    });
+  }
+  manager.addOrderedSession('s1');
+  await manager.focusGoal('s1', head.state.goalId);
+  await manager.persist('s1');
+  const stale = join(tmpDir, 'previous.json');
+  await copyFile(statePath, stale);
+
+  await manager.replaceGoals('s1', 'Redraft', {});
+
+  for (const path of [stale, statePath]) {
+    const recovered = await recoverState(path, ledgerPath);
+    expect(recovered.sessionOrdered).toEqual(['s1']);
+    expect(
+      recovered.goals.map(g => [g.condition, g.status, g.stopReason]),
+    ).toEqual([
+      ['Redraft', 'active', ''],
+      ['Revise', 'paused', 'queued'],
+      ['Submit', 'paused', 'queued'],
+    ]);
   }
 });
 

@@ -1,6 +1,6 @@
 /**
  * Wall-clock fallback timer for host environments that do not emit idle events.
- * Manages interval scheduling and serializes ticks to prevent overlapping sweeps.
+ * Manages interval scheduling and serializes work per session.
  */
 
 export interface IdlePoller {
@@ -10,27 +10,33 @@ export interface IdlePoller {
 
 export function createIdlePoller(
   intervalMs: number,
-  tick: () => Promise<void>,
+  sessions: () => Iterable<string>,
+  tick: (sessionID: string) => Promise<void>,
 ): IdlePoller {
   let timer: ReturnType<typeof setInterval> | null = null;
-  let running = false;
+  // A transcript read or completion judge can span many intervals. Only
+  // that session must wait, including on the next sweep.
+  const running = new Set<string>();
+  const runSession = async (id: string): Promise<void> => {
+    if (running.has(id)) return;
+    running.add(id);
+    try {
+      await tick(id);
+    } catch {
+      // Retry this session on the next interval.
+    } finally {
+      running.delete(id);
+    }
+  };
 
   const runTick = async (): Promise<void> => {
-    if (running) return;
-    running = true;
-    try {
-      await tick();
-    } catch {
-      // Individual tick failures must not terminate the poller loop.
-    } finally {
-      running = false;
-    }
+    await Promise.all([...sessions()].map(runSession));
   };
 
   return {
     start(): void {
       if (timer) return;
-      timer = setInterval(() => void runTick(), intervalMs);
+      timer = setInterval(runTick, intervalMs);
       // Allow process exit even if timer is active.
       (timer as unknown as {unref?: () => void}).unref?.();
     },

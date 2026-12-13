@@ -168,6 +168,7 @@ describe('executeDecision natural-stop triage', () => {
 
     let promptCalls = 0;
     let verifierCalls = 0;
+    let submittedRequest: unknown;
     let generateCalls = 0;
     const deps: HookDeps = {
       getSessionContext: () => session,
@@ -197,8 +198,9 @@ describe('executeDecision natural-stop triage', () => {
           candidate: 'abc1234',
           fingerprint: 'fp1',
         }),
-        runVerifier: async () => {
+        runVerifier: async input => {
           verifierCalls++;
+          submittedRequest = input.sessionEvidence?.updateGoal;
           return {
             verdict: {
               schema_version: 1,
@@ -224,6 +226,7 @@ describe('executeDecision natural-stop triage', () => {
 
     expect(generateCalls).toBe(1);
     expect(verifierCalls).toBe(1);
+    expect(submittedRequest).toBeUndefined();
     expect(promptCalls).toBe(0);
     expect(machine.snapshot().status).toBe('complete');
     expect(removed).toEqual(['g1']);
@@ -1216,7 +1219,7 @@ describe('v2 session.hook("generate") prompt-cache parity', () => {
     runtime.sessionGoals.set('s-seq', [g1, g2]);
     runtime.focusedGoalId.set('s-seq', g1.state.goalId);
     runtime.sessionOrdered.add('s-seq');
-    const promoted = await autoPromoteOwned({runtime} as never, 's-seq');
+    const promoted = await autoPromoteOwned({runtime} as never, 's-seq', g1);
     expect(promoted).toBe(g2);
     expect(g2.snapshot().status).toBe('active');
     expect(g2.snapshot().lastTriagedAssistantMessageID).toBe('msg-step1-done');

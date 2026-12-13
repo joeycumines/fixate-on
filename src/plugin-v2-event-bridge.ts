@@ -10,9 +10,11 @@
  * into plugin-v2.ts.
  */
 
+import type {createV2Activity} from './plugin-v2-activity.ts';
 import {GOAL_TUI_METADATA_KEY} from './tui-state.ts';
 import type {PluginHooks} from './hooks.ts';
 import type {RuntimeState} from './session-runtime.ts';
+import {retirePendingSteer} from './human-turn.ts';
 import {
   consumeInboxPayload,
   recordInboxPayload,
@@ -20,10 +22,12 @@ import {
 } from './session-runtime.ts';
 import {
   blockingBackgroundJobKeys,
-  extractInboxMessage,
-  isSameWorkspaceLocation,
   MAX_BACKGROUND_WAIT_MS,
   nextDeferralOnBlockedIdle,
+} from './background-deferral.ts';
+import {
+  extractInboxMessage,
+  isSameWorkspaceLocation,
   shouldSuppressTrailingIdle,
   type IdleHandledRecord,
 } from './plugin-v2-helpers.ts';
@@ -38,6 +42,7 @@ import type {RecentKickoffTextTracker} from './plugin-v2-command.ts';
 
 /** Minimal shape of a v2 host event consumed by the bridge. */
 export interface V2EventLike {
+  created?: number;
   id?: string;
   type: string;
   location?: {directory?: string; workspaceID?: string} | null;
@@ -49,6 +54,7 @@ export interface V2EventBridgeDeps {
     event?: {subscribe?: () => AsyncIterable<V2EventLike>};
   };
   hooks: PluginHooks & {runtime?: RuntimeState};
+  activity?: ReturnType<typeof createV2Activity>;
   /** Per-session idle turn state shared with the experimental.idle hook. */
   idleStateBySession: Map<string, IdleHandledRecord>;
   /** Last observed turn signature per session (trailing-idle dedup). */
@@ -76,6 +82,19 @@ export async function mapV2EventToHandlers(
   if (!ev || typeof ev.type !== 'string') return 'suppressed';
   if (!isSameWorkspaceLocation(ev.location, deps.locationDirectory))
     return 'suppressed';
+  // Bus events and native command invocations use the server clock. Only
+  // events have a durable sequence, so it cannot order them against a command.
+  const created =
+    typeof ev.created === 'number' &&
+    Number.isSafeInteger(ev.created) &&
+    ev.created > 0
+      ? ev.created
+      : undefined;
+  const chat: PluginHooks['chat.message'] =
+    created !== undefined && hooks['chat.message']
+      ? (input, output) =>
+          hooks['chat.message']!({...input, eventCreatedAt: created}, output)
+      : hooks['chat.message'];
   const data = ev.data ?? {};
   const sessionID = getV2EventSessionID(data) ?? '';
   // Session state is session-scoped: a process that cannot drive this session
@@ -86,6 +105,15 @@ export async function mapV2EventToHandlers(
     !sessionID ||
     !hooks.runtime?.canDriveSession ||
     hooks.runtime.canDriveSession(sessionID) !== false;
+  if (sessionID && canDriveSession) {
+    // An undo also ends the idle that a delayed continuation relies on.
+    if (
+      ev.type === 'session.execution.started' ||
+      ev.type === 'session.revert.staged'
+    )
+      deps.activity?.executionStarted(sessionID);
+    if (ev.type === 'session.deleted') deps.activity?.clear(sessionID);
+  }
   if (deps.eventLogPath) {
     try {
       const {appendFileSync} = await import('node:fs');
@@ -126,7 +154,7 @@ export async function mapV2EventToHandlers(
     } else {
       try {
         await synthesizeChatMessageFromAdmitted(
-          hooks['chat.message'],
+          chat,
           data,
           deps.recentKickoffTexts,
         );
@@ -174,12 +202,10 @@ export async function mapV2EventToHandlers(
         !deps.recentKickoffTexts.matches(sessionID, message.text)
       ) {
         try {
-          await synthesizeChatMessageFromText(
-            hooks['chat.message'],
-            sessionID,
-            message.text,
-            {inputID, delivery: 'steer'},
-          );
+          await synthesizeChatMessageFromText(chat, sessionID, message.text, {
+            inputID,
+            delivery: 'steer',
+          });
         } catch {
           /* steering failures must not break the event loop */
         }
@@ -199,6 +225,46 @@ export async function mapV2EventToHandlers(
   ) {
     deps.idleStateBySession.delete(sessionID);
   }
+  // A native idle can already have driven the next turn. Suppress duplicate
+  // work below, but still acknowledge the completed execution.
+  if (
+    ev.type === 'session.execution.succeeded' &&
+    sessionID &&
+    canDriveSession
+  ) {
+    const runtime = hooks.runtime;
+    for (const machine of runtime?.sessionGoals.get(sessionID) ?? []) {
+      if (!machine.state.executionFailures) continue;
+      const epoch = machine.currentControlEpoch;
+      await machine
+        .mutate(
+          goal => {
+            goal.promptFailures = Math.max(
+              0,
+              goal.promptFailures - (goal.executionFailures ?? 0),
+            );
+            delete goal.executionFailures;
+          },
+          {
+            source: 'idle-handler',
+            detail: 'Host execution succeeded',
+            skipRevision: true,
+            guard: goal =>
+              !!goal.executionFailures &&
+              (goal.status === 'active' || goal.finalizing) &&
+              machine.currentControlEpoch === epoch &&
+              machine.acceptsHostInput(created) &&
+              !runtime?.disposed &&
+              runtime?.canDriveSession?.(sessionID) !== false &&
+              runtime?.sessionGoals.get(sessionID)?.includes(machine) === true,
+          },
+        )
+        .catch(() => {
+          // A failed ledger append leaves the in-memory reset unrecorded.
+          // Keep processing the other goals and the idle for this execution.
+        });
+    }
+  }
   if (
     ev.type === 'session.execution.succeeded' &&
     sessionID &&
@@ -215,8 +281,45 @@ export async function mapV2EventToHandlers(
     return 'suppressed';
   }
 
-  // Record inbox delivery mode on released 2.x (through v2.2.5), which emits
-  // session.inbox.enqueued / delivery.changed instead of session.input.*.
+  // Early v2 releases need execution success as their only event fallback.
+  // Do not hold the event stream while a successor or a control is running.
+  if (
+    ev.type === 'session.execution.succeeded' &&
+    sessionID &&
+    canDriveSession &&
+    deps.activity
+  ) {
+    void deps.activity
+      .prepareSessionIdle(sessionID, 'after-execution')
+      .then(current => {
+        if (
+          !current?.() ||
+          deps.isStopped() ||
+          hooks.runtime?.backgroundDeferrals?.has(sessionID)
+        )
+          return;
+        return hooks.event?.(
+          {type: ev.type, sessionID, id: ev.id, properties: data},
+          current,
+        );
+      })
+      .catch(() => {});
+    return 'handled';
+  }
+
+  if (ev.type === 'session.inbox.cancelled' && sessionID && canDriveSession) {
+    const {id} = resolveInputDeliveryFields(data, ev.type, sessionID);
+    const {runtime} = hooks;
+    if (runtime && id) {
+      retirePendingSteer(runtime, sessionID, id);
+      consumeInboxPayload(runtime, sessionID, id);
+      runtime.steeredInputMessageIDs.get(sessionID)?.delete(id);
+      runtime.queuedInputMessageIDs.get(sessionID)?.delete(id);
+      runtime.surfacedQueuedMessageIDs.get(sessionID)?.delete(id);
+    }
+  }
+
+  // Both 2.x inbox implementations can promote, demote and cancel pending inputs.
   if (
     (ev.type === 'session.inbox.enqueued' ||
       ev.type === 'session.inbox.delivery.changed') &&
@@ -251,25 +354,24 @@ export async function mapV2EventToHandlers(
       } else if (routable && message) {
         // Initially-steered items synthesize immediately as before.
         try {
-          await synthesizeChatMessageFromText(
-            hooks['chat.message'],
-            sessionID,
-            message.text,
-            {
-              inputID: inboxID,
-              ...((data.item as {delivery?: unknown})?.delivery
-                ? {delivery: (data.item as {delivery: unknown}).delivery}
-                : {}),
-            },
-          );
+          await synthesizeChatMessageFromText(chat, sessionID, message.text, {
+            inputID: inboxID,
+            ...((data.item as {delivery?: unknown})?.delivery
+              ? {delivery: (data.item as {delivery: unknown}).delivery}
+              : {}),
+          });
         } catch {
           /* steering failures must not break the event loop */
         }
       }
-    } else if (
-      ev.type === 'session.inbox.delivery.changed' &&
-      delivery === 'steer'
-    ) {
+    } else if (delivery === 'queue') {
+      const turn = retirePendingSteer(hooks.runtime, sessionID, inboxID);
+      if (turn?.text)
+        recordInboxPayload(hooks.runtime, sessionID, inboxID, {
+          text: turn.text,
+          synthetic: false,
+        });
+    } else if (delivery === 'steer') {
       // Genuine queue→steer promotion: the host sends no text, so use
       // the payload retained at enqueue time. Synthesize at most once.
       const retained = consumeInboxPayload(hooks.runtime, sessionID, inboxID);
@@ -279,12 +381,10 @@ export async function mapV2EventToHandlers(
         !deps.recentKickoffTexts.matches(sessionID, retained.text)
       ) {
         try {
-          await synthesizeChatMessageFromText(
-            hooks['chat.message'],
-            sessionID,
-            retained.text,
-            {inputID: inboxID, delivery: 'steer'},
-          );
+          await synthesizeChatMessageFromText(chat, sessionID, retained.text, {
+            inputID: inboxID,
+            delivery: 'steer',
+          });
         } catch {
           /* steering failures must not break the event loop */
         }
@@ -294,25 +394,31 @@ export async function mapV2EventToHandlers(
 
   // Forward the event to the v1 event hook (idle, usage, delivery, ...).
   try {
-    await hooks.event?.({
-      type: ev.type,
-      sessionID,
-      id: ev.id,
-      properties: data,
-    } as never);
+    await hooks.event?.(
+      {
+        type: ev.type,
+        sessionID,
+        id: ev.id,
+        properties: data,
+      },
+      undefined,
+      created !== undefined
+        ? machine =>
+            machine.acceptsHostInput(created) &&
+            (ev.type !== 'session.execution.failed' ||
+              !machine.state.continuationClaim ||
+              machine.state.lastContinueAt <= created)
+        : undefined,
+    );
   } catch {
     /* best-effort event dispatch */
   }
   return 'handled';
 }
 
-/**
- * Drives the v2 event stream until stopped or the stream ends, mapping each
- * event through mapV2EventToHandlers. Mirrors the original in-loop
- * Promise.race against the stop signal so dispose unblocks immediately.
- */
 export interface ExperimentalIdleBridgeDeps {
   hooks: PluginHooks & {runtime?: RuntimeState};
+  activity?: ReturnType<typeof createV2Activity>;
   /** Per-session idle turn state shared with the event stream bridge. */
   idleStateBySession: Map<string, IdleHandledRecord>;
   /** Last observed turn signature per session (trailing-idle dedup). */
@@ -333,6 +439,10 @@ export async function bridgeExperimentalIdle(
   deps: ExperimentalIdleBridgeDeps,
 ): Promise<void> {
   const runtime = deps.hooks.runtime;
+  if (runtime?.disposed || runtime?.canDriveSession?.(sessionID) === false)
+    return;
+  const nativeIdle = deps.activity?.idle(sessionID);
+  if (nativeIdle?.() === false) return;
   const jobKeys = blockingBackgroundJobKeys(background, sessionID);
   if (jobKeys.length > 0) {
     deps.idleStateBySession.set(sessionID, {
@@ -368,11 +478,19 @@ export async function bridgeExperimentalIdle(
     } else {
       runtime?.backgroundDeferrals?.set(sessionID, deferral);
     }
+    const refreshed = runtime?.refreshBackgroundDeferral
+      ? await runtime.refreshBackgroundDeferral(sessionID)
+      : runtime?.backgroundDeferrals?.get(sessionID);
     if (
-      now - deferral.since >= MAX_BACKGROUND_WAIT_MS &&
-      runtime?.escalateBackgroundDeferral
+      refreshed &&
+      runtime?.backgroundDeferrals?.get(sessionID) === refreshed &&
+      Date.now() - refreshed.since >= MAX_BACKGROUND_WAIT_MS &&
+      nativeIdle?.() !== false
     ) {
-      await runtime.escalateBackgroundDeferral(sessionID);
+      await runtime.escalateBackgroundDeferral?.(
+        sessionID,
+        nativeIdle ?? (() => true),
+      );
     }
     return;
   }
@@ -388,20 +506,25 @@ export async function bridgeExperimentalIdle(
     backgroundBlocked: false,
   });
   try {
-    await deps.hooks.event?.({
-      type: 'session.idle',
-      sessionID,
-      id: `v2-exp-idle:${sessionID}:${deps.nextIdleSeq()}`,
-      properties: {},
-    });
+    await deps.hooks.event?.(
+      {
+        type: 'session.idle',
+        sessionID,
+        id: `v2-exp-idle:${sessionID}:${deps.nextIdleSeq()}`,
+        properties: {},
+      },
+      nativeIdle,
+    );
   } finally {
-    const postSignature =
-      deps.lastObservedTurnBySession.get(sessionID) ?? preSignature;
-    deps.idleStateBySession.set(sessionID, {
-      turnSignature: postSignature,
-      ts: Date.now(),
-      backgroundBlocked: false,
-    });
+    if (nativeIdle?.() !== false) {
+      const postSignature =
+        deps.lastObservedTurnBySession.get(sessionID) ?? preSignature;
+      deps.idleStateBySession.set(sessionID, {
+        turnSignature: postSignature,
+        ts: Date.now(),
+        backgroundBlocked: false,
+      });
+    }
   }
 }
 
@@ -411,17 +534,31 @@ export async function runV2EventLoop(deps: V2EventBridgeDeps): Promise<void> {
     const stream = deps.ctx.event.subscribe();
     const iterator = stream[Symbol.asyncIterator]();
     deps.setEventIterator?.(iterator);
-    while (!deps.isStopped()) {
-      const result = await Promise.race([
-        iterator.next(),
-        deps.stopSignal.then(
-          () => ({done: true, value: undefined}) as IteratorResult<V2EventLike>,
-        ),
-      ]);
+    // Racing every read against the same pending promise retains each race
+    // until shutdown. Only the current read needs to be interruptible.
+    let cancelRead: (() => void) | undefined;
+    let stopped = false;
+    void deps.stopSignal.then(() => {
+      stopped = true;
+      cancelRead?.();
+    });
+    while (!stopped && !deps.isStopped()) {
+      const result = await new Promise<IteratorResult<V2EventLike>>(
+        (resolve, reject) => {
+          cancelRead = () => resolve({done: true, value: undefined});
+          iterator.next().then(resolve, reject);
+        },
+      );
+      cancelRead = undefined;
       if (result.done) break;
       const ev = result.value;
       if (deps.isStopped()) break;
-      await mapV2EventToHandlers(ev, deps);
+      try {
+        await mapV2EventToHandlers(ev, deps);
+      } catch {
+        // Only the iterator ending can close the shared subscription. An
+        // individual handler failure must not silence other sessions.
+      }
     }
   } catch {
     /* stream closed or errored */

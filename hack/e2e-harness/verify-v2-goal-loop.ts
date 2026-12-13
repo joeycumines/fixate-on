@@ -1,5 +1,5 @@
 import {existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
-import {dirname, join, resolve} from 'node:path';
+import {dirname, isAbsolute, join, resolve, sep} from 'node:path';
 
 const HARNESS_DIR = import.meta.dir;
 const REPO_ROOT = resolve(HARNESS_DIR, '..', '..');
@@ -341,6 +341,35 @@ async function bootServe(opencode2Bin: string, serveCwd: string, env: Record<str
   };
 }
 
+// The host merges system plugins even with isolated HOME and XDG roots.
+// A different plugin's warning cannot establish whether this one loaded.
+function checkPluginWarnings(stderr: string) {
+  const warnings = stderr.split('\n').filter(line => line.includes('configured plugin path must be a directory'));
+  const external = new Set<string>();
+  for (const line of warnings) {
+    const match = line.match(/\btarget=(?:"([^"]+)"|(\S+))/);
+    const target = match?.[1] ?? match?.[2];
+    assert(target && isAbsolute(target) && !resolve(target).startsWith(REPO_ROOT + sep),
+      `plugin directory warning emitted: ${line}`);
+    external.add(target);
+  }
+  for (const target of external) console.warn('Host reported an external plugin file:', target);
+}
+
+async function checkLocalPlugin(server: Awaited<ReturnType<typeof bootServe>>, directory: string) {
+  const query = new URLSearchParams({'location[directory]': directory});
+  const response = await fetch(`${server.baseUrl}/api/plugin?${query}`, {headers: server.headers});
+  assert(response.ok, `plugin.list failed: ${response.status}`);
+  const {data} = (await response.json()) as {data: Array<{
+    id?: string; source: {type: string; path?: string};
+    state: {status: string}; features: {server?: boolean; tui?: boolean};
+  }>};
+  const plugin = data.find(item => item.id === 'fixate-on');
+  assert(plugin?.source.type === 'local' && plugin.source.path === PLUGIN_DIR &&
+    plugin.state.status === 'active' && plugin.features.server && plugin.features.tui,
+    `Expected both companion entries from ${PLUGIN_DIR}, got ${JSON.stringify(plugin ?? data.filter(p => p.source.type === 'local'))}`);
+}
+
 async function runCase1SlashGoalAndSettlement(opencode2Bin: string): Promise<void> {
   const dirs = prepareIsolatedCase('case1-slash-goal-and-settlement');
   const logs: RequestLog[] = [];
@@ -484,6 +513,7 @@ async function runCase1SlashGoalAndSettlement(opencode2Bin: string): Promise<voi
       'GET /api/session/:id/context missing assistant entries',
     );
     assert(settledState.results?.length === 1, 'expected settled goal in results archive');
+    await checkLocalPlugin(srv, dirs.workDir);
     console.log(
       `PASS[v2-case1]: zero-config /goal override + detached verifier + >500-char evidence + 0 post-settlement turns (${agentLogs.length} agent turns, ${judgeLogs.length} judge turn)`,
     );
@@ -491,7 +521,7 @@ async function runCase1SlashGoalAndSettlement(opencode2Bin: string): Promise<voi
     stderr = await srv.stop();
     llm.stop(true);
   }
-  assert(!stderr.includes('configured plugin path must be a directory'), `plugin directory warning emitted:\n${stderr}`);
+  checkPluginWarnings(stderr);
 }
 
 async function runCase2CompactionBrakeAndWorkspaceScope(opencode2Bin: string): Promise<void> {
@@ -608,6 +638,7 @@ async function runCase2CompactionBrakeAndWorkspaceScope(opencode2Bin: string): P
     );
     assert(compactLog.sysText.includes('<goal_context'), 'compaction request missing <goal_context injected by session.hook("compaction")');
     assert(!existsSync(join(dirs.otherCwd, '.opencode')), 'goal state leaked into wrong serve cwd');
+    await checkLocalPlugin(srv, dirs.otherCwd);
     console.log(
       `PASS[v2-case2]: commands.goal coexistence + workspaceDirectory scope + noToolCallTurns=${pausedGoal.noToolCallTurns} brake + compaction <goal_context>`,
     );
@@ -615,7 +646,7 @@ async function runCase2CompactionBrakeAndWorkspaceScope(opencode2Bin: string): P
     stderr = await srv.stop();
     llm.stop(true);
   }
-  assert(!stderr.includes('configured plugin path must be a directory'), `plugin directory warning emitted:\n${stderr}`);
+  checkPluginWarnings(stderr);
 }
 
 async function runCase3StandaloneRunContinuation(opencode2Bin: string): Promise<void> {
@@ -723,6 +754,7 @@ async function runCase3StandaloneRunContinuation(opencode2Bin: string): Promise<
   llm.stop(true);
   assert(!('timedOut' in outcome), 'standalone run did not terminate after SIGTERM and SIGKILL');
   const [stdout, stderr, exitCode] = outcome.result;
+  checkPluginWarnings(stderr);
 
   assert(exitCode === 0, `standalone run exited ${exitCode}\nstdout=${stdout}\nstderr=${stderr}`);
   assert(existsSync(join(dirs.workDir, 'beta.txt')), 'beta.txt not written by standalone run');
@@ -881,6 +913,7 @@ async function runCase4NaturalStopWithoutUpdateGoal(opencode2Bin: string): Promi
       lastAgentSeq < judgeLogs[0]!.seq,
       `case4 must not run parent agent turn after verifier (lastAgentSeq=${lastAgentSeq}, judgeSeq=${judgeLogs[0]!.seq})`,
     );
+    await checkLocalPlugin(srv, dirs.workDir);
     console.log(
       `PASS[v2-case4]: zero-ceremony natural-stop completion without update_goal (${agentLogs.length} agent turns, ${triageLogs.length} triage, ${judgeLogs.length} detached verifier, 0 wasted continuations, 0 post-settlement turns)`,
     );
@@ -888,7 +921,129 @@ async function runCase4NaturalStopWithoutUpdateGoal(opencode2Bin: string): Promi
     stderr = await srv.stop();
     llm.stop(true);
   }
-  assert(!stderr.includes('configured plugin path must be a directory'), `plugin directory warning emitted:\n${stderr}`);
+  checkPluginWarnings(stderr);
+}
+
+async function runCase5ResumeAfterUndo(opencode2Bin: string): Promise<void> {
+  const dirs = prepareIsolatedCase('case5-resume-after-undo');
+  const logs: RequestLog[] = [];
+  let seq = 0;
+  let rejectTurns = false;
+  let rejected = 0;
+  const llm = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      if (!new URL(req.url).pathname.endsWith('/chat/completions')) return new Response('not found', {status: 404});
+      const body = (await req.json()) as Record<string, unknown>;
+      if (rejectTurns) {
+        rejected += 1;
+        return Response.json({error: {message: 'rejected by the mock provider'}}, {status: 400});
+      }
+      seq += 1;
+      const {log, response} = classifyAndRespond(seq, body, () => ({content: `Still working, note ${seq}`}));
+      logs.push(log);
+      return response;
+    },
+  });
+  writeFileSync(
+    join(dirs.opencodeConfigDir, 'opencode.json'),
+    JSON.stringify({
+      $schema: 'https://opencode.ai/config.json',
+      provider: {
+        mock: {
+          npm: '@ai-sdk/openai-compatible',
+          name: 'MockProvider',
+          env: ['MOCK_API_KEY'],
+          options: {baseURL: `http://127.0.0.1:${llm.port}/v1`},
+          models: {'mock-model': {name: 'Mock Model', limit: {context: 131072, output: 8192}}},
+        },
+      },
+      plugins: [
+        {
+          package: `file://${PLUGIN_DIR}`,
+          // Leave time to stage an undo between turns, then let the poller act.
+          options: {minDelayMs: 3000, idlePollerIntervalMs: 500, idleQuietMs: 500},
+        },
+      ],
+      model: 'mock/mock-model',
+    }),
+  );
+  const srv = await bootServe(
+    opencode2Bin,
+    dirs.workDir,
+    makeEnv(dirs, dirs.workDir, join(dirs.dir, 'events.jsonl')),
+  );
+  let stderr = '';
+  try {
+    const call = async (method: string, path: string, body?: unknown) => {
+      const response = await fetch(`${srv.baseUrl}/api/session${path}`, {
+        method,
+        headers: srv.headers,
+        ...(body === undefined ? {} : {body: JSON.stringify(body)}),
+      });
+      const text = await response.text();
+      return {ok: response.ok, status: response.status, data: text ? JSON.parse(text).data : undefined};
+    };
+    const sid = (await call('POST', '', {})).data.id as string;
+    const goal = async (text: string) => {
+      const result = await call('POST', `/${sid}/command`, {name: 'goal', text});
+      assert(result.ok, `case5 /goal ${text} failed: ${result.status}`);
+    };
+    const agentTurns = () => logs.filter(l => l.kind === 'agent').length;
+    const nextTurn = (after: number, label: string) =>
+      pollUntil(() => (agentTurns() > after ? true : null), 8_000, label);
+    const status = () =>
+      (readSessionState(dirs.workDir, sid) as {goals?: Array<{status?: string}>} | null)?.goals?.[0]?.status;
+    const stageUndo = async () => {
+      const messages = (await call('GET', `/${sid}/context`)).data as Array<{id: string; type: string}>;
+      const last = messages.findLast(m => m.type === 'user' || m.type === 'synthetic');
+      assert(last, 'case5 has no message to undo');
+      const staged = await call('POST', `/${sid}/revert/stage`, {messageID: last.id});
+      assert(staged.ok, `case5 could not stage an undo: ${staged.status}`);
+      return last.id;
+    };
+    const undone = async () => (await call('GET', `/${sid}`)).data.revert?.messageID as string | undefined;
+
+    await goal('Monitor progress cleanly');
+    await nextTurn(0, 'case5 first goal turn');
+
+    // The TUI interrupts and drains the session before it stages an undo.
+    await call('POST', `/${sid}/interrupt`, {});
+    await fetch(`${srv.baseUrl}/api/experimental/session/${sid}/wait`, {method: 'POST', headers: srv.headers});
+    await pollUntil(() => (status() === 'paused' ? true : null), 8_000, 'case5 pause after interrupt');
+    await stageUndo();
+    const beforeResume = agentTurns();
+    await goal('resume');
+    await nextTurn(beforeResume, 'case5 turn after resuming a paused goal');
+    assert((await undone()) === undefined, 'case5 resume from pause left the undo staged');
+
+    // A failed turn leaves the goal active with the session idle. An undo at
+    // that point must hold it: nothing may start, queue or discard the undo.
+    rejectTurns = true;
+    await pollUntil(() => (rejected > 0 ? true : null), 10_000, 'case5 failed turn');
+    await fetch(`${srv.baseUrl}/api/experimental/session/${sid}/wait`, {method: 'POST', headers: srv.headers});
+    const held = await stageUndo();
+    rejectTurns = false;
+    const beforeHold = agentTurns();
+    await Bun.sleep(8_000);
+    assert(status() === 'active', `case5 goal left active state: ${status()}`);
+    assert(agentTurns() === beforeHold, 'case5 automatic continuation ran over a staged undo');
+    assert((await undone()) === held, 'case5 automatic continuation discarded the staged undo');
+    const queued = (await call('GET', `/${sid}/inbox`)).data as unknown[];
+    assert(queued.length === 0, `case5 stranded ${queued.length} input(s) behind the undo`);
+
+    await goal('resume');
+    await nextTurn(beforeHold, 'case5 turn after resuming a running goal');
+    assert((await undone()) === undefined, 'case5 resume left the undo staged');
+    // The goal loop must keep driving after the resumed turn.
+    await nextTurn(agentTurns(), 'case5 continuation after the resumed turn');
+    await goal('pause');
+    console.log('PASS[v2-case5]: an undo holds automatic work, and /goal resume starts a turn from active and paused goals');
+  } finally {
+    stderr = await srv.stop();
+    llm.stop(true);
+  }
+  checkPluginWarnings(stderr);
 }
 
 async function main(): Promise<void> {
@@ -904,6 +1059,7 @@ async function main(): Promise<void> {
   await runCase2CompactionBrakeAndWorkspaceScope(opencode2Bin);
   await runCase3StandaloneRunContinuation(opencode2Bin);
   await runCase4NaturalStopWithoutUpdateGoal(opencode2Bin);
+  await runCase5ResumeAfterUndo(opencode2Bin);
   rmSync(ISOLATED_BASE, {recursive: true, force: true});
   console.log('ALL V2 GOAL LOOP VERIFICATIONS PASSED');
 }

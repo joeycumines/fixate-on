@@ -3,10 +3,19 @@
  * v2.2.7's Promise adapter cannot cancel file/skill materialization and exposes
  * no inbox removal method. Persist unconfirmed input IDs before invoking it;
  * model hooks prevent a late, cancelled input reaching a model.
+ *
+ * Only a recorded, unconfirmed ID withholds an input. Missing or unreadable
+ * records say nothing about a session's history, so they never block its
+ * messages, compaction or new goals.
  */
 
 import {createHmac, randomBytes, randomInt} from 'node:crypto';
-import type {RuntimeState, KickoffInputHistory} from './session-runtime.ts';
+import {
+  describeKickoffText,
+  removeKickoffTexts,
+  type KickoffInputText,
+} from './kickoff-input-text.ts';
+import type {RuntimeState} from './session-runtime.ts';
 import type {
   V2SessionContext,
   V2SessionDomain,
@@ -17,7 +26,7 @@ import {
   KickoffConfirmationError,
 } from './plugin-v2-command.ts';
 
-/** Refuse another admission rather than evict a guard that may still matter. */
+/** Bounds the saved guards. The oldest, least likely to matter, go first. */
 export const MAX_UNCONFIRMED_KICKOFF_INPUTS = 1024;
 
 let lastInputTimestamp = 0;
@@ -57,6 +66,7 @@ export type GuardedV2KickoffDispatch = (
   sessionID: string,
   dispatch: V2KickoffDispatch,
   assertActive: () => void,
+  assertIdle?: () => void,
 ) => Promise<void>;
 
 export async function registerV2KickoffAdmission(args: {
@@ -108,36 +118,12 @@ export async function registerV2KickoffAdmission(args: {
     )
       .update(sessionID)
       .digest('hex')}]`;
-  const compactionMessage = (sessionID: string) =>
-    `Goal history cannot be compacted or replayed while kickoff admission history is unresolved. Restore the original admission state, or start a new session and resubmit the required inputs. [fixate-on:${createHmac(
-      'sha256',
-      cancellationKey,
-    )
-      .update(`${sessionID}\u0000compaction`)
-      .digest('hex')}]`;
-  const compactionNotices = new Set<string>();
-  const rejectCompactionHistory = async (sessionID: string): Promise<never> => {
-    const message = compactionMessage(sessionID);
-    if (!compactionNotices.has(sessionID)) {
-      compactionNotices.add(sessionID);
-      while (compactionNotices.size > 256)
-        compactionNotices.delete(compactionNotices.values().next().value!);
-      await runtime
-        .announceKickoffFailure?.(
-          sessionID,
-          message.slice(0, message.indexOf(' [fixate-on:')),
-        )
-        .catch(() => {});
-    }
-    throw new Error(message);
-  };
   runtime.isKickoffCancellationError = (sessionID, error) => {
     if (!error || typeof error !== 'object') return false;
     const failure = error as {type?: unknown; message?: unknown};
     return (
       failure.type === 'unknown' &&
-      (failure.message === cancellationMessage(sessionID) ||
-        failure.message === compactionMessage(sessionID))
+      failure.message === cancellationMessage(sessionID)
     );
   };
   const readHistory = async (sessionID: string): Promise<unknown[]> => {
@@ -170,90 +156,30 @@ export async function registerV2KickoffAdmission(args: {
       return false;
     }
   };
-  const admissionHistory = async (
-    sessionID: string,
-  ): Promise<KickoffInputHistory> => {
-    if (runtime.ownsKickoffInputHistory?.(sessionID) === true)
-      return {
-        known: runtime.kickoffInputHistoryKnownSessions.has(sessionID),
-        unconfirmed:
-          runtime.unconfirmedKickoffInputs.get(sessionID) ?? new Set(),
-      };
-    try {
-      const history = await runtime.readKickoffInputHistory?.(sessionID);
-      if (history) return history;
-    } catch {
-      // Missing or unreadable admission records cannot authorize a checkpoint.
-    }
-    return {known: false, unconfirmed: new Set()};
-  };
-  const assertCheckpointHistory = async (
-    sessionID: string,
-    history: unknown[],
-  ): Promise<void> => {
-    const checkpoints = history.filter(
-      value =>
-        value &&
-        typeof value === 'object' &&
-        (value as {type?: unknown}).type === 'compaction' &&
-        (value as {status?: unknown}).status === 'completed',
-    );
-    if (checkpoints.length === 0) return;
-    // v2.2.7 fork projector copies rows as fromEvent(event.id) + '_' + seq.
-    // A copied checkpoint can use its parent's durable history before the new
-    // fork has saved its own state. Locally created or unknown shapes cannot.
-    const copied = checkpoints.every(value =>
-      /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}_\d+$/.test(
-        String((value as {id?: unknown}).id ?? ''),
-      ),
-    );
-    const visited = new Set<string>();
-    let source = sessionID;
-    for (;;) {
-      if (visited.has(source) || visited.size >= 128)
-        return rejectCompactionHistory(sessionID);
-      visited.add(source);
-      let parent: string | undefined;
-      try {
-        const response = await session.get({sessionID: source});
-        const info = (
-          response && typeof response === 'object' && 'data' in response
-            ? (response as {data: unknown}).data
-            : response
-        ) as {id?: unknown; fork?: {sessionID?: unknown}} | null;
-        if (info?.id !== source) return rejectCompactionHistory(sessionID);
-        if (info.fork !== undefined) {
-          if (typeof info.fork?.sessionID !== 'string' || !info.fork.sessionID)
-            return rejectCompactionHistory(sessionID);
-          parent = info.fork.sessionID;
-        }
-      } catch {
-        return rejectCompactionHistory(sessionID);
-      }
-      const state = await admissionHistory(source);
-      if (
-        state.unconfirmed.size > 0 ||
-        (!state.known && !(source === sessionID && copied && parent))
-      )
-        return rejectCompactionHistory(sessionID);
-      if (!parent) return;
-      source = parent;
-    }
-  };
   const guardContext = async (
     input: Pick<V2SessionContext, 'sessionID' | 'messages'>,
     history?: unknown[],
     compacting = false,
   ): Promise<void> => {
     const originals = new Map<string, {inputID: string; sessionID: string}>();
-    const data = history ?? (await readHistory(input.sessionID));
+    const checkpoints = new Set<unknown>();
+    // Provenance only maps copied messages to their guards. Failing to read it
+    // must not reject the user's request; direct message IDs still match.
+    const data =
+      history ?? (await readHistory(input.sessionID).catch(() => []));
     {
       // Forks mint fresh message IDs but preserve the message metadata. Resolve
       // their immutable admission provenance from raw history, which the host
       // strips when lowering messages for model context.
       for (const value of data) {
         if (!value || typeof value !== 'object') continue;
-        const row = value as {id?: unknown; metadata?: Record<string, unknown>};
+        const row = value as {
+          id?: unknown;
+          type?: unknown;
+          metadata?: Record<string, unknown>;
+        };
+        // The host gives a checkpoint to the model as a user message.
+        if (row.type === 'compaction') checkpoints.add(row.id);
         const provenance = row.metadata?.fixateOnKickoffInput as
           {inputID?: unknown; sessionID?: unknown} | undefined;
         if (
@@ -282,11 +208,7 @@ export async function registerV2KickoffAdmission(args: {
       )
         await permission.ready;
     }
-    // A valid input following a clean checkpoint is temporarily unconfirmed
-    // while its receipt is written. Let its own barrier settle before deciding
-    // whether the checkpoint's source has any unresolved admissions.
-    await assertCheckpointHistory(input.sessionID, data);
-    const foreign = new Map<string, KickoffInputHistory>();
+    const foreign = new Map<string, ReadonlySet<string>>();
     for (const origin of new Set(
       [...originals.values()].map(p => p.sessionID),
     )) {
@@ -294,7 +216,42 @@ export async function registerV2KickoffAdmission(args: {
       // A foreign input may become confirmed while the current input awaits
       // its own receipt. Read after those barriers, so accepted parent context
       // is not silently discarded using an earlier unconfirmed snapshot.
-      foreign.set(origin, await admissionHistory(origin));
+      try {
+        const unconfirmed = await runtime.readKickoffInputHistory?.(origin);
+        if (unconfirmed) foreign.set(origin, unconfirmed);
+      } catch {
+        // Use the guards already held in memory.
+      }
+    }
+    {
+      // A fork's checkpoint can hold its parent's inputs, so check every guard.
+      const texts: KickoffInputText[] = [];
+      for (const guards of runtime.unconfirmedKickoffInputs.values())
+        for (const [id, text] of guards)
+          if (text && !authorized(input.sessionID, id)) texts.push(text);
+      // Host history can be unreadable or hold a different checkpoint, so
+      // recognize the one in this request by its own text.
+      const clean = (text: string) =>
+        text.startsWith('<conversation-checkpoint>')
+          ? removeKickoffTexts(text, texts)
+          : text;
+      if (texts.length > 0)
+        input.messages = input.messages.map(message => {
+          const row = message as {role?: unknown; content?: unknown} | null;
+          if (row?.role !== 'user') return message;
+          const {content} = row;
+          if (typeof content === 'string')
+            return {...row, content: clean(content)};
+          if (!Array.isArray(content)) return message;
+          return {
+            ...row,
+            content: content.map(part =>
+              part?.type === 'text' && typeof part.text === 'string'
+                ? {...part, text: clean(part.text)}
+                : part,
+            ),
+          };
+        });
     }
     const lastAssistant = input.messages.findLastIndex(
       message =>
@@ -304,7 +261,6 @@ export async function registerV2KickoffAdmission(args: {
     );
     let suppressedInput = false;
     let acceptedInput = false;
-    let suppressedHistory = false;
     input.messages = input.messages.filter((message, index) => {
       if (!message || typeof message !== 'object') return true;
       const row = message as {id?: unknown; role?: unknown};
@@ -316,61 +272,34 @@ export async function registerV2KickoffAdmission(args: {
         ? foreign.get(provenance.sessionID)
         : undefined;
       const guarded =
-        (refreshed ? refreshed.unconfirmed.has(id) : isUnconfirmed(id)) ||
+        (refreshed ? refreshed.has(id) : isUnconfirmed(id)) ||
         authorizations.has(id);
-      const unknownHistory =
-        provenance &&
-        !(refreshed
-          ? refreshed.known
-          : runtime.kickoffInputHistoryKnownSessions.has(provenance.sessionID));
-      const suppressed = Boolean(
-        unknownHistory || (guarded && !authorized(input.sessionID, id)),
-      );
-      suppressedHistory ||= suppressed;
-      if (row.role === 'user' && index > lastAssistant) {
+      const suppressed = guarded && !authorized(input.sessionID, id);
+      if (
+        row.role === 'user' &&
+        index > lastAssistant &&
+        !checkpoints.has(row.id)
+      ) {
         if (suppressed) suppressedInput = true;
         else acceptedInput = true;
       }
       return !suppressed;
     });
-    if (compacting) {
-      // The host builds keepID/recent text from raw rows after this hook, and
-      // cached summaries may be applied without invoking it again. A filtered
-      // model request alone cannot sanitize those durable checkpoints.
-      if (
-        suppressedHistory ||
-        [...originals.values()].some(provenance => {
-          const state = foreign.get(provenance.sessionID);
-          return (
-            !(state
-              ? state.known
-              : runtime.kickoffInputHistoryKnownSessions.has(
-                  provenance.sessionID,
-                )) ||
-            (state
-              ? state.unconfirmed.has(provenance.inputID)
-              : isUnconfirmed(provenance.inputID))
-          );
-        })
-      )
-        return rejectCompactionHistory(input.sessionID);
-      const state = await admissionHistory(input.sessionID);
-      if (!state.known) {
-        // A fully observed clean transcript establishes a new ordinary session's
-        // history. A copied checkpoint also needs the parent validation above;
-        // an unknown local checkpoint has already been refused.
-        if (!(await runtime.persistKickoffInputHistory?.(input.sessionID)))
-          return rejectCompactionHistory(input.sessionID);
-      }
-    }
     // Other input in the current model cycle still runs, whether it arrived
     // before or after the cancelled kickoff. Historical input before the last
-    // assistant cannot independently restart a cancelled request.
-    if (suppressedInput && !acceptedInput)
+    // assistant cannot independently restart a cancelled request. Compaction
+    // is never started by a kickoff, so it proceeds without the withheld input.
+    if (suppressedInput && !acceptedInput && !compacting)
       throw new Error(cancellationMessage(input.sessionID));
   };
   const guardTitle = async (input: V2SessionTitleContext): Promise<void> => {
-    const history = await readHistory(input.sessionID);
+    const history = await readHistory(input.sessionID).catch(() => null);
+    if (!history) {
+      // The host's title prompt has no message IDs to check on its own.
+      if (runtime.unconfirmedKickoffInputs.get(input.sessionID)?.size)
+        input.result = 'Goal';
+      return;
+    }
     const safe = {
       sessionID: input.sessionID,
       messages: history.flatMap(value => {
@@ -403,8 +332,7 @@ export async function registerV2KickoffAdmission(args: {
     } catch (error) {
       if (
         error instanceof Error &&
-        (error.message === cancellationMessage(input.sessionID) ||
-          error.message === compactionMessage(input.sessionID))
+        error.message === cancellationMessage(input.sessionID)
       ) {
         input.result = 'Goal';
         return;
@@ -477,6 +405,7 @@ export async function registerV2KickoffAdmission(args: {
     sessionID,
     original,
     assertActive,
+    assertIdle,
   ) => {
     if (unavailable) throw unsupported();
     const invoke = async (
@@ -486,15 +415,11 @@ export async function registerV2KickoffAdmission(args: {
       assertActive();
       if (disposed)
         throw new Error('Goal plugin was disposed before kickoff admission.');
-      if (
-        (runtime.unconfirmedKickoffInputs.get(sessionID)?.size ?? 0) >=
-        MAX_UNCONFIRMED_KICKOFF_INPUTS
-      )
-        throw new Error(
-          'This session has too many unconfirmed goal inputs. Start a new session before submitting another goal; retained input guards cannot be discarded safely.',
-        );
       if (!runtime.persistKickoffInput || !runtime.confirmKickoffInput)
         throw new Error('Kickoff input persistence is unavailable.');
+      const guards = runtime.unconfirmedKickoffInputs.get(sessionID);
+      while (guards && guards.size >= MAX_UNCONFIRMED_KICKOFF_INPUTS)
+        guards.delete(guards.keys().next().value!);
       const id = createV2KickoffInputID();
       let release!: () => void;
       const permission = {
@@ -507,40 +432,19 @@ export async function registerV2KickoffAdmission(args: {
       };
       authorizations.set(id, permission);
       let hostInvoked = false;
-      let guardPrepared = false;
       try {
-        // A new local state file is not evidence that earlier host inputs were
-        // accepted. In particular, removing the state directory must not let a
-        // later command turn unknown admission history into known-clean history.
-        const history = await readHistory(sessionID);
-        await assertCheckpointHistory(sessionID, history);
-        if (!runtime.kickoffInputHistoryKnownSessions.has(sessionID)) {
-          if (
-            history.some(
-              value =>
-                value &&
-                typeof value === 'object' &&
-                (((value as {type?: unknown}).type === 'compaction' &&
-                  (value as {status?: unknown}).status !== 'completed') ||
-                  (
-                    value as {
-                      metadata?: {
-                        fixateOnKickoffInput?: {sessionID?: unknown};
-                      };
-                    }
-                  ).metadata?.fixateOnKickoffInput?.sessionID === sessionID),
-            )
-          )
-            throw new Error(
-              'Previous kickoff admission history is unavailable. Restore the original state files or start a new session before submitting another goal.',
-            );
-        }
-        guardPrepared = true;
-        if (!(await runtime.persistKickoffInput(sessionID, id, true)))
+        const text =
+          typeof payload.text === 'string' && payload.text
+            ? describeKickoffText(payload.text)
+            : undefined;
+        if (!(await runtime.persistKickoffInput(sessionID, id, true, text)))
           throw new Error(
             'NOT SAVED — kickoff input guard could not be saved; no prompt was sent.',
           );
         assertActive();
+        // The host can start work synchronously on this input. Keep checking
+        // command ownership after sending, but only require idle before it.
+        assertIdle?.();
         hostInvoked = true;
         const result = await session[method]({
           ...payload,
@@ -588,7 +492,7 @@ export async function registerV2KickoffAdmission(args: {
         }
         return result;
       } catch (error) {
-        if (!hostInvoked && guardPrepared) {
+        if (!hostInvoked) {
           // No host operation saw this ID, so keeping it cannot prevent a replay.
           await runtime.persistKickoffInput(sessionID, id, false);
         }
@@ -602,12 +506,16 @@ export async function registerV2KickoffAdmission(args: {
       session: {
         prompt: payload => invoke('prompt', payload),
         synthetic: payload => invoke('synthetic', payload),
+        get: session.get?.bind(session),
       },
       sessionID,
       dispatch: original,
       selectAgent: args.selectAgent,
       recordKickoffText: args.recordKickoffText,
-      assertActive,
+      assertActive: () => {
+        assertActive();
+        assertIdle?.();
+      },
     });
   };
   return {

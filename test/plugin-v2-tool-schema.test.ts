@@ -1262,14 +1262,18 @@ test('v2 experimental.idle drives continuation synchronously, respects backgroun
       options: {logLevel: 'error', minDelayMs: 250},
       location: {directory: wsA},
       events: queue.stream,
-      // Durable cumulative totals match the completed first step below; idle
-      // no longer has to infer them from a potentially compacted context window.
+      // The projector adds the first step only after goal creation. The
+      // earlier session.get establishes the budget baseline.
       sessionGet: async input => ({
         id: input.sessionID,
         cost: 0,
         tokens: {
-          input: 200,
-          output: 100,
+          input: contextMessagesBySession.has(String(input.sessionID))
+            ? 200
+            : 0,
+          output: contextMessagesBySession.has(String(input.sessionID))
+            ? 100
+            : 0,
           reasoning: 0,
           cache: {read: 0, write: 0},
         },

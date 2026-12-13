@@ -4,6 +4,7 @@
  */
 
 import type {GoalState, GoalStateMachine} from './state-machine.ts';
+import {awaitsPromotion} from './goal-types.ts';
 import type {IdleContext, LoopPolicy} from './continuation-loop.ts';
 import {isLowProgressTurn} from './continuation-loop.ts';
 import type {HookDeps, SessionContext} from './hooks-types.ts';
@@ -36,12 +37,13 @@ import {
 import {outputTokensForMessage} from './accounting.ts';
 import {summarizeText} from './child-session-verifier.ts';
 import {
+  type HumanMessage,
   humanTurnPending,
   observeHumanTurn,
   readHumanMessage,
-  recordHumanTurn,
 } from './human-turn.ts';
-import {SERVER_MODE_HEADER, TUI_MODE_HEADER} from './commands.ts';
+import {interruptForInput} from './hooks-human-input.ts';
+import {isCommandReceipt} from './commands-format.ts';
 
 export function sleep(ms: number, signal?: AbortSignal): Promise<boolean> {
   return new Promise(resolve => {
@@ -49,16 +51,111 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<boolean> {
       resolve(false);
       return;
     }
-    const timer = setTimeout(() => {
+    // Bun schedules an overflowing timeout after 1 ms. Keep long cooldowns
+    // cancellable and within the signed 32-bit delay on every arm.
+    const arm = () => {
+      const interval = Math.min(ms, 0x7fffffff);
+      ms -= interval;
+      return setTimeout(wake, interval);
+    };
+    const wake = () => {
+      if (ms > 0) {
+        timer = arm();
+        return;
+      }
       signal?.removeEventListener('abort', onAbort);
       resolve(true);
-    }, ms);
+    };
+    let timer = arm();
     const onAbort = () => {
       clearTimeout(timer);
       resolve(false);
     };
     signal?.addEventListener('abort', onAbort, {once: true});
   });
+}
+
+/** A terminal step awaiting a checkpoint still owns work, even with an
+ * otherwise paused queue. Match the same predecessor as startup recovery. */
+export function settlementPending(
+  machines: GoalStateMachine[],
+  session: SessionContext,
+): boolean {
+  if (!session.recoverSettlements) return false;
+  if (machines.some(m => m.state.status === 'complete')) return true;
+  const first = machines.findIndex(m => !m.isTerminal());
+  return (
+    first > 0 &&
+    session.isOrdered() &&
+    awaitsPromotion(machines[first - 1].state, machines[first].state)
+  );
+}
+
+/** Keep one driver per session. An idle from a later execution can arrive
+ * before a stale read, verification or cooldown releases the driver. Retain
+ * only the newest valid observation, without blocking the host callback. */
+export async function scheduleSessionIdle(
+  runtime: HookDeps['runtime'],
+  sessionID: string,
+  current: HookDeps['idleGuard'],
+  drive: () => Promise<void>,
+): Promise<void> {
+  if (!runtime) return drive();
+  if (runtime.disposed || current?.() === false) return;
+  const active = runtime.activeContinues.get(sessionID);
+  if (active) {
+    if (active.current?.() === false && current) {
+      active.next = () =>
+        scheduleSessionIdle(runtime, sessionID, current, drive);
+      runtime.continuationControllers.get(sessionID)?.abort();
+    }
+    return;
+  }
+  const owner: {current?: () => boolean; next?: () => Promise<void>} = {
+    current,
+  };
+  runtime.activeContinues.set(sessionID, owner);
+  try {
+    await drive();
+  } finally {
+    if (runtime.activeContinues.get(sessionID) === owner) {
+      runtime.activeContinues.delete(sessionID);
+      await owner.next?.();
+    }
+  }
+}
+
+function cooldownRemaining(
+  goal: Readonly<GoalState>,
+  deps: HookDeps,
+  now: number,
+) {
+  if (!goal.lastContinueAt) return 0;
+  const elapsed = Math.max(0, now - goal.lastContinueAt);
+  const delay = goal.minDelayMs ?? deps.defaultOpts?.minDelayMs ?? 1500;
+  return Math.max(0, delay - elapsed);
+}
+
+/** Some hosts become busy as soon as they accept one prompt. Apply pending
+ * claims first, then give the longest waiting ready goal the first chance. */
+export function orderRunnableGoals(
+  machines: GoalStateMachine[],
+  session: SessionContext,
+  deps: HookDeps,
+) {
+  const now = Date.now();
+  return machines
+    .filter(m => m.state.status === 'active' || m.state.finalizing)
+    .map(machine => ({
+      machine,
+      pending: Number(!!session.getPendingIntent(machine.state.goalId)),
+      delay: cooldownRemaining(machine.state, deps, now),
+      last: machine.state.lastContinueAt,
+    }))
+    .sort(
+      (a, b) => b.pending - a.pending || a.delay - b.delay || a.last - b.last,
+    )
+    .map(entry => entry.machine);
 }
 
 function ownsIdleMachine(
@@ -68,7 +165,11 @@ function ownsIdleMachine(
   deps: HookDeps,
 ): boolean {
   return (
+    deps.idleGuard?.() !== false &&
     !deps.runtime?.disposed &&
+    !deps.runtime?.pendingReplacements
+      ?.get(sessionID)
+      ?.targets.includes(machine) &&
     deps.runtime?.canDriveSession?.(sessionID) !== false &&
     (session.listMachines
       ? session.listMachines().includes(machine)
@@ -159,10 +260,13 @@ export async function processIdleEvent(
 ): Promise<void> {
   const goal = machine.snapshot();
   let controlEpoch = machine.currentControlEpoch;
+  let latestHumanIntervention: HumanMessage | null = null;
   if (goal.status !== 'active' && !goal.finalizing) return;
+  if (deps.idleGuard?.() === false) return;
   const matchesObservation = (current: Readonly<GoalState>) =>
     ownsIdleMachine(sessionID, session, machine, deps) &&
     machine.currentControlEpoch === controlEpoch &&
+    machine.acceptsHostInput(latestHumanIntervention?.createdAt) &&
     current.runId === goal.runId &&
     current.revision === goal.revision &&
     (current.status === 'active' || current.finalizing);
@@ -198,7 +302,8 @@ export async function processIdleEvent(
     return;
   }
 
-  let messages: unknown[] = [];
+  let messages: unknown[];
+  let transcript: unknown[];
   try {
     if (deps.sessionApi.usage) {
       // On v2, durable totals are projected before experimental.idle, while
@@ -222,12 +327,18 @@ export async function processIdleEvent(
           deps.announceGoalDecision?.(sessionID, message) ?? Promise.resolve(),
       );
     }
-    const hostMessages = await deps.sessionApi.messages(sessionID, {
-      limit: deps.defaultOpts?.maxRecentMessages ?? 50,
-    });
-    messages = chronologicalMessages(
+    // A single human reply may span more steps than the decision window.
+    // Resolve the exact input from the available context, but keep accounting,
+    // triage and the verifier scoped to the configured window.
+    const limit = deps.defaultOpts?.maxRecentMessages ?? 50;
+    const hostMessages = await deps.sessionApi.messages(
+      sessionID,
+      humanTurnPending(runtime, sessionID) ? {} : {limit},
+    );
+    transcript = chronologicalMessages(
       Array.isArray(hostMessages) ? hostMessages : [],
     );
+    messages = limit > 0 ? transcript.slice(-limit) : transcript;
   } catch (error) {
     await deps.logError('Failed to read session state for continuation', error);
     await recordIdleReadFailure(
@@ -242,10 +353,8 @@ export async function processIdleEvent(
   }
   if (!ownsIdleMachine(sessionID, session, machine, deps)) return;
 
-  // Hosts on v1 emit no `message.updated` events, leaving `goal.totalTokens` at 0.
-  // Because session messages are already fetched here, attribute usage idempotently
-  // on hosts where no usage events have been observed. Guarded by `usageEventsObserved`
-  // so v2 hosts (which emit these events) are not double-charged.
+  // Backfill from the session only until the first usage event arrives.
+  // Both host generations can deliver live events during this read.
   if (
     runtime &&
     !runtime.usageEventsObserved.has(sessionID) &&
@@ -312,11 +421,11 @@ export async function processIdleEvent(
   // Observe the human boundary before accounting for assistant progress. The
   // hook can arrive before its user message is saved, so transcript scanning
   // alone cannot authorize a continuation during that interval.
-  let latestHumanIntervention: string | null = null;
   const queuedNotices: string[] = [];
   const queuedIDs: string[] = [];
   const seenNoticeIDs = new Set<string>();
-  const interventionBoundary = goal.userCommandStartedAt ?? goal.createdAt;
+  // An already-active resume can advance the input boundary during the read
+  // without changing the run or revision. Check it again under the pause lock.
   let pastNewestAssistant = false;
   let foundReplyInput = false;
   let replyToTranscriptHuman = false;
@@ -337,13 +446,10 @@ export async function processIdleEvent(
     const human = readHumanMessage(message);
     if (
       !human ||
-      human.text.includes(SERVER_MODE_HEADER) ||
-      human.text.includes(TUI_MODE_HEADER) ||
+      isCommandReceipt(human.text) ||
       isCommandTemplateEcho(human.text) ||
       isSlashEchoMessage(sessionID, human.id) ||
-      (human.createdAt !== null &&
-        interventionBoundary > 0 &&
-        human.createdAt < interventionBoundary)
+      !machine.acceptsHostInput(human.createdAt)
     )
       continue;
     if (isReplyInput) replyToTranscriptHuman = true;
@@ -360,7 +466,7 @@ export async function processIdleEvent(
       queuedNotices.push(human.text);
       queuedIDs.push(noticeID);
     } else if (!pastNewestAssistant && latestHumanIntervention === null) {
-      latestHumanIntervention = human.text;
+      latestHumanIntervention = human;
       // History remains the fallback when a host omits the chat hook. Do not
       // replace a newer pre-persistence marker with an older transcript input.
       const recorded = runtime?.userInterventions.get(sessionID);
@@ -375,43 +481,22 @@ export async function processIdleEvent(
         recorded?.messageID !== human.id &&
         !isExplicitStopMessage(human.text)
       ) {
-        recordHumanTurn(runtime, sessionID, {
-          text: human.text,
-          messageID: human.id,
-          explicitStop: false,
-        });
-        let clearedRetry = false;
-        for (const target of session.listMachines?.() ?? [machine]) {
-          const snap = target.snapshot();
-          if (snap.status === 'complete') continue;
-          target.interruptWork();
-          if (session.getPendingIntent(snap.goalId))
-            clearedPendingIntent = true;
-          session.setPendingIntent(snap.goalId, null);
-          if (
-            (snap.status === 'active' || snap.finalizing) &&
-            (snap.attestationRetryAt ?? 0) > 0
-          ) {
-            const res = await target.mutate(
-              g => {
-                g.attestationRetryAt = 0;
-              },
-              {
-                source: 'chat-message',
-                detail:
-                  'Cleared pending attestation retry on transcript-detected human steering',
-                skipRevision: true,
-                skipPersist: true,
-              },
-            );
-            if (res.ok) clearedRetry = true;
-          }
-        }
-        if (clearedRetry) clearedPendingIntent = true;
-        // This idle discovered the boundary synchronously. Keep ownership only
-        // to record queued notices and wait; all older work remains invalid.
+        const boundary = interruptForInput(
+          runtime,
+          session,
+          sessionID,
+          session.listMachines?.() ?? [machine],
+          {
+            text: human.text,
+            messageID: human.id,
+            explicitStop: false,
+            eventCreatedAt: human.createdAt ?? undefined,
+          },
+        );
+        // Only adopt our own synchronous interruption. A later control
+        // during retry cleanup still invalidates this idle observation.
         controlEpoch = machine.currentControlEpoch;
-        runtime?.continuationControllers.get(sessionID)?.abort();
+        if (await boundary.clearRetries()) clearedPendingIntent = true;
       }
     }
   }
@@ -419,7 +504,7 @@ export async function processIdleEvent(
     await session.persist();
     if (!matchesObservation(machine.snapshot())) return;
   }
-  const humanTurn = observeHumanTurn(runtime, sessionID, messages);
+  const humanTurn = observeHumanTurn(runtime, sessionID, transcript);
   const humanReply = humanTurn.reply || replyToTranscriptHuman;
   const waitingForHuman = humanTurn.pending || latestHumanIntervention !== null;
   const cycleMessages = sliceCurrentCycleMessages(messages, {
@@ -545,13 +630,13 @@ export async function processIdleEvent(
     goal.lastContinueAt &&
     runtime
   ) {
-    const elapsed = Math.max(0, Date.now() - goal.lastContinueAt);
-    const minDelay = goal.minDelayMs ?? deps.defaultOpts?.minDelayMs ?? 1500;
-    if (elapsed < minDelay) {
+    const delay = cooldownRemaining(goal, deps, Date.now());
+    if (delay > 0) {
       const controller = new AbortController();
       runtime.continuationControllers.set(sessionID, controller);
-      const delayOk = await sleep(minDelay - elapsed, controller.signal);
-      runtime.continuationControllers.delete(sessionID);
+      const delayOk = await sleep(delay, controller.signal);
+      if (runtime.continuationControllers.get(sessionID) === controller)
+        runtime.continuationControllers.delete(sessionID);
       if (!delayOk) return;
     }
   }
@@ -602,7 +687,7 @@ export async function processIdleEvent(
   }
   if (!matchesObservation(machine.snapshot())) return;
   if (latestHumanIntervention !== null) {
-    if (isExplicitStopMessage(latestHumanIntervention)) {
+    if (isExplicitStopMessage(latestHumanIntervention.text)) {
       await machine.transition('paused', {
         source: 'chat-message',
         guard: matchesObservation,
@@ -661,7 +746,7 @@ export async function processIdleEvent(
     assistantChanged,
     assistantRepeated: Boolean(assistantRepeated),
     userInterventionDetected: waitingForHuman,
-    activationBoundary: false,
+    activationBoundary: humanReply,
   };
 
   // Resolve agent inheritance from the latest message for continuation dispatch.
@@ -722,5 +807,6 @@ export async function processIdleEvent(
       !humanReply &&
       (hasRepetition || (goal.turnCount > 0 && !latestHasToolCall)),
     inheritedAgent: cleanAgent,
+    recentMessages: messages,
   });
 }

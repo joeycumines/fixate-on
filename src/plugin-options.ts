@@ -68,22 +68,10 @@ export interface PluginOptions {
   maxBlockedTurns?: number;
   languageTriage?: boolean;
   /**
-   * Delay (ms) before the v1 no-agent-turn kickoff probe fires after a
-   * goal-creating slash command. Default 2500. The kickoff sends the first
-   * continuation prompt ONLY when the host launched no agent turn for the
-   * command (stock v1 registers /goal without an agent, so nothing else
-   * drives the new active goal and no session.idle ever fires).
+   * Delay before probing for missing kickoff work or retrying admission (2500 ms).
    */
   kickoffDelayMs?: number;
-  /**
-   * Whether the FX-J idle-poll fallback runs. It is the ONLY wake path on
-   * hosts that deliver no idle events (stock v1), so it defaults to enabled —
-   * but it is a 5 s timer, so a host that already delivers idles correctly
-   * (or a test that drives events directly) must be able to switch it off.
-   * Before this option existed the flag was unreachable from the plugin entry
-   * point: `HookDeps.idlePoller` was declared and honoured, but never
-   * forwarded, so every `GoalsPlugin(...)` instance ran the timer regardless.
-   */
+  /** Check for missed idle events and overdue background waits. Enabled by default. */
   idlePoller?: boolean;
   /** Poll interval for the idle-poll fallback. Default 5000 ms. */
   idlePollerIntervalMs?: number;

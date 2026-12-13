@@ -1,27 +1,4 @@
-// rearm-provenance.test.ts — the ledger must say WHICH idle brought a goal back.
-//
-// `hooks.ts`'s idle handler serves two sources. The host delivers `session.idle`
-// when a turn completes; the poller SYNTHESISES one when the host has delivered
-// none, inferring a quiet turn from an absence of token deltas. Both took the same
-// path and wrote the same record, so the ledger could not distinguish them.
-//
-// Ordinary human messages no longer pause a goal (the pause-on-message mechanism
-// is gone), so
-// the ONLY surviving re-arm is the restart RECOVERY re-arm: a goal recovered from
-// disk opens `paused` with stopReason `recovery`, and the first idle re-arms it to
-// `active`. That re-arm is what this file pins — its provenance must be readable,
-// and it must distinguish a host idle from the poller's synthetic one.
-//
-// It matters because on stock v1 the host delivers NO authentic idle at all
-// (measured — the recovery re-arm waits for exactly that event), so every re-arm
-// there is the poller's, and a re-arm failure cannot be reproduced after the fact
-// from a record that does not say which mechanism moved the goal.
-//
-// So `TransitionSource` has `poll-idle`, and the recovery re-arm takes its source
-// from the provenance rather than a constant. `source` is the machine token
-// because a question asked of the ledger should not require parsing English;
-// `detail` names the same fact in words because that is what a surface renders.
-
+// The ledger distinguishes a host idle from a fallback poll across restart.
 import {describe, expect, test} from 'bun:test';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -29,6 +6,7 @@ import {join} from 'node:path';
 import {GoalsPlugin} from '../src/plugin.ts';
 import {readWalEntries, recoverState} from '../src/persistence-wal.ts';
 import {sessionStatePaths} from '../src/session-paths.ts';
+import type {RuntimeState} from '../src/session-runtime.ts';
 import {POLL_EVENT_PREFIX} from '../src/hooks.ts';
 
 const RECOVERY_SESSION = 'ses_prov_recovery';
@@ -166,6 +144,63 @@ describe('the recovery re-arm records WHICH idle brought the goal back', () => {
     }
   }, 60_000);
 
+  test('a second restart keeps recovery eligible without a second pause or a fresh budget', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'rearm-again-'));
+    const paths = sessionStatePaths(
+      join(directory, '.opencode', 'goals'),
+      RECOVERY_SESSION,
+    );
+    try {
+      const first = await GoalsPlugin({directory}, {idlePoller: false});
+      try {
+        await first['command.execute.before']!(
+          {
+            command: 'goal',
+            sessionID: RECOVERY_SESSION,
+            arguments: 'restore the running goal',
+          },
+          {parts: []},
+        );
+        const runtime = (first as typeof first & {runtime: RuntimeState})
+          .runtime;
+        const machine = runtime.sessionGoals.get(RECOVERY_SESSION)![0];
+        await machine.mutate(
+          g => {
+            g.recoveryTurns = 3;
+            g.lastFingerprint = 'unchanged';
+          },
+          {source: 'idle-handler', detail: 'recovery in progress'},
+        );
+      } finally {
+        await first.dispose?.();
+      }
+      const second = await GoalsPlugin({directory}, {idlePoller: false});
+      await second.dispose?.();
+      const before = await recoverState(paths.statePath, paths.ledgerPath);
+      expect(before.goals[0].stopReason).toBe('recovery');
+      await rearmSourcesAfterRestart(
+        directory,
+        RECOVERY_SESSION,
+        POLL_EVENT_PREFIX + '5',
+      );
+      const after = await recoverState(paths.statePath, paths.ledgerPath);
+      expect(after.goals[0]).toMatchObject({
+        status: 'active',
+        recoveryTurns: 3,
+        lastFingerprint: 'unchanged',
+      });
+      const entries = await readWalEntries(paths.ledgerPath);
+      expect(
+        entries.filter(e => e.transition.source === 'recovery'),
+      ).toHaveLength(1);
+      expect(
+        entries.find(e => e.transition.source === 'poll-idle')?.revision,
+      ).toBe(before.goals[0].revision + 1);
+    } finally {
+      await rm(directory, {recursive: true, force: true});
+    }
+  });
+
   test('CONTROL: an idle that re-arms nothing records no provenance', async () => {
     // The control. A rule that stamped `poll-idle` on every idle would satisfy the
     // cases above while asserting nothing about re-arms, so this pins the negative:
@@ -195,3 +230,68 @@ describe('the recovery re-arm records WHICH idle brought the goal back', () => {
     }
   });
 });
+
+for (const stopPath of ['slash', 'chat', 'terminal'] as const) {
+  test(`${stopPath} stopping a recovered goal stays stopped after idle and disk recovery`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'recovery-owned-stop-'));
+    let hooks: Awaited<ReturnType<typeof GoalsPlugin>> | undefined;
+    try {
+      await seedRunningGoal(directory, RECOVERY_SESSION);
+      hooks = await GoalsPlugin({directory}, {idlePoller: false});
+      const runtime = (hooks as typeof hooks & {runtime: RuntimeState}).runtime;
+      const machine = runtime.sessionGoals.get(RECOVERY_SESSION)![0];
+      expect(machine.state.stopReason).toBe('recovery');
+      await hooks['command.execute.before']!(
+        {command: 'goal', sessionID: RECOVERY_SESSION, arguments: 'status'},
+        {parts: []},
+      );
+      if (stopPath === 'slash') {
+        await hooks['command.execute.before']!(
+          {command: 'goal', sessionID: RECOVERY_SESSION, arguments: 'pause'},
+          {parts: []},
+        );
+      } else if (stopPath === 'chat') {
+        await hooks['chat.message']!(
+          {sessionID: RECOVERY_SESSION, messageID: 'stop-recovered'},
+          {parts: [{type: 'text', text: 'stop'}]},
+        );
+      } else {
+        await hooks.event!({
+          type: 'session.execution.interrupted',
+          sessionID: RECOVERY_SESSION,
+          id: 'terminal-recovered',
+        });
+      }
+      const reason =
+        stopPath === 'terminal' ? 'execution interrupted' : 'explicit pause';
+      await hooks.event!({
+        type: 'session.idle',
+        sessionID: RECOVERY_SESSION,
+        id: 'idle-after-recovery-stop',
+      });
+      expect(machine.state.status).toBe('paused');
+      expect(machine.state.stopReason).toBe(reason);
+      await hooks.dispose?.();
+      hooks = undefined;
+      const paths = sessionStatePaths(
+        join(directory, '.opencode', 'goals'),
+        RECOVERY_SESSION,
+      );
+      const entries = await readWalEntries(paths.ledgerPath);
+      expect(
+        entries.some(
+          entry =>
+            entry.transition.fromStatus === 'paused' &&
+            entry.transition.toStatus === 'paused' &&
+            entry.transition.stopReason === reason,
+        ),
+      ).toBe(true);
+      const recovered = await recoverState(paths.statePath, paths.ledgerPath);
+      expect(recovered.goals[0].status).toBe('paused');
+      expect(recovered.goals[0].stopReason).toBe(reason);
+    } finally {
+      await hooks?.dispose?.();
+      await rm(directory, {recursive: true, force: true});
+    }
+  });
+}

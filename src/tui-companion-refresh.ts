@@ -120,7 +120,14 @@ export function createDiskRefreshLoop(
         prev.revision !== snap.revision ||
         prev.status !== snap.status ||
         prev.totalTokens !== snap.totalTokens ||
-        prev.turnCount !== snap.turnCount
+        prev.turnCount !== snap.turnCount ||
+        // A note can be saved on a paused card without advancing the
+        // activation revision or recording any usage.
+        prev.lastCheckpoint?.summary !== snap.lastCheckpoint?.summary ||
+        !Object.is(
+          prev.lastCheckpoint?.timestamp,
+          snap.lastCheckpoint?.timestamp,
+        )
       ) {
         // High-frequency token/turn updates do not bump the revision server-side.
         // The store's monotonicity check only rejects strictly lower revisions, so
@@ -138,7 +145,18 @@ export function createDiskRefreshLoop(
         events.push({storeEvent: ev, notifyEvent: ev});
       }
     }
-    for (const [key, prev] of previous) {
+    // A tool can create and settle a goal between two polls. An exact
+    // archive receipt establishes its removal even without a prior disk
+    // snapshot. Absence alone says nothing about other live-only cards.
+    const candidates = new Map(previous);
+    if (archivedResults?.size) {
+      for (const snap of store.getAllSnapshots()) {
+        const key = keyOf(snap.sessionID, snap.goalId);
+        if (archivedResults.has(key) && !candidates.has(key))
+          candidates.set(key, snap);
+      }
+    }
+    for (const [key, prev] of candidates) {
       if (seen.has(key)) continue;
       // Absence indicates deletion only if the session's file was successfully read
       // this tick. If a file is unreadable or missing, retain its goals to avoid false
@@ -246,6 +264,9 @@ export function createDiskRefreshLoop(
       // last goal created in the batch.
       const changedSessions = new Set(
         [...changed.values()].map(ref => ref.sessionID),
+      );
+      store.restoreOrder(
+        read.snapshots.filter(s => !changedSessions.has(s.sessionID)),
       );
       if (read.focusedGoalIds) {
         for (const [sid, focusedGoalId] of read.focusedGoalIds) {

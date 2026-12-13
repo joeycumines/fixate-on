@@ -13,6 +13,7 @@ import {
   splitLeadingGoalId,
 } from './commands-args.ts';
 import type {GoalState} from './state-machine.ts';
+import {hasStagedRevert, type V2SessionOp} from './plugin-v2-helpers.ts';
 
 export interface V2CommandExecutionInput {
   readonly sessionID: string;
@@ -248,11 +249,15 @@ function assertV2KickoffResponse(response: unknown, operation: string): void {
  * Re-dispatch a retained native command kickoff. Used by both the initial
  * admission path and its delayed retry so agent selection and error handling
  * cannot drift between them.
+ *
+ * While an undo is staged, the host saves a synthetic input without starting a
+ * turn. A prompt commits the undo first, as it does for a typed message.
  */
 export async function dispatchV2Kickoff(args: {
   session: {
     prompt(payload: Record<string, unknown>): Promise<unknown>;
     synthetic(payload: Record<string, unknown>): Promise<unknown>;
+    get?: V2SessionOp;
   };
   selectAgent?: (sessionID: string, agent: string) => Promise<void>;
   recordKickoffText?: (sessionID: string, text: string) => void;
@@ -261,7 +266,8 @@ export async function dispatchV2Kickoff(args: {
   sessionID: string;
   dispatch: {method: 'prompt' | 'synthetic'; payload: Record<string, unknown>};
 }): Promise<void> {
-  const {sessionID, dispatch} = args;
+  const {sessionID} = args;
+  let {dispatch} = args;
   args.assertActive?.();
   const agent = dispatch.payload.agent;
   if (typeof agent === 'string' && agent.length > 0) {
@@ -271,6 +277,15 @@ export async function dispatchV2Kickoff(args: {
       );
     await args.selectAgent(sessionID, agent);
     args.assertActive?.();
+  }
+  if (dispatch.method === 'synthetic') {
+    const staged = await hasStagedRevert(args.session.get, sessionID);
+    args.assertActive?.();
+    if (staged) {
+      const payload = {...dispatch.payload};
+      delete payload.description;
+      dispatch = {method: 'prompt', payload};
+    }
   }
   if (dispatch.method === 'prompt') {
     args.recordKickoffText?.(sessionID, String(dispatch.payload.text ?? ''));

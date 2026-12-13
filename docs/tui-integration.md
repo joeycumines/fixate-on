@@ -4,26 +4,37 @@ Reference for the `fixate-on` TUI companion: keyboard shortcuts, passive command
 
 ## Keyboard shortcuts
 
-The companion registers chord bindings under the `ctrl+shift+g` prefix so single keystrokes stay out of the prompt input:
+Press `ctrl+y`, release it, then press the action key. Press `esc` to cancel a pending chord.
 
 | Chord | Action | Equivalent command |
 |---|---|---|
-| `ctrl+shift+g` `d` | Show dashboard | `/goal list` |
-| `ctrl+shift+g` `p` | Pause goal | `/goal pause` |
-| `ctrl+shift+g` `r` | Resume goal | `/goal resume` |
-| `ctrl+shift+g` `c` | Clear goal | `/goal clear` |
-| `ctrl+shift+g` `e` | Edit objective | `/goal edit` |
-| `ctrl+shift+g` `k` | Save checkpoint | `/goal checkpoint` |
+| `ctrl+y` `d` | Show dashboard | Dashboard in the palette |
+| `ctrl+y` `p` | Pause goal | `/goal pause` |
+| `ctrl+y` `r` | Resume goal | `/goal resume` |
+| `ctrl+y` `c` | Clear the selected goal | `/goal clear <goalId>` |
+| `ctrl+y` `e` | Edit objective | `/goal edit` |
+| `ctrl+y` `k` | Save checkpoint | `/goal checkpoint` |
+| `ctrl+y` `f` | Focus a goal (2.x) | `/goal focus` |
+| `ctrl+y` `a` | Add a goal (2.x) | `/goal add` |
+| `ctrl+y` `h` | Handback deliverables (2.x) | `/goal handback` |
 
-Some terminals deliver `ctrl+shift+g` as `0x07` so chords do not fire. Use the command palette (`ctrl+p`, then filter on `fixate:`) or `/goal` slash commands on any terminal.
+Terminals with extended keyboard reporting can also use `ctrl+shift+g` as the prefix. Other terminals send the same byte as `ctrl+g`, which OpenCode uses to jump to the first message. Use the command palette (`ctrl+p`, then filter on `fixate:`) or `/goal` slash commands on any terminal.
+
+Dialogs keep the session where you opened them. If your session has no goals, the dashboard can show goals from other sessions for reference. Open the owning session to control one. Use `/goal list` to find IDs for commands that target a single goal.
+
+On OpenCode 1.x, use the arrows or type to filter the list. A dot marks the focused goal. Press Enter for details, then Enter again for actions. In details, use the arrow keys, Page Up, Page Down, Home, End, or the mouse wheel. Escape returns to the conversation.
+
+With experimental workspaces enabled on 1.x, Add Goal and Start Sequence use the visible Home prompt to keep your `/warp` selection. Leave that prompt empty and exit shell mode before using either action. The dashboard follows the open session’s directory unless you pin the companion’s `directory` option.
 
 On OpenCode 2.x, while the goal dashboard is open, a modal keymap layer handles `up`/`down` (line scroll) and `pageup`/`pagedown` (half-page scroll) alongside the global `fixate-on.scroll.*` fallback bindings. Both stay inactive when the dashboard is closed so host arrow and page keys are unaffected.
 
 ## Passive command receipts on 2.x
 
-On OpenCode 2.x, native `/goal` commands and notices never call `session.prompt` or `session.synthetic`. Instead, the server registers the `fixate-on-output` RPC domain and publishes receipts on `rpc.fixate-on-output.output` with `{id, sessionID, text, kind, timestamp}` (`kind` is `command` or `notice`).
+On OpenCode 1.x the companion identifies the registered command in the server configuration, including a custom `commandName`. If the main template is missing or ambiguous, the companion reports the conflict before dispatch. On OpenCode 2.x the palette and shortcuts look up the plugin's native command for the session workspace. This also works with a custom `commandName`. If the catalog cannot distinguish it from a built-in or configured command, the companion shows an error. Hosts without a command catalog use the `goal-command` tool through a model turn.
 
-For the currently open session, command receipts open in a scrollable dialog (`up`/`down`, `pageup`/`pagedown`, `home`/`end`, or mouse wheel to scroll; `escape` or `enter` to close). Notices and receipts for other sessions render as session-scoped toasts.
+Native reporting, command receipts and notices leave the model inbox untouched. Commands that start work can also send a kickoff prompt. The server registers the `fixate-on-output` RPC domain and publishes receipts on `rpc.fixate-on-output.output` with `{id, sessionID, text, kind, timestamp}` (`kind` is `command` or `notice`).
+
+For the currently open session, command receipts open in a scrollable dialog (`up`/`down`, `pageup`/`pagedown`, `home`/`end`, or mouse wheel to scroll; `escape` or `enter` to close). Notices and receipts for other sessions in the workspace appear as session-scoped toasts. Long toasts show a preview. The full latest receipt remains available over RPC.
 
 The companion queries the latest receipt at startup and after `server.connected`, using monotonic server timestamps so delayed replays cannot overwrite a newer live receipt and repeated receipt IDs are ignored after display.
 
@@ -58,7 +69,7 @@ Both companions filter notifications at working boundaries so ongoing turns and 
 | Goal created or cleared | Yes |
 | Started working (resume, sequence promotion, resume after brake) | Yes |
 | Stopped working (pause, stall, deferral, error, brake, complete, blocked) | Yes |
-| Internal recovery pause while restoring persisted state on load | No |
+| Automatic waits during recovery, sequence queueing or background work | No |
 | Ongoing continuations of an already active goal | No |
 | Token and turn accounting updates | No |
 

@@ -537,7 +537,7 @@ try {
     await scenarios[name]!(registry.url);
   }
 } finally {
-  await tmux('kill-server');
+  await tmux('kill-session', '-t', SESSION);
   registry?.stop();
   rmSync(base, {recursive: true, force: true});
 }

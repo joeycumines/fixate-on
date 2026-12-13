@@ -1,9 +1,14 @@
+import {createOpencodeClient as legacyClient} from '@opencode-ai/sdk';
+import {createOpencodeClient as flatClient} from '@opencode-ai/sdk/v2';
+import type {RuntimeState} from '../src/session-runtime.ts';
 import {expect, test} from 'bun:test';
 import {waitFor} from './wait-for.ts';
 import {TEST_WORKSPACE_DIR} from './identity-stub.ts';
 import {GoalsPlugin} from '../src/plugin.ts';
 import {spawnForeignOwner} from './lease-fixture.ts';
 import {sessionStatePaths} from '../src/session-paths.ts';
+import {readDiskGoalSnapshots} from '../src/tui-disk-state.ts';
+import {serializeGoalForTui} from '../src/tui-state.ts';
 import {parseGoalArguments} from '../src/commands.ts';
 import {handleFocusGoal} from '../src/tools.ts';
 import {createGoalState, GoalStateMachine} from '../src/state-machine.ts';
@@ -1751,16 +1756,21 @@ test('compaction preserves seenTokens to prevent double-counting of old messages
 
   const status1 = await runGoalCommand(hooks, 's1', 'status --verbose');
   expect(status1).not.toContain('Context tokens: 0/');
+  expect(status1).toContain('Context tokens: 150/');
 
   await hooks.event!({type: 'session.compacted', sessionID: 's1'} as never);
 
   const status2 = await runGoalCommand(hooks, 's1', 'status --verbose');
-  expect(status2).toContain('Context tokens: 0/');
+  // The maxTokens denominator covers all windows. Only usage in the new
+  // window resets, and a redelivered message must not count in either one.
+  expect(status2).toContain('Context tokens: 150/');
+  expect(status2).toContain('Since compaction: 0 context tokens');
 
   await hooks.event!(msgEvent as never);
 
   const status3 = await runGoalCommand(hooks, 's1', 'status --verbose');
-  expect(status3).toContain('Context tokens: 0/');
+  expect(status3).toContain('Context tokens: 150/');
+  expect(status3).toContain('Since compaction: 0 context tokens');
 
   const newMsgEvent = {
     type: 'message.updated',
@@ -1776,7 +1786,8 @@ test('compaction preserves seenTokens to prevent double-counting of old messages
   await hooks.event!(newMsgEvent as never);
 
   const status4 = await runGoalCommand(hooks, 's1', 'status --verbose');
-  expect(status4).toContain('Context tokens: 280/');
+  expect(status4).toContain('Context tokens: 430/');
+  expect(status4).toContain('Since compaction: 280 context tokens');
 });
 
 test('compaction resets noProgressTurns and noToolCallTurns', async () => {
@@ -1815,49 +1826,61 @@ test('compaction resets noProgressTurns and noToolCallTurns', async () => {
   expect(status2).toContain('No-progress turns: 0');
 });
 
-test('messages fetch failure is logged via logError', async () => {
-  const logCalls: unknown[] = [];
-  const client = {
-    app: {
-      log: async (input: unknown) => {
-        logCalls.push(input);
+for (const [sdkShape, makeClient] of [
+  [undefined, legacyClient],
+  ['flat', flatClient],
+] as const) {
+  test(`messages fetch failure reaches /log via the ${sdkShape ?? 'default'} SDK`, async () => {
+    const logCalls: unknown[] = [];
+    const fetcher = async (request: Request) => {
+      if (request.method === 'POST' && new URL(request.url).pathname === '/log')
+        logCalls.push(await request.json());
+      return Response.json(true);
+    };
+    const client = {
+      app: makeClient({
+        baseUrl: 'http://sdk.test',
+        fetch: fetcher as unknown as typeof fetch,
+      }).app,
+      session: {
+        messages: async () => {
+          throw new Error('SDK connection failed');
+        },
+        promptAsync: async () => {
+          return {};
+        },
       },
-    },
-    session: {
-      messages: async () => {
-        throw new Error('SDK connection failed');
+    };
+    const hooks = await GoalsPlugin(
+      {client, directory: TEST_WORKSPACE_DIR},
+      {
+        sdkShape,
+        persistState: false,
+        minDelayMs: 0,
+        noToolCallTurnsBeforePause: 0,
       },
-      promptAsync: async () => {
-        return {};
-      },
-    },
-  };
-  const hooks = await GoalsPlugin(
-    {client, directory: TEST_WORKSPACE_DIR},
-    {
-      persistState: false,
-      minDelayMs: 0,
-      noToolCallTurnsBeforePause: 0,
-    },
-  );
-  const output: {parts: {type: string; text: string}[]} = {parts: []};
-  await hooks['command.execute.before']!(
-    {command: 'goal', sessionID: 's1', arguments: 'test objective'},
-    output,
-  );
-  await hooks.event!({type: 'session.idle', sessionID: 's1'});
+    );
+    const output: {parts: {type: string; text: string}[]} = {parts: []};
+    await hooks['command.execute.before']!(
+      {command: 'goal', sessionID: 's1', arguments: 'test objective'},
+      output,
+    );
+    await hooks.event!({type: 'session.idle', sessionID: 's1'});
 
-  const errorLogs = logCalls.filter(c => {
-    const log = c as {level?: string};
-    return log?.level === 'error';
+    const errorLogs = logCalls.filter(c => {
+      const log = c as {level?: string};
+      return log?.level === 'error';
+    });
+    expect(errorLogs.length).toBeGreaterThan(0);
+    const firstError = errorLogs[0] as {message?: string; service?: string};
+    expect(firstError.service).toBe('fixate-on');
+    expect(firstError?.message).toContain(
+      'Failed to read session state for continuation',
+    );
+    expect(firstError?.message).toContain('SDK connection failed');
+    await hooks.dispose?.();
   });
-  expect(errorLogs.length).toBeGreaterThan(0);
-  const firstError = errorLogs[0] as {message?: string};
-  expect(firstError?.message).toContain(
-    'Failed to read session state for continuation',
-  );
-  expect(firstError?.message).toContain('SDK connection failed');
-});
+}
 
 test('compaction resets budgetWrapupSent to allow wrapup on regrowth', async () => {
   const promptCalls: unknown[] = [];
@@ -1952,6 +1975,118 @@ test('compaction resets budgetWrapupSent to allow wrapup on regrowth', async () 
   expect(JSON.stringify(promptCalls[1])).toContain(
     'max context tokens reached',
   );
+});
+
+test('restart after compaction cannot spend a second context allowance', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'context-restart-'));
+  const stateRoot = join(directory, 'goals');
+  const start = () =>
+    makePlugin({
+      persistState: true,
+      stateRoot,
+      idlePoller: false,
+      kickoffDelayMs: 60000,
+    });
+  let plugin = await start();
+  const event = (type: string, info?: unknown) =>
+    plugin.hooks.event!({
+      event: {type, properties: {sessionID: 's1', info}},
+    } as never);
+  const read = (id: string, input: number) =>
+    event('message.updated', {
+      role: 'assistant',
+      id,
+      tokens: {input, output: 0},
+    });
+  try {
+    await runGoalCommand(plugin.hooks, 's1', 'Investigate --max-tokens 200');
+    await read('initial', 100);
+    await event('session.compacted');
+    await read('report', 135);
+    await plugin.hooks.dispose?.();
+    plugin = await start();
+    await read('followup', 50);
+    await event('session.idle');
+    const {statePath, ledgerPath} = sessionStatePaths(stateRoot, 's1');
+    const [restored] = (await recoverState(statePath, ledgerPath)).goals;
+    expect(plugin.promptCalls).toHaveLength(1);
+    expect(plugin.promptCalls[0]).toMatchObject({
+      body: {
+        parts: [
+          expect.objectContaining({
+            text: expect.stringContaining('max context tokens reached'),
+          }),
+        ],
+      },
+    });
+    expect(restored.turnCount).toBe(0);
+    expect(restored.stopReason).toBe('max context tokens reached');
+    expect(serializeGoalForTui(restored).totalTokens).toBe(235);
+    expect(chargedTokens(restored.usage)).toBe(285);
+    await read('report', 135);
+    const [replayed] = (await recoverState(statePath, ledgerPath)).goals;
+    expect(chargedTokens(replayed.usage)).toBe(285);
+  } finally {
+    await plugin.hooks.dispose?.();
+    await rm(directory, {recursive: true, force: true});
+  }
+});
+
+test('a spent context limit survives compaction and resume until the user sets a new goal', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'context-brake-'));
+  const stateRoot = join(directory, 'goals');
+  const {hooks} = await makePlugin({
+    persistState: true,
+    stateRoot,
+    idlePoller: false,
+    kickoffDelayMs: 60000,
+  });
+  const command = (args: string) => runGoalCommand(hooks, 's1', args);
+  const event = (type: string, info?: unknown) =>
+    hooks.event!({event: {type, properties: {sessionID: 's1', info}}} as never);
+  try {
+    await command('Make a draft --max-tokens 100');
+    await event('message.updated', {
+      role: 'assistant',
+      id: 'draft',
+      tokens: {input: 60, output: 20},
+    });
+    await event('session.compacted');
+    await event('message.updated', {
+      role: 'assistant',
+      id: 'review',
+      tokens: {input: 20, output: 10},
+    });
+    await event('session.idle');
+
+    const {statePath, ledgerPath} = sessionStatePaths(stateRoot, 's1');
+    const [goal] = (await recoverState(statePath, ledgerPath)).goals;
+    expect(goal.stopReason).toBe('max context tokens reached');
+    expect(serializeGoalForTui(goal).totalTokens).toBe(110);
+    expect(
+      (await readDiskGoalSnapshots(directory, statePath)).snapshots[0]
+        .totalTokens,
+    ).toBe(110);
+    for (const action of ['status', 'status --verbose']) {
+      const status = await command(action);
+      expect(status).toContain('110/100');
+      expect(status).toContain('--max-tokens');
+      expect(status).not.toContain('resume to continue');
+    }
+    expect(await command('resume')).toContain('--max-tokens');
+    expect(await command('status')).toContain('Working');
+    await event('session.idle');
+    expect(await command('status')).toContain('Paused');
+    expect(await command('edit Finish the draft')).toContain('--max-tokens');
+    expect(await command('status')).toContain('110/100');
+    await command('Finish the draft --max-tokens 500');
+    const replacement = await command('status');
+    expect(replacement).toContain('Working');
+    expect(replacement).toContain('0/500');
+  } finally {
+    await hooks.dispose?.();
+    await rm(directory, {recursive: true, force: true});
+  }
 });
 
 test('compaction preserves context budget via compactionBaselineTokens', async () => {
@@ -2416,6 +2551,32 @@ test('multiple goals in one session can be listed', async () => {
   expect(text).toMatch(/second goal/);
 });
 
+test('a bare command with limits replaces only the selected goal and only after validation', async () => {
+  const {hooks} = await makePlugin({idlePoller: false});
+  const command = (text: string) => runGoalCommand(hooks, 's1', text);
+  try {
+    await command('first goal');
+    await command('add second goal');
+    await command('focus 1');
+    await command('pause');
+    const before = await command('list');
+    expect(await command('new task --max-turns=1.5')).toMatch(
+      /positive integer/,
+    );
+    expect(await command('list')).toBe(before);
+    expect(await command('new task --budget=1.001k')).toContain(
+      'New active goal',
+    );
+    const [live] = (await command('list')).split('Archived');
+    expect(live).toContain('Goals (2)');
+    expect(live).toContain('[idle] second goal');
+    expect(live).toContain('[focused] new task');
+    expect(live).not.toContain('first goal');
+  } finally {
+    await hooks.dispose?.();
+  }
+});
+
 test('focus switches between goals', async () => {
   const {hooks} = await makePlugin();
   await runGoalCommand(hooks, 's1', 'first goal');
@@ -2461,7 +2622,7 @@ test('command with wrong command name is ignored', async () => {
 
 // Cross-module integration tests
 
-test('sequence auto-promotes next goal after completion', async () => {
+test('sequence keeps the head during retries when completion verification is unavailable', async () => {
   const {hooks} = await makePlugin();
   await runGoalCommand(hooks, 's1', 'sequence build it; test it; ship it');
   const updateGoalTool = hooks.tool!.update_goal as {
@@ -2473,6 +2634,7 @@ test('sequence auto-promotes next goal after completion', async () => {
   expect(status).toMatch(/build it/);
   const list = await runGoalCommand(hooks, 's1', 'list');
   expect(list).toMatch(/completion verification unavailable/);
+  expect(list.match(/queued/gi)?.length).toBe(2);
 });
 
 test('focus activates a blocked goal', async () => {
@@ -2595,6 +2757,53 @@ test('completed goal not resurrected after restart', async () => {
   expect(status).toMatch(/no attestation could be obtained/);
   await hooks2.dispose?.();
   await rm(dir, {recursive: true, force: true});
+});
+
+test('replacing a queued objective cannot start a second kickoff or consume a pending human turn', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'queued-replace-'));
+  const stateRoot = join(directory, 'goals');
+  const sessionID = 'pipeline';
+  const hooks = await GoalsPlugin(
+    {directory, client: makeClient().client},
+    {stateRoot, idlePoller: false, kickoffDelayMs: 60000},
+  );
+  const {runtime} = hooks as typeof hooks & {runtime: RuntimeState};
+  const command = (args: string) =>
+    runtime.executeSlashCommand!(
+      {command: 'goal', sessionID, arguments: args},
+      {skipReplayRecord: true, skipKickoff: true},
+    );
+  try {
+    expect(
+      (await command('sequence Draft; Revise; Deliver')).enteredActive,
+    ).toBe(true);
+    expect((await command('focus 2')).ok).toBe(true);
+    await hooks['chat.message']!(
+      {sessionID},
+      {parts: [{type: 'text', text: 'What progress have you made?'}]},
+    );
+    const revised = await command('Proofread the draft');
+    expect(revised.ok).toBe(true);
+    expect(revised.enteredActive).toBe(false);
+    expect(revised.activatedGoal).toBeNull();
+    expect(runtime.userInterventions.get(sessionID)?.pending).toBe(true);
+    const {statePath, ledgerPath} = sessionStatePaths(stateRoot, sessionID);
+    const recovered = await recoverState(statePath, ledgerPath);
+    expect(
+      recovered.goals.map(g => [g.condition, g.status, g.stopReason]),
+    ).toEqual([
+      ['Draft', 'active', ''],
+      ['Proofread the draft', 'paused', 'queued'],
+      ['Deliver', 'paused', 'queued'],
+    ]);
+    expect(recovered.focusedGoalIds).toContainEqual({
+      sessionID,
+      goalId: recovered.goals[1].goalId,
+    });
+  } finally {
+    await hooks.dispose?.();
+    await rm(directory, {recursive: true, force: true});
+  }
 });
 
 test('sequence recovery after restart', async () => {

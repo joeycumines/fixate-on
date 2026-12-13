@@ -1,18 +1,34 @@
+import type {ActivationStops} from './activation-stops.ts';
+import {GoalCreation} from './goal-creation.ts';
+import {applyObjectiveEdit} from './state-machine.ts';
 import type {
   FocusResult,
   GoalProgressNote,
   GoalState,
   GoalStateMachine,
-  GoalStatus,
 } from './state-machine.ts';
-import {MAX_LIVE_GOALS, TERMINAL_STATUSES} from './state-machine.ts';
+import {
+  exceedsGoalTermLimit,
+  MAX_COMMAND_ARGUMENT_LENGTH,
+  MAX_LIVE_GOALS,
+  MAX_GOAL_OBJECTIVE_LENGTH,
+  TERMINAL_STATUSES,
+} from './goal-types.ts';
+import {
+  pausedAfterActivation,
+  preparingKickoff,
+  type KickoffPreparation,
+} from './kickoff-preparation.ts';
 import type {GoalResult} from './persistence.ts';
 import {
+  contextLimitGuidance,
   formatGoalList,
   formatGoalResult,
   formatHistory,
   formatHistoryRaw,
   formatStatus,
+  queuedResumeHint,
+  terminalGuidance,
 } from './commands-format.ts';
 import {
   parseGoalCommand,
@@ -27,11 +43,12 @@ import {
 } from './commands-args.ts';
 import type {CreateGoalOptions} from './tools.ts';
 import {buildHandbackDeliverable} from './handback.ts';
-import {stopReasonLabel} from './status-label.ts';
-import {BACKGROUND_PAUSE_STOP_REASON} from './plugin-v2-helpers.ts';
+import {
+  SELF_RESOLVING_STOP_REASONS,
+  statusTag,
+  stopReasonLabel,
+} from './status-label.ts';
 
-const MAX_OBJECTIVE_LENGTH = 4000;
-const MAX_COMMAND_ARGUMENT_LENGTH = 10000;
 const MAX_CHECKPOINTS = 20;
 
 export interface CommandSessionContext {
@@ -53,6 +70,7 @@ export interface CommandSessionContext {
   getMachineById?: (goalId: string) => GoalStateMachine | null;
   listActiveGoals: () => GoalState[];
   listArchivedResults: () => GoalResult[];
+  prepareGoalUsage?: (budgeted: boolean) => Promise<void>;
   createGoal: (
     objective: string,
     options: CreateGoalOptions,
@@ -93,6 +111,8 @@ export interface CommandOutcome {
   targetRunId?: string;
   /** The semantic revision accepted by this command, before persistence awaits. */
   targetRevision?: number;
+  /** Whether this command activated work, when known before dispatch. */
+  enteredActive?: boolean;
 }
 
 const passOutcome = (
@@ -109,6 +129,12 @@ const passOutcome = (
 });
 const failOutcome = (text: string): CommandOutcome => ({ok: false, text});
 
+function checkpointWarning(session: CommandSessionContext): string {
+  return session.isOwnedElsewhere?.()
+    ? 'Snapshot NOT SAVED — this host could not acquire the session file. Check for another running process.'
+    : 'Snapshot NOT SAVED — the change is live in memory. Ledger entries may restore it on restart. Check goal status before retrying.';
+}
+
 export async function handleCommand(
   args: string,
   session: CommandSessionContext,
@@ -122,7 +148,12 @@ export async function handleCommandOutcome(
   args: string,
   session: CommandSessionContext,
   commandName = 'goal',
-  options: {hasAttachments?: boolean; userCommandStartedAt?: number} = {},
+  options: {
+    hasAttachments?: boolean;
+    activationStops?: ActivationStops;
+    kickoffPreparation?: KickoffPreparation;
+    userCommandStartedAt?: number;
+  } = {},
 ): Promise<CommandOutcome> {
   const userCommandStartedAt = options.userCommandStartedAt ?? Date.now();
   if (args.length > MAX_COMMAND_ARGUMENT_LENGTH) {
@@ -149,12 +180,20 @@ export async function handleCommandOutcome(
     !['set', 'add', 'sequence', 'resume', 'edit'].includes(command.action)
   )
     return failOutcome(ATTACHMENT_ACTIVATION_ERROR);
+  const queueHint = () =>
+    session.isOrdered()
+      ? queuedResumeHint(session.listActiveGoals(), commandName)
+      : undefined;
   const verbose = command.verbose;
   if (command.action === 'status') {
     const machine = session.getMachine();
     if (machine) {
       return passOutcome(
-        formatStatus(machine.snapshot(), commandName, {verbose}),
+        formatStatus(machine.snapshot(), commandName, {
+          verbose,
+          queueHint:
+            machine.state.stopReason === 'queued' ? queueHint() : undefined,
+        }),
       );
     }
     const archived = session.listArchivedResults();
@@ -263,8 +302,7 @@ export async function handleCommandOutcome(
     return passOutcome(deliverable.externalReviewPayload);
   }
 
-  // `clear <goalId>` clears a specific goal. The bare `clear` command wipes the
-  // whole session and warns if multiple active goals exist to prevent accidental deletion.
+  // Bare clear is refused when the user must choose among multiple goals.
   // Match verb case-insensitively while preserving the goal reference case verbatim.
   if (command.action === 'clear') {
     const requestedRef = command.operand;
@@ -286,7 +324,14 @@ export async function handleCommandOutcome(
       }
       await session.removeGoal(target.goalId);
       await session.persist();
-      return passOutcome(`Goal cleared: ${target.condition}`);
+      return passOutcome(
+        [`Goal cleared: ${target.condition}`, queueHint()]
+          .filter(Boolean)
+          .join('\n'),
+        target.goalId,
+        target.revision,
+        target.runId,
+      );
     }
     const activeGoals = session.listActiveGoals();
     if (activeGoals.length === 0) {
@@ -330,61 +375,33 @@ export async function handleCommandOutcome(
         `No active goal. Set one with \`/${commandName} <condition>\`.`,
       );
     }
-    // Snapshot once, then retry under the machine lock: an escalation or an
-    // idle re-arm can win the lock between the snapshot and the write, and a
-    // failed attempt must not leave the goal auto-resumable (transition failed
-    // against a background pause) or active with a stop reason (mutate guard
-    // failed against a re-arm). Two rounds cover both interleavings.
-    for (let round = 0; round < 2; round++) {
-      const goal = machine.snapshot();
-      if (goal.status !== 'active') {
-        // An automatic background-wait pause is re-armable by the next idle. An
-        // explicit pause command must take ownership of it, or the goal silently
-        // resumes despite the user (or the TUI card action) asking to stop it.
-        if (goal.stopReason === BACKGROUND_PAUSE_STOP_REASON) {
-          const restated = await machine.mutate(
-            g => {
-              g.stopReason = 'explicit pause';
-              g.stoppedAt = Date.now();
-            },
-            {
-              source: 'slash-command',
-              detail: ref
-                ? 'User paused this goal from its card.'
-                : 'User paused the background-paused goal.',
-              guard: g =>
-                g.status === 'paused' &&
-                g.stopReason === BACKGROUND_PAUSE_STOP_REASON,
-            },
-          );
-          if (restated.ok) {
-            await session.persist();
-            return passOutcome(`Goal paused: ${goal.condition}`);
-          }
-          continue;
-        }
-        // Render through the shared label so the internal ledger token is not exposed.
-        return passOutcome(
-          `Goal is already paused (${stopReasonLabel(goal.stopReason) || goal.status}).`,
-        );
-      }
-      const pauseResult = await machine.transition('paused', {
-        source: 'slash-command',
-        stopReason: 'paused',
-        detail: ref
-          ? 'User paused this goal from its card.'
-          : 'User paused the active goal.',
-        // Re-check under the machine lock: an escalation may have paused the
-        // goal (or an idle re-armed it) after the snapshot above.
-        guard: g => g.status === 'active' || g.finalizing,
-      });
-      if (pauseResult.ok) {
-        await session.persist();
-        return passOutcome(`Goal paused: ${goal.condition}`);
-      }
+    const pause = await machine.pause({
+      source: 'slash-command',
+      stopReason: 'paused',
+      detail: ref
+        ? 'User paused this goal from its card.'
+        : 'User paused the active goal.',
+      restate: {
+        stopReasons: SELF_RESOLVING_STOP_REASONS,
+        stopReason: 'explicit pause',
+        detail: 'User paused the automatically waiting goal.',
+      },
+    });
+    if (!pause.ok) return failOutcome(pause.error ?? 'Failed to pause goal.');
+    const goal = pause.snapshot;
+    if (TERMINAL_STATUSES.has(goal.status)) {
+      return failOutcome(
+        `Goal is ${goal.status} (terminal) and cannot be paused. ${terminalGuidance(goal, commandName)}`,
+      );
     }
-    return failOutcome(
-      'Failed to pause goal: the goal changed while pausing; retry.',
+    if (pause.changed) await session.persist();
+    return passOutcome(
+      pause.changed
+        ? `Goal paused: ${goal.condition}`
+        : `Goal is already paused (${stopReasonLabel(goal.stopReason, commandName, goal.status) || goal.status}).`,
+      goal.goalId,
+      goal.revision,
+      goal.runId,
     );
   }
 
@@ -413,137 +430,140 @@ export async function handleCommandOutcome(
         `No active goal. Set one with \`/${commandName} <condition>\`.`,
       );
     }
-    const goal = machine.snapshot();
-    if (
-      options.hasAttachments &&
-      session.kickoffAdmissionInFlight?.(goal.goalId)
-    ) {
-      return failOutcome(
-        'The previous kickoff admission is still in flight. Wait for it to finish before resuming with attachments.',
-      );
-    }
-    if (
-      (goal.kickoffAdmissionPending ||
-        goal.stopReason === 'kickoff admission failed') &&
-      !options.hasAttachments &&
-      !session.hasRetainedKickoff?.(goal.goalId)
-    ) {
-      return failOutcome(
-        `The original kickoff inputs are no longer available. Resubmit \`/${commandName} resume ${goal.goalId}\` with the original attachments, or explicitly edit the objective to start a new kickoff.`,
-      );
-    }
-    if (goal.status === 'active') {
-      if (
-        options.hasAttachments &&
-        !goal.kickoffAdmissionPending &&
-        !session.hasRetainedKickoff?.(goal.goalId)
-      ) {
-        return failOutcome(ATTACHMENT_ACTIVATION_ERROR);
-      }
-      return passOutcome(
-        'Goal is already running.',
+    const target = machine;
+    const result = await target.resume({
+      activationAt: userCommandStartedAt,
+      source: 'slash-command',
+      detail: 'User resumed the goal.',
+      restart: {kickoffAdmissionPending: options.hasAttachments},
+      validate: goal => {
+        if (TERMINAL_STATUSES.has(goal.status))
+          return `Goal is ${goal.status} (terminal) and cannot be resumed. ${terminalGuidance(goal, commandName)}`;
+        const retained = session.hasRetainedKickoff?.(goal.goalId);
+        // A plain resume may retry an existing dispatch while an edit is
+        // preparing additional files. The edit remains its successor.
+        if (
+          ((options.hasAttachments || !retained) && preparingKickoff(target)) ||
+          (options.hasAttachments &&
+            session.kickoffAdmissionInFlight?.(goal.goalId))
+        ) {
+          return 'The previous kickoff admission is still in flight. Wait for it to finish before resuming.';
+        }
+        if (
+          (goal.kickoffAdmissionPending ||
+            goal.stopReason === 'kickoff admission failed') &&
+          !options.hasAttachments &&
+          !retained
+        ) {
+          return `The original kickoff inputs are no longer available. Resubmit \`/${commandName} resume ${goal.goalId}\` with the original attachments, or explicitly edit the objective to start a new kickoff.`;
+        }
+        if (
+          goal.status === 'active' &&
+          options.hasAttachments &&
+          !goal.kickoffAdmissionPending &&
+          !retained
+        )
+          return ATTACHMENT_ACTIVATION_ERROR;
+        if (
+          options.kickoffPreparation &&
+          !options.kickoffPreparation.claim(target)
+        )
+          return 'The previous kickoff admission is still in flight.';
+        return;
+      },
+      onAlreadyActive: () => options.activationStops?.supersedeEarlier(target),
+    });
+    if (!result.ok)
+      return failOutcome(result.error ?? 'Failed to resume goal.');
+    const goal = result.snapshot;
+    if (result.changed) await session.persist();
+    const message = result.changed
+      ? `Goal resumed: ${goal.condition} (turn count restarted at 0, token usage preserved.)`
+      : 'Goal is already running.';
+    return {
+      ...passOutcome(
+        [message, contextLimitGuidance(goal, commandName)]
+          .filter(Boolean)
+          .join('\n'),
         goal.goalId,
         goal.revision,
         goal.runId,
-      );
-    }
-    if (TERMINAL_STATUSES.has(goal.status)) {
+      ),
+      enteredActive: result.changed,
+    };
+  }
+
+  if (command.action === 'accept' || command.action === 'reject') {
+    const machine = session.getMachine();
+    if (!machine) {
       return failOutcome(
-        `Goal is ${goal.status} (terminal) and cannot be resumed. Run \`/${commandName} clear\` and create a new goal.`,
+        `No active goal. Set one with \`/${commandName} <condition>\`.`,
       );
     }
-    const resumeResult = await machine.transition('active', {
-      source: 'slash-command',
-      stopReason: '',
-      detail: 'User resumed the goal.',
-      // The marker and budget reset belong to the accepted activation. A
-      // competing resume that loses the transition cannot undo either field.
-      restart: {kickoffAdmissionPending: options.hasAttachments},
-    });
-    if (!resumeResult.ok) {
-      return failOutcome(`Failed to resume goal: ${resumeResult.error}`);
-    }
-    await session.persist();
+    const goal = machine.snapshot();
+    if (TERMINAL_STATUSES.has(goal.status))
+      return failOutcome(
+        `Goal is ${goal.status} (terminal). ${terminalGuidance(goal, commandName)}`,
+      );
+    const proposal = goal.pendingProposal;
+    if (!proposal)
+      return failOutcome(`No pending proposal to ${command.action}.`);
+    const rawArg = command.operand;
+    if (rawArg && rawArg !== proposal.proposalId)
+      return failOutcome(
+        `Proposal ID mismatch: pending proposal is "${proposal.proposalId}", but "${rawArg}" was requested.`,
+      );
+
+    const accept = command.action === 'accept';
+    if (accept && exceedsGoalTermLimit(proposal))
+      return failOutcome(
+        `Each proposed term, artifact pointer and reason must be ${MAX_GOAL_OBJECTIVE_LENGTH} characters or fewer.`,
+      );
+    const label = `proposal [${proposal.proposalId}]`;
+    const decision = `${accept ? 'Accepted' : 'Rejected'} ${label}`;
+    const applied = await machine.mutate(
+      g => {
+        if (accept) {
+          if (proposal.objective) g.condition = proposal.objective;
+          if (proposal.successCriteria !== undefined)
+            g.successCriteria = proposal.successCriteria;
+          if (proposal.constraints !== undefined)
+            g.constraints = proposal.constraints;
+          if (proposal.artifactPointers !== undefined)
+            g.artifactPointers = proposal.artifactPointers;
+          g.objectiveUpdatedPending = true;
+        }
+        g.pendingProposal = null;
+        g.lastStatus = `${decision}: ${proposal.reason}`;
+      },
+      {
+        source: 'slash-command',
+        publishAfterAppend: true,
+        detail: `Human ${accept ? 'accepted' : 'rejected'} ${label}: ${proposal.reason}`,
+        guard: current =>
+          !TERMINAL_STATUSES.has(current.status) &&
+          session.getMachine() === machine &&
+          current.runId === goal.runId &&
+          current.revision === goal.revision &&
+          current.pendingProposal?.proposalId === proposal.proposalId,
+      },
+    );
+    if (!applied.ok)
+      return failOutcome(
+        `Could not ${command.action} ${label}. The goal or proposal changed. Run /${commandName} status to review it.`,
+      );
+    const saved = await session.persist();
+    const message = accept
+      ? `${decision}: terms updated.\nReason: ${proposal.reason}`
+      : `${decision}.`;
     return passOutcome(
-      `Goal resumed: ${goal.condition} (turn count restarted at 0 for a fresh budget window.)`,
+      saved
+        ? message
+        : `${message}\nNOT SAVED — the host could not save the updated snapshot.`,
       goal.goalId,
-      resumeResult.revision,
+      applied.revision,
       goal.runId,
     );
-  }
-
-  if (command.action === 'accept') {
-    const machine = session.getMachine();
-    if (!machine) {
-      return failOutcome(
-        `No active goal. Set one with \`/${commandName} <condition>\`.`,
-      );
-    }
-    const goal = machine.snapshot();
-    if (!goal.pendingProposal) {
-      return failOutcome('No pending proposal to accept.');
-    }
-    const proposal = goal.pendingProposal;
-    const rawArg = command.operand;
-    if (rawArg && rawArg !== proposal.proposalId) {
-      return failOutcome(
-        `Proposal ID mismatch: pending proposal is "${proposal.proposalId}", but "${rawArg}" was requested.`,
-      );
-    }
-    await machine.mutate(
-      g => {
-        if (proposal.objective) g.condition = proposal.objective;
-        if (proposal.successCriteria !== undefined)
-          g.successCriteria = proposal.successCriteria;
-        if (proposal.constraints !== undefined)
-          g.constraints = proposal.constraints;
-        if (proposal.artifactPointers !== undefined)
-          g.artifactPointers = proposal.artifactPointers;
-        g.pendingProposal = null;
-        g.objectiveUpdatedPending = true;
-        g.lastStatus = `Accepted proposal [${proposal.proposalId}]: ${proposal.reason}`;
-      },
-      {
-        source: 'slash-command',
-        detail: `Human accepted proposal [${proposal.proposalId}]: ${proposal.reason}`,
-      },
-    );
-    await session.persist();
-    return passOutcome(
-      `Accepted proposal [${proposal.proposalId}]: terms updated.\nReason: ${proposal.reason}`,
-    );
-  }
-
-  if (command.action === 'reject') {
-    const machine = session.getMachine();
-    if (!machine) {
-      return failOutcome(
-        `No active goal. Set one with \`/${commandName} <condition>\`.`,
-      );
-    }
-    const goal = machine.snapshot();
-    if (!goal.pendingProposal) {
-      return failOutcome('No pending proposal to reject.');
-    }
-    const proposal = goal.pendingProposal;
-    const rawArg = command.operand;
-    if (rawArg && rawArg !== proposal.proposalId) {
-      return failOutcome(
-        `Proposal ID mismatch: pending proposal is "${proposal.proposalId}", but "${rawArg}" was requested.`,
-      );
-    }
-    await machine.mutate(
-      g => {
-        g.pendingProposal = null;
-        g.lastStatus = `Rejected proposal [${proposal.proposalId}]: ${proposal.reason}`;
-      },
-      {
-        source: 'slash-command',
-        detail: `Human rejected proposal [${proposal.proposalId}]: ${proposal.reason}`,
-      },
-    );
-    await session.persist();
-    return passOutcome(`Rejected proposal [${proposal.proposalId}].`);
   }
 
   // Edit objective: accepts either `edit <objective>` (focused goal) or
@@ -562,18 +582,23 @@ export async function handleCommandOutcome(
       );
     }
     const newObjective = stripWrappingQuotes(editOperand);
-    if (!newObjective) {
+    if (!newObjective.trim()) {
       return failOutcome(
         `No new objective provided. Use \`/${commandName} edit <new objective>\`.`,
       );
     }
-    if (newObjective.length > MAX_OBJECTIVE_LENGTH) {
+    if (newObjective.length > MAX_GOAL_OBJECTIVE_LENGTH) {
       return failOutcome(
-        `Goal objective must be ${MAX_OBJECTIVE_LENGTH} characters or fewer.`,
+        `Goal objective must be ${MAX_GOAL_OBJECTIVE_LENGTH} characters or fewer.`,
       );
     }
-    const editGoal = machine.snapshot();
-    if (session.kickoffAdmissionInFlight?.(editGoal.goalId)) {
+    const editGoal = machine.pendingActivation?.snapshot ?? machine.snapshot();
+    const canEdit = () =>
+      !preparingKickoff(machine, options.kickoffPreparation) &&
+      !session.kickoffAdmissionInFlight?.(editGoal.goalId);
+    const claimEdit = () =>
+      canEdit() && (options.kickoffPreparation?.claim(machine) ?? true);
+    if (!canEdit()) {
       return failOutcome(
         'The previous kickoff admission is still in flight. Wait for it to finish before editing this goal.',
       );
@@ -589,60 +614,57 @@ export async function handleCommandOutcome(
       return failOutcome(ATTACHMENT_ACTIVATION_ERROR);
     if (TERMINAL_STATUSES.has(editGoal.status)) {
       return failOutcome(
-        `Goal is ${editGoal.status} (terminal) and cannot be edited. Run \`/${commandName} clear\` and create a new goal.`,
+        `Goal is ${editGoal.status} (terminal) and cannot be edited. ${terminalGuidance(editGoal, commandName)}`,
       );
     }
-    let editRevision = editGoal.revision;
-    if (editGoal.status !== 'active') {
-      const editTransitionResult = await machine.transition('active', {
-        source: 'slash-command',
-        expectedRevision: editRevision,
-        stopReason: '',
-        detail: 'User edited the goal objective',
-        // Only the successful activation owns this marker. A concurrent edit
-        // that loses the transition must not restore an older marker over it.
-        // This does not reset the edit's preserved run budgets.
-        requireKickoffAdmission: options.hasAttachments,
-      });
-      if (!editTransitionResult.ok) {
-        return failOutcome(
-          `Failed to edit goal: ${editTransitionResult.error}`,
-        );
-      }
-      editRevision = editTransitionResult.revision!;
-    }
-    const edited = await machine.mutate(
-      goal => {
-        goal.condition = newObjective;
-        // An explicit replacement objective can waive inputs lost on restart.
-        // Live retained inputs stay required until they are actually admitted.
-        if (
-          !options.hasAttachments &&
-          !session.hasRetainedKickoff?.(goal.goalId)
-        )
-          goal.kickoffAdmissionPending = false;
-        goal.objectiveUpdatedPending = true;
-        goal.noProgressTurns = 0;
-        goal.noToolCallTurns = 0;
-        goal.lastCountedProgressMessageID = '';
-        goal.stalledTurnCounted = false;
-        goal.lastNoToolCallMessageID = '';
-        goal.lastStatus = 'Goal objective updated.';
-      },
-      {
-        source: 'slash-command',
-        detail: 'User edited the goal objective',
-        guard: goal =>
-          goal.status === 'active' &&
-          goal.revision === editRevision &&
-          session
-            .listActiveGoals()
-            .some(current => current.goalId === goal.goalId),
-      },
-    );
+    // Publish the new terms and their input requirement in one commit.
+    // A stop queued during persistence must see the complete edit.
+    const edit = {
+      condition: newObjective,
+      // An explicit edit can waive lost inputs, but never live retained ones.
+      kickoffAdmissionPending: !!(
+        options.hasAttachments ||
+        (editGoal.kickoffAdmissionPending &&
+          session.hasRetainedKickoff?.(editGoal.goalId))
+      ),
+    };
+    const guard = (goal: Readonly<GoalState>) =>
+      goal.revision === editGoal.revision &&
+      session
+        .listActiveGoals()
+        .some(current => current.goalId === goal.goalId) &&
+      claimEdit();
+    const change = {
+      source: 'slash-command' as const,
+      detail: 'User edited the goal objective',
+      activationAt: userCommandStartedAt,
+      guard,
+    };
+    const edited =
+      editGoal.status === 'active'
+        ? await machine.mutate(goal => {
+            applyObjectiveEdit(goal, edit);
+            goal.noProgressTurns = 0;
+            goal.noToolCallTurns = 0;
+            goal.lastCountedProgressMessageID = '';
+            goal.stalledTurnCounted = false;
+            goal.lastNoToolCallMessageID = '';
+          }, change)
+        : await machine.transition('active', {...change, edit});
     if (!edited.ok) return failOutcome(`Failed to edit goal: ${edited.error}`);
+    // A following edit may already be writing. Only a committed successor
+    // can take this command's place.
+    if (machine.pendingActivation) await machine.pendingActivation.settled;
+    if (
+      machine.state.revision !== edited.revision &&
+      !pausedAfterActivation(machine.state, edited.revision)
+    )
+      return failOutcome(
+        'Goal changed while the edit was being saved. The older kickoff was cancelled.',
+      );
     const priorStatus = editGoal.status;
     const reactivated = priorStatus !== 'active';
+    const limit = contextLimitGuidance(editGoal, commandName);
     await session.persist();
     return passOutcome(
       [
@@ -651,7 +673,8 @@ export async function handleCommandOutcome(
           ? [`The goal was ${priorStatus} and is now active again.`]
           : []),
         '',
-        `Budgets and history are preserved. Run \`/${commandName} resume\` for a fresh budget window, or \`/${commandName} status\` to review.`,
+        `Budgets and history are preserved. Run \`/${commandName} status\` to review.`,
+        ...(limit ? [limit] : []),
       ].join('\n'),
       editGoal.goalId,
       edited.revision,
@@ -692,7 +715,10 @@ export async function handleCommandOutcome(
       );
     }
     await session.persist();
-    return passOutcome(`Focused goal: ${resolved.goal.condition}`);
+    const goal = focused.machine.snapshot();
+    return passOutcome(
+      `Focused goal: ${goal.condition}\nGoal ID: ${goal.goalId}\nStatus: ${statusTag(goal.status, goal.stopReason)}`,
+    );
   }
 
   // Checkpoint: supports optional leading goal ID addressing, matching `edit`.
@@ -710,7 +736,7 @@ export async function handleCommandOutcome(
       );
     }
     const summary = checkpointOperand;
-    if (!summary) {
+    if (!stripWrappingQuotes(summary).trim()) {
       return failOutcome(
         `Provide a checkpoint summary: \`/${commandName} checkpoint <summary>\``,
       );
@@ -718,10 +744,10 @@ export async function handleCommandOutcome(
     const checkpointGoal = machine.snapshot();
     if (TERMINAL_STATUSES.has(checkpointGoal.status)) {
       return failOutcome(
-        `Goal is ${checkpointGoal.status} (terminal) and cannot be checkpointed. Run \`/${commandName} clear\` and create a new goal.`,
+        `Goal is ${checkpointGoal.status} (terminal) and cannot be checkpointed. ${terminalGuidance(checkpointGoal, commandName)}`,
       );
     }
-    await machine.mutate(
+    const saved = await machine.mutate(
       goal => {
         const checkpoint: GoalProgressNote = {
           timestamp: Date.now(),
@@ -734,10 +760,26 @@ export async function handleCommandOutcome(
         }
         goal.lastProgressAt = Date.now();
       },
-      {source: 'slash-command', detail: 'User saved a checkpoint'},
+      {
+        source: 'slash-command',
+        publishAfterAppend: true,
+        detail: 'User saved a checkpoint',
+        guard: goal => !TERMINAL_STATUSES.has(goal.status),
+        // A progress note belongs in history but does not supersede the
+        // activation or invalidate its in-flight attachment authorization.
+        skipRevision: true,
+        historyType: 'mutation',
+      },
     );
+    if (!saved.ok)
+      return failOutcome(saved.error ?? 'Failed to save checkpoint.');
     await session.persist();
-    return passOutcome(`Checkpoint saved: ${summary}`);
+    return passOutcome(
+      `Checkpoint saved: ${summary}`,
+      checkpointGoal.goalId,
+      saved.revision,
+      checkpointGoal.runId,
+    );
   }
 
   if (command.action === 'add') {
@@ -751,12 +793,14 @@ export async function handleCommandOutcome(
         `No objective provided. Use \`/${commandName} add <condition>\`.`,
       );
     }
-    if (parsed.condition.length > MAX_OBJECTIVE_LENGTH) {
+    if (parsed.condition.length > MAX_GOAL_OBJECTIVE_LENGTH) {
       return failOutcome(
-        `Goal objective must be ${MAX_OBJECTIVE_LENGTH} characters or fewer.`,
+        `Goal objective must be ${MAX_GOAL_OBJECTIVE_LENGTH} characters or fewer.`,
       );
     }
 
+    if (session.prepareGoalUsage)
+      await session.prepareGoalUsage(!!parsed.tokenBudget);
     const activeGoals = session.listActiveGoals();
     const unfinishedGoals = activeGoals.filter(
       g => !TERMINAL_STATUSES.has(g.status),
@@ -769,10 +813,13 @@ export async function handleCommandOutcome(
 
     // Adding a goal does not pause running work; all unfinished goals continue
     // running per idle event. The new goal becomes the focused target.
+    const creation = new GoalCreation();
     const machine = session.createGoal(parsed.condition, {
+      creation,
       ...parsed.options,
       ...(parsed.tokenBudget ? {tokenBudget: parsed.tokenBudget} : {}),
       kickoffAdmissionPending: options.hasAttachments,
+      kickoffPreparation: options.kickoffPreparation,
       userCommandStartedAt,
     });
     let addedRevision = machine.snapshot().revision;
@@ -796,17 +843,14 @@ export async function handleCommandOutcome(
       addedRevision = budgeted.revision!;
     }
     const addedGoal = machine.snapshot();
+    await creation.committed();
     const addedPersisted = await session.persist();
     const addedGoalId = addedGoal.goalId;
     if (!addedPersisted) {
-      const cause = session.isOwnedElsewhere?.()
-        ? "NOT SAVED — this host could not write this session's file, because another process owns it."
-        : "NOT SAVED — this host would not write this session's file. No other process owns it; see the host log for the cause.";
       return {
         ok: true,
         text: [
-          cause,
-          'The goal is live in memory for this process only and will be gone on restart.',
+          checkpointWarning(session),
           `Objective: ${parsed.condition}`,
         ].join('\n'),
         targetGoalId: addedGoalId,
@@ -825,7 +869,9 @@ export async function handleCommandOutcome(
 
   if (command.action === 'sequence') {
     const rest = command.operand;
-    const objectives = splitObjectives(rest);
+    const errors: string[] = [];
+    const objectives = splitObjectives(rest, errors);
+    if (errors.length) return failOutcome(errors[0]);
 
     if (!objectives.length) {
       return failOutcome(
@@ -837,51 +883,29 @@ export async function handleCommandOutcome(
         `An ordered sequence may contain at most ${MAX_LIVE_GOALS} goals.`,
       );
     }
-    if (objectives.some(objective => objective.length > MAX_OBJECTIVE_LENGTH)) {
+    if (
+      objectives.some(objective => objective.length > MAX_GOAL_OBJECTIVE_LENGTH)
+    ) {
       return failOutcome(
-        `Each goal objective must be ${MAX_OBJECTIVE_LENGTH} characters or fewer.`,
+        `Each goal objective must be ${MAX_GOAL_OBJECTIVE_LENGTH} characters or fewer.`,
       );
     }
 
-    const existingGoals = session.listActiveGoals();
-    for (const goal of existingGoals) {
-      await session.removeGoal(goal.goalId, 'sequence-replace');
-    }
-
-    let firstGoalId: string | null = null;
-    let firstRunId: string | undefined;
-    let firstRevision: number | undefined;
-    for (let i = 0; i < objectives.length; i++) {
-      const machine = session.createGoal(objectives[i], {
-        mode: 'ordered',
-        kickoffAdmissionPending: i === 0 && options.hasAttachments,
-        userCommandStartedAt,
-      });
-      if (i === 0) {
-        firstGoalId = machine.state.goalId;
-        firstRunId = machine.state.runId;
-        firstRevision = machine.snapshot().revision;
-      } else {
-        await machine.mutate(
-          goal => {
-            goal.status = 'paused' as GoalStatus;
-            goal.stopReason = 'queued';
-            if (!goal.pausedAt) goal.pausedAt = Date.now();
-          },
-          {
-            source: 'slash-command',
-            detail: `Queued goal ${i + 1}/${objectives.length}`,
-          },
-        );
-      }
-    }
-    // createGoal sets the newly created goal as focused; re-focus the first goal in the sequence.
-    if (firstGoalId) {
-      await session.focusGoal(firstGoalId);
-    }
-    session.addOrderedSession();
-    await session.persist();
+    const first = await session.replaceGoals(objectives[0], {
+      mode: 'ordered',
+      orderedSuccessors: objectives.slice(1),
+      activationStops: options.activationStops,
+      kickoffAdmissionPending: options.hasAttachments,
+      kickoffPreparation: options.kickoffPreparation,
+      userCommandStartedAt,
+    });
+    const firstGoalId = first.state.goalId;
+    const firstRunId = first.state.runId;
+    // Never adopt a concurrent edit, pause or resume as the new sequence.
+    const firstRevision = 0;
+    const saved = await session.persist();
     const lines = [
+      ...(!saved ? [checkpointWarning(session)] : []),
       `Started an ordered sequence of ${objectives.length} goal(s):`,
       ...objectives.map((objective, index) => `${index + 1}. ${objective}`),
       '',
@@ -917,23 +941,38 @@ export async function handleCommandOutcome(
       `No objective provided. Use \`/${commandName} <condition>\` to set a goal.`,
     );
   }
-  if (parsed.condition.length > MAX_OBJECTIVE_LENGTH) {
+  if (parsed.condition.length > MAX_GOAL_OBJECTIVE_LENGTH) {
     return failOutcome(
-      `Goal objective must be ${MAX_OBJECTIVE_LENGTH} characters or fewer.`,
+      `Goal objective must be ${MAX_GOAL_OBJECTIVE_LENGTH} characters or fewer.`,
     );
   }
 
+  if (
+    options.hasAttachments &&
+    session.getMachine()?.state.stopReason === 'queued'
+  )
+    return failOutcome(ATTACHMENT_ACTIVATION_ERROR);
   const machine = await session.replaceGoals(parsed.condition, {
+    activationStops: options.activationStops,
     ...parsed.options,
     ...(parsed.tokenBudget ? {tokenBudget: parsed.tokenBudget} : {}),
     kickoffAdmissionPending: options.hasAttachments,
+    kickoffPreparation: options.kickoffPreparation,
     userCommandStartedAt,
   });
   // replaceGoals awaits the creation checkpoint before returning. A fresh goal
   // begins at revision zero; taking its revision after that await could adopt a
   // concurrent edit or resume as though it belonged to this older command.
   let createdRevision = 0;
-  if (machine.snapshot().revision !== createdRevision)
+  if (
+    machine.state.revision !== createdRevision &&
+    !(
+      (options.activationStops?.received ||
+        (options.kickoffPreparation?.owns(machine) &&
+          machine.state.kickoffAdmissionPending)) &&
+      pausedAfterActivation(machine.state, createdRevision)
+    )
+  )
     return failOutcome(
       'Goal changed while the new goal was being saved; the older kickoff was cancelled.',
     );
@@ -959,16 +998,22 @@ export async function handleCommandOutcome(
   const createdGoal = machine.snapshot();
   const createdPersisted = await session.persist();
 
+  if (createdGoal.status === 'paused' && createdGoal.stopReason === 'queued') {
+    const message = createdPersisted ? '' : checkpointWarning(session) + ' ';
+    return {
+      ...passOutcome(
+        message +
+          `Replaced the queued goal: ${parsed.condition}\n${queueHint() ?? stopReasonLabel('queued', commandName)}`,
+        createdGoal.goalId,
+        createdRevision,
+        createdGoal.runId,
+      ),
+      enteredActive: false,
+    };
+  }
   const lines = createdPersisted
     ? [`New active goal: ${parsed.condition}`]
-    : [
-        // Differentiate known lease conflicts from other persistence failures.
-        session.isOwnedElsewhere?.()
-          ? "NOT SAVED — this host could not write this session's file, because another process owns it."
-          : "NOT SAVED — this host would not write this session's file. No other process owns it; see the host log for the cause.",
-        'The goal is live in memory for this process only and will be gone on restart.',
-        `Objective: ${parsed.condition}`,
-      ];
+    : [checkpointWarning(session), `Objective: ${parsed.condition}`];
   if (parsed.options.successCriteria) {
     lines.push(`Success criteria: ${parsed.options.successCriteria}`);
     lines.push(

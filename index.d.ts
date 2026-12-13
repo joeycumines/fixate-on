@@ -103,6 +103,8 @@ export type TransitionSource =
   | 'recovery'
   | 'retraction'
   | 'completion-gate'
+  | 'session-clear'
+  | 'sequence-promote'
   | 'sequence-replace'
   | 'create_goal-rollback'
   /** A re-arm driven by the POLLER's synthetic idle rather than by one the host
@@ -128,6 +130,7 @@ export interface GoalTuiSnapshot {
   readonly status: GoalStatus;
   readonly revision: number;
   readonly turnCount: number;
+  /** Context usage across all compactions, measured against maxTokens. */
   readonly totalTokens: number;
   readonly maxTokens: number;
   readonly maxTurns: number;
@@ -302,8 +305,9 @@ export interface GoalsPluginOptions {
    * with `--max-tokens`, or with the `--budget` shorthand, which takes a `k` or
    * `m` suffix such as `100k` or `1.5m`; zero disables the ceiling.
    *
-   * The count is cumulative over the whole goal (`totalTokens + compactionBaselineTokens`),
-   * so compaction does not reduce it.
+   * Usage survives compaction. OpenCode 1.x counts the peak reading in
+   * each compaction window. OpenCode 2.x supplies a session-wide cumulative
+   * total, including usage before this goal started.
    * @default 0 */
   maxTokens?: number;
   /** The minimum delay, in milliseconds, between two auto-continue prompts. Set it
@@ -399,26 +403,19 @@ export interface GoalsPluginOptions {
   maxStoredResults?: number;
   /** The slash command the plugin handles. Set it to, for example, `"objective"` to
    * use `/objective` instead of `/goal`. A leading slash is accepted and removed.
-   * The same name must also be registered in your OpenCode `command` config.
    * @default "goal" */
   commandName?: string;
-  /** The delay, in milliseconds, before the kickoff probe runs after a command that
-   * creates a goal. The probe sends the first continuation prompt only when the host
-   * started no agent turn for the command. On stock v1, `/goal` runs without an
-   * agent, so nothing else drives the new goal and no `session.idle` arrives.
+  /** Delay before probing for missing kickoff work or retrying admission, in milliseconds.
    * @default 2500 */
   kickoffDelayMs?: number;
-  /** Whether the synthetic-idle fallback poller runs. On hosts that send no idle
-   * events, such as stock v1, the poller is the only way to wake the loop, so it is
-   * enabled by default. A host that sends idle events correctly, or a test that
-   * drives events directly, should set this to `false`.
+  /** Check for missed idle events and overdue background waits.
    * @default true */
   idlePoller?: boolean;
   /** The poll interval of the synthetic-idle fallback, in milliseconds.
    * @default 5000 */
   idlePollerIntervalMs?: number;
   /** The quiet window, in milliseconds, that must pass before a synthetic idle can
-   * fire. It stops the fallback from firing while the host is still working.
+   * fire. Host activity is checked separately.
    * @default 10000 */
   idleQuietMs?: number;
   /** The grace period, in milliseconds, after a real idle event during which the
@@ -551,6 +548,7 @@ export interface GoalsPluginHooks {
   'chat.message': (input: unknown, output: unknown) => Promise<void>;
   /** Omitted entirely when {@link GoalsPluginOptions.registerCommand} is `false`. */
   'command.execute.before'?: (input: unknown, output: unknown) => Promise<void>;
+  /** Accepts the OpenCode 1.x {event} envelope or a normalized event. */
   event: (input: unknown) => Promise<void>;
   'experimental.chat.system.transform': (
     input: unknown,

@@ -38,17 +38,27 @@ export function detectTerminalEvent(event: unknown): TerminalEventInfo | null {
     };
   }
   if (e.type === 'session.error') {
+    // 1.x publishes user interrupts in the same envelope as provider errors.
+    const error = (e.properties?.error ?? e.data?.error) as
+      {name?: unknown} | undefined;
+    const interrupted = error?.name === 'MessageAbortedError';
     return {
       sessionID,
       stopReason: 'session error',
-      detail: 'A session error occurred.',
+      detail: interrupted
+        ? 'The message was aborted.'
+        : 'A session error occurred.',
+      interrupted,
     };
   }
   if (e.type === 'session.execution.interrupted') {
+    // v2 retains the execution claim on shutdown to resume it on restart.
+    if ((e.properties?.reason ?? e.data?.reason) === 'shutdown') return null;
     return {
       sessionID,
       stopReason: 'execution interrupted',
       detail: 'The execution was interrupted.',
+      interrupted: true,
     };
   }
   if (e.type === 'message.aborted' || e.type === 'MessageAbortedError') {
@@ -56,6 +66,7 @@ export function detectTerminalEvent(event: unknown): TerminalEventInfo | null {
       sessionID,
       stopReason: 'message aborted',
       detail: 'The message was aborted.',
+      interrupted: true,
     };
   }
   return null;
@@ -225,6 +236,19 @@ function mergeCumulativeUsage(
   target.costKnown ||= source.costKnown;
 }
 
+/** A session can spend tokens before its first goal or between goals. */
+export function rememberSessionUsage(
+  runtime: RuntimeState,
+  sessionID: string,
+  message: Record<string, unknown>,
+): void {
+  if (!canAccount(runtime, sessionID)) return;
+  const reading = normalizeMessageUsage(message);
+  const seen = runtime.seenSessionUsage.get(sessionID);
+  if (seen) mergeCumulativeUsage(reading, seen);
+  runtime.seenSessionUsage.set(sessionID, reading);
+}
+
 function sameUsage(a: UsageSnapshot, b: UsageSnapshot): boolean {
   return (
     USAGE_TOKEN_FIELDS.every(field => a[field] === b[field]) &&
@@ -311,6 +335,9 @@ async function trackCumulativeUsage(
   }
   if (changed || targets.some(owns)) {
     const id = `${sessionID}#usage`;
+    // Creation may have read a newer host total while this charge committed.
+    const seen = runtime.seenSessionUsage.get(sessionID);
+    if (seen) mergeCumulativeUsage(current, seen);
     runtime.seenSessionUsage.set(sessionID, current);
     runtime.seenUsage.set(id, current);
     runtime.seenTokens.set(

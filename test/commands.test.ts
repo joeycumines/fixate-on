@@ -1,3 +1,8 @@
+import {SessionStateManager} from '../src/session-state-manager.ts';
+import {
+  createRuntimeState,
+  DEFAULT_GOAL_OPTIONS,
+} from '../src/session-runtime.ts';
 import {describe, expect, test} from 'bun:test';
 import {
   type CommandSessionContext,
@@ -6,6 +11,7 @@ import {
   formatHistory,
   formatStatus,
   handleCommand,
+  parseGoalArguments,
 } from '../src/commands.ts';
 import type {GoalLifecycleEvent, GoalState} from '../src/state-machine.ts';
 import {
@@ -141,9 +147,8 @@ function makeSessionContext(
   };
 }
 
-// Stateful replacement context: models real replace semantics (remove every
-// unfinished goal, then create) so the command tests show actual live-state
-// effects and remove-before-create ordering — not merely that a callback fired.
+// Mirror replaceGoalsOwned's focused-only removal. The last live entry
+// carries focus in this fixture.
 function makeReplaceContext(initial: GoalState[]): {
   session: CommandSessionContext;
   liveGoals: () => GoalState[];
@@ -173,10 +178,8 @@ function makeReplaceContext(initial: GoalState[]): {
     listArchivedResults: () => [],
     createGoal: (objective: string) => createLive(objective),
     replaceGoals: async (objective: string) => {
-      const unfinished = [...live.values()].filter(
-        g => !TERMINAL_STATUSES.has(g.status),
-      );
-      for (const g of unfinished) {
+      const g = [...live.values()].at(-1);
+      if (g && !TERMINAL_STATUSES.has(g.status)) {
         ops.push(`remove:${g.goalId}`);
         live.delete(g.goalId);
       }
@@ -196,6 +199,38 @@ function makeReplaceContext(initial: GoalState[]): {
   };
   return {session, liveGoals: () => [...live.values()], ops};
 }
+
+test('multi-goal guidance identifies a single goal to clear even with colliding prefixes', async () => {
+  const other = makeGoal({goalId: '12345678-0000-4000-9000-111111111111'});
+  const terminal = makeGoal({
+    goalId: '12345678-0000-4000-9000-222222222222',
+    status: 'budgetLimited',
+    stopReason: 'budget exhausted',
+  });
+  const {session, liveGoals} = makeReplaceContext([other, terminal]);
+  const command = (args: string) => handleCommand(args, session, 'objective');
+  expect(await command('clear')).toContain('/objective list');
+  const listing = await command('list');
+  expect(listing).toContain(other.goalId);
+  expect(listing).toContain(terminal.goalId);
+  for (const args of [
+    'status',
+    'status --verbose',
+    'pause',
+    'resume',
+    'edit rewrite',
+    'checkpoint done',
+  ]) {
+    const output = await command(args);
+    expect(output).toContain(`/objective clear ${terminal.goalId}`);
+  }
+  const suggested = (await command('status')).match(
+    /\/objective (clear [a-f0-9-]+)/,
+  )?.[1];
+  expect(suggested).toBe('clear ' + terminal.goalId);
+  expect(await command(suggested!)).toContain('Goal cleared');
+  expect(liveGoals()).toEqual([other]);
+});
 
 // formatStatus
 
@@ -677,6 +712,8 @@ test('handleCommand focus by number switches goal', async () => {
   });
   const result = await handleCommand('focus 2', session, 'goal');
   expect(result).toContain('Focused goal: Second goal');
+  expect(result).toContain(goal2.goalId);
+  expect(result).toContain(goal2.status);
 });
 
 test('handleCommand focus with no args shows list', async () => {
@@ -854,6 +891,36 @@ test('handleCommand with objective creates goal', async () => {
   expect(result).toContain('New active goal: Build something new');
 });
 
+for (const limit of [
+  '--max-turns 1.5',
+  '--cooldown-ms=1oops',
+  '--max-minutes 9007199254740991',
+  '--budget=',
+  '--token-budget=1.00000000000000001',
+]) {
+  test(`invalid limit ${limit} leaves unfinished goals intact`, async () => {
+    const existing = makeGoal({goalId: 'in-progress', status: 'active'});
+    const {session, liveGoals, ops} = makeReplaceContext([existing]);
+    const reply = await handleCommand(
+      'New objective ' + limit,
+      session,
+      'goal',
+    );
+    expect(ops).toEqual([]);
+    expect(liveGoals()).toEqual([existing]);
+    expect(reply).toMatch(/integer|missing value/i);
+  });
+}
+
+test('fractional shorthand resolves to exact whole-token limits', () => {
+  const parsed = parseGoalArguments(
+    'Index reports --budget=1.001k --token-budget 0.000007m',
+  );
+  expect(parsed.errors).toEqual([]);
+  expect(parsed.options.maxTokens).toBe(1001);
+  expect(parsed.tokenBudget).toBe(7);
+});
+
 test('handleCommand bare /goal replaces a single unfinished goal (live state shows removal)', async () => {
   const existing = makeGoal({
     goalId: 'goal-old',
@@ -871,16 +938,17 @@ test('handleCommand bare /goal replaces a single unfinished goal (live state sho
   expect(ops).toEqual(['remove:goal-old', 'create']);
 });
 
-test('handleCommand bare /goal replaces ALL unfinished goals (multi-goal)', async () => {
+test('handleCommand bare /goal replaces the paused focus and keeps its active sibling', async () => {
   const a = makeGoal({goalId: 'goal-a', condition: 'First', status: 'active'});
   const b = makeGoal({goalId: 'goal-b', condition: 'Second', status: 'paused'});
   const {session, liveGoals, ops} = makeReplaceContext([a, b]);
   const result = await handleCommand('Replacement', session, 'goal');
   expect(result).toContain('New active goal: Replacement');
   const live = liveGoals();
-  expect(live.length).toBe(1);
-  expect(live[0].condition).toBe('Replacement');
-  expect(ops).toEqual(['remove:goal-a', 'remove:goal-b', 'create']);
+  expect(live.length).toBe(2);
+  expect(live[0]).toEqual(a);
+  expect(live[1].condition).toBe('Replacement');
+  expect(ops).toEqual(['remove:goal-b', 'create']);
 });
 
 test('handleCommand bare /goal keeps terminal goals but replaces unfinished ones', async () => {
@@ -990,55 +1058,36 @@ test('formatStatus uses finishedAt for completed goal elapsed time', () => {
 });
 
 test('/goal sequence queues goals with status paused (not active)', async () => {
-  const createdMachines: GoalStateMachine[] = [];
-  const session: CommandSessionContext = {
-    sessionID: 'session-1',
-    getMachine: () => createdMachines[0] ?? null,
-    listActiveGoals: () => createdMachines.map(m => m.snapshot()),
-    listArchivedResults: () => [],
-    createGoal: (objective: string, options: CreateGoalOptions) => {
-      const goal = createGoalState('session-1', objective, {
-        goalId: `goal-${createdMachines.length + 1}`,
-        runId: 'run-1',
-        ...options,
-      });
-      const machine = new GoalStateMachine(goal, {
-        onCommit: async () => {},
-      });
-      createdMachines.push(machine);
-      return machine;
-    },
-    replaceGoals: async (objective: string, options: CreateGoalOptions) => {
-      const goal = createGoalState('session-1', objective, {
-        goalId: `goal-${createdMachines.length + 1}`,
-        runId: 'run-1',
-        ...options,
-      });
-      const machine = new GoalStateMachine(goal, {
-        onCommit: async () => {},
-      });
-      createdMachines.push(machine);
-      return machine;
-    },
-    removeGoal: async () => {},
-    clearSession: () => {},
-    focusGoal: async (goalId: string) => {
-      const m = createdMachines.find(x => x.state.goalId === goalId);
-      return m
-        ? {ok: true as const, machine: m}
-        : {ok: false as const, reason: 'not-found' as const};
-    },
-    addOrderedSession: () => {},
-    isOrdered: () => false,
-    persist: async () => true,
-  };
-
+  const manager = new SessionStateManager(
+    createRuntimeState(),
+    async () => true,
+    '',
+    undefined,
+    new Map(),
+    async () => true,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    DEFAULT_GOAL_OPTIONS,
+    async () => {},
+  );
+  const session = makeSessionContext();
+  session.replaceGoals = (text, opts) =>
+    manager.replaceGoals(session.sessionID, text, opts);
+  session.persist = () => manager.persist(session.sessionID);
   await handleCommand(
     'sequence first goal; second goal; third goal',
     session,
     'goal',
   );
-
+  const createdMachines = manager.listMachines(session.sessionID);
+  expect(createdMachines.map(m => m.state.condition)).toEqual([
+    'first goal',
+    'second goal',
+    'third goal',
+  ]);
+  expect(manager.getMachine(session.sessionID)).toBe(createdMachines[0]);
   expect(createdMachines[0].state.status).toBe('active');
   expect(createdMachines[1].state.status).toBe('paused');
   expect(createdMachines[2].state.status).toBe('paused');
@@ -1132,4 +1181,112 @@ test('MULTI-GOAL: add keeps the current goal ACTIVE', async () => {
   //...and the PREVIOUS goal is UNTOUCHED — still active, never backgrounded.
   expect(machine1.state.status).toBe('active');
   expect(machine1.state.stopReason).toBe('');
+});
+
+test('a quoted blank clear target cannot replace a paused goal or clear the session', async () => {
+  const goal = makeGoal({status: 'paused', stopReason: 'explicit pause'});
+  const {session, liveGoals, ops} = makeReplaceContext([goal]);
+  for (const line of [
+    "clear '  '",
+    'STOP "  "',
+    'reset `\t`',
+    'off ""',
+    "none ''",
+    'cancel " \n "',
+  ]) {
+    const result = await handleCommand(line, session);
+    expect(ops).toEqual([]);
+    expect(liveGoals()).toEqual([goal]);
+    expect(result).toContain('No active goal matching');
+  }
+});
+
+test('an explicit empty optional term is distinct from a missing argument', () => {
+  const parsed = parseGoalArguments(
+    'Assign reports --success "" --non-goals="  "',
+  );
+  expect(parsed.errors).toEqual([]);
+  expect(parsed.options).toMatchObject({successCriteria: '', constraints: ''});
+  expect(
+    parseGoalArguments('Assign reports --success --non-goals x').errors,
+  ).toHaveLength(1);
+});
+
+for (const operand of [
+  '--pointer ""',
+  '--pointers " , , "',
+  '--artifact-pointer a.ts --pointer=``',
+]) {
+  test(`a missing value in ${operand} cannot replace work`, async () => {
+    const goal = makeGoal();
+    const {session, liveGoals, ops} = makeReplaceContext([goal]);
+    const message = await handleCommand(
+      'Change requirements ' + operand,
+      session,
+    );
+    expect(ops).toEqual([]);
+    expect(liveGoals()).toEqual([goal]);
+    expect(message).toContain('Missing value');
+  });
+}
+
+test('the charged budget reports its own invalid operand', () => {
+  for (const input of ['2.1234k', 'not-a-limit', '""']) {
+    const parsed = parseGoalArguments(
+      'Check records --budget 200k --token-budget=' + input,
+    );
+    expect(parsed.errors).toHaveLength(1);
+    expect(parsed.errors[0]).toContain('--token-budget');
+  }
+});
+
+test('quoted blanks cannot overwrite a real checkpoint, and quoted prose stays verbatim', async () => {
+  const m = makeMachine();
+  const session = makeSessionContext({machine: m});
+  await handleCommand('checkpoint "test results"', session);
+  await handleCommand('checkpoint "   "', session);
+  expect(m.state.lastCheckpoint?.summary).toBe('"test results"');
+  expect(m.state.checkpoints).toHaveLength(1);
+});
+
+test('a numeric reference outside the list can select one unique ID prefix', async () => {
+  const first = makeMachine(makeGoal({goalId: '43abc'}));
+  const other = makeMachine(makeGoal({goalId: '41xyz'}));
+  const session = makeSessionContext({
+    machine: other,
+    activeGoals: [first.state, other.state],
+  });
+  session.getMachineById = id => (id === first.state.goalId ? first : other);
+  expect(await handleCommand('pause 4', session)).toContain('matches 2 goals');
+  expect(first.state.status).toBe('active');
+  expect(other.state.status).toBe('active');
+  await handleCommand('pause 43', session);
+  expect(first.state.status).toBe('paused');
+  expect(other.state.status).toBe('active');
+  await handleCommand('resume 43', session);
+  expect(first.state.status).toBe('active');
+});
+
+test('sequence prose keeps apostrophes while quoted semicolons and newlines remain data', async () => {
+  const {session} = makeReplaceContext([]);
+  const terms = [
+    "Inspect the manager's request",
+    "Don't drop ; here",
+    "Keep tasks' order",
+    'Deliver\nthe report',
+  ];
+  const reply = await handleCommand(
+    'sequence ' +
+      terms[0] +
+      "; '" +
+      terms[1] +
+      "'\r\n" +
+      terms[2] +
+      '; "' +
+      terms[3] +
+      '"',
+    session,
+  );
+  for (const [index, term] of terms.entries())
+    expect(reply).toContain(`${index + 1}. ${term}`);
 });

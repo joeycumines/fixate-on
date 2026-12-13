@@ -43,10 +43,11 @@ const attachments = {
   skills: [{name: 'review-checklist'}],
 };
 
-async function fixture() {
+async function fixture(persistState = false) {
   const directory = mkdtempSync(join(tmpdir(), 'fixate-human-kickoff-'));
   const sessionID = 'human-kickoff';
   const payloads: Record<string, unknown>[] = [];
+  const firstPayload = deferred();
   let genericPrompts = 0;
   let aborts = 0;
   let messages: unknown[] = [
@@ -71,7 +72,7 @@ async function fixture() {
       },
     },
     {
-      persistState: false,
+      persistState,
       idlePoller: false,
       childSessionJudge: false,
       registerAgents: false,
@@ -87,10 +88,12 @@ async function fixture() {
   const session = {
     prompt: async (payload: Record<string, unknown>) => {
       payloads.push(payload);
+      firstPayload.resolve();
       return {};
     },
     synthetic: async (payload: Record<string, unknown>) => {
       payloads.push(payload);
+      firstPayload.resolve();
       return {};
     },
   };
@@ -141,6 +144,7 @@ async function fixture() {
     runtime,
     sessionID,
     payloads,
+    firstPayload: firstPayload.promise,
     get genericPrompts() {
       return genericPrompts;
     },
@@ -166,19 +170,24 @@ async function fixture() {
         }),
       );
     },
-    async human(event: HostEvent, text = 'also include the documentation') {
+    async human(
+      event: HostEvent,
+      text = 'also include the documentation',
+      created?: number,
+    ) {
       messages = [
         ...messages,
         {
           id: 'human-input',
           role: 'user',
-          time: {created: Date.now()},
+          time: {created: created ?? Date.now()},
           parts: [{type: 'text', text}],
         },
       ];
       await mapV2EventToHandlers(
         {
           type: event,
+          created,
           data:
             event === 'session.inbox.enqueued'
               ? {
@@ -250,7 +259,7 @@ for (const hostEvent of [
             if (
               sid === f.sessionID &&
               !held &&
-              this.listMachines(sid).length === 0
+              this.getMachine(sid)?.state.condition === 'original objective'
             ) {
               held = true;
               entered.resolve();
@@ -408,7 +417,7 @@ for (const boundary of [
           if (
             sid === f.sessionID &&
             !held &&
-            this.listMachines(sid).length === 0
+            this.getMachine(sid)?.state.condition === 'original objective'
           ) {
             held = true;
             entered.resolve();
@@ -466,6 +475,52 @@ for (const boundary of [
   });
 }
 
+for (const attached of [true, false]) {
+  test(`a newer resume survives a stop during ${attached ? 'attached' : 'plain'} kickoff preparation`, async () => {
+    const f = await fixture();
+    const entered = deferred();
+    const release = deferred();
+    const prepare = f.runtime.prepareKickoffAdmission!;
+    let operation: Promise<unknown> | undefined;
+    try {
+      f.runtime.prepareKickoffAdmission = async (...args) => {
+        await prepare(...args);
+        entered.resolve();
+        await release.promise;
+      };
+      operation = f.execute(
+        'inspect the amended brief',
+        attached ? attachments : {},
+      );
+      await entered.promise;
+      await f.human('session.inbox.enqueued', 'stop');
+      expect(f.machine.snapshot().stopReason).toBe('explicit pause');
+      await f.execute('resume', {});
+      const resumed = f.machine.snapshot();
+      expect(resumed.status).toBe('active');
+      expect(f.payloads).toHaveLength(0);
+      release.resolve();
+      await operation;
+      expect(f.machine.snapshot().status).toBe('active');
+      expect(f.machine.snapshot().revision).toBe(resumed.revision);
+      await until(() => f.pending === undefined);
+      expect(f.payloads).toHaveLength(1);
+      expect(f.payloads[0].text).toContain('inspect the amended brief');
+      if (attached)
+        expect(f.payloads[0]).toMatchObject({
+          ...attachments,
+          delivery: 'queue',
+        });
+      else expect(f.payloads[0].files).toBeUndefined();
+      expect(f.genericPrompts).toBe(0);
+    } finally {
+      release.resolve();
+      await operation?.catch(() => {});
+      await f.dispose();
+    }
+  });
+}
+
 test('a stopped command receipt cannot attach its inputs to a competing replacement', async () => {
   const f = await fixture();
   const saveEntered = deferred();
@@ -478,7 +533,11 @@ test('a stopped command receipt cannot attach its inputs to a competing replacem
   try {
     let held = false;
     SessionStateManager.prototype.persist = async function (sid, options) {
-      if (sid === f.sessionID && !held && this.listMachines(sid).length === 0) {
+      if (
+        sid === f.sessionID &&
+        !held &&
+        this.getMachine(sid)?.state.condition === 'original objective'
+      ) {
         held = true;
         saveEntered.resolve();
         await releaseSave.promise;
@@ -586,6 +645,332 @@ for (const humanIntervenes of [false, true]) {
       releaseSelection.resolve();
       await hooks.dispose();
       rmSync(directory, {recursive: true, force: true});
+    }
+  });
+}
+
+for (const request of [
+  'resume',
+  'edit revised',
+  'revised',
+  'add revised',
+  'sequence revised; next',
+]) {
+  for (const checkpoint of ['activation', 'notice']) {
+    for (const source of ['steer', 'pause']) {
+      test(`attached ${request}: ${source} during ${checkpoint} keeps inputs for the accepted goal`, async () => {
+        const f = await fixture(true);
+        const entered = deferred(),
+          queued = deferred(),
+          release = deferred();
+        const original = SessionStateManager.prototype.writeWalEntry;
+        let operation: Promise<unknown> | undefined,
+          stop: Promise<unknown> | undefined;
+        try {
+          await f.execute('pause', {});
+          const originalRunner = f.runtime.executeSlashCommand!;
+          let held = false;
+          let stagedId: string | undefined;
+          let activatingId: string | undefined;
+          // A resume or edit owns an existing machine, but only the pending
+          // write carries the input marker until activation commits.
+          f.runtime.executeSlashCommand = (...args) => {
+            const dispatched = originalRunner(...args);
+            if (stagedId && args[0].arguments === 'pause') queued.resolve();
+            return dispatched;
+          };
+          SessionStateManager.prototype.writeWalEntry = async function (
+            snapshot,
+            phase,
+            transition,
+            removed,
+          ) {
+            if (
+              !held &&
+              snapshot.sessionID === f.sessionID &&
+              snapshot.kickoffAdmissionPending &&
+              snapshot.status === 'active' &&
+              (checkpoint === 'activation' ||
+                transition.detail === 'Added notice')
+            ) {
+              held = true;
+              const target = this.listMachines(f.sessionID).find(
+                m => m.state.goalId === snapshot.goalId,
+              );
+              if (target) {
+                if (
+                  checkpoint === 'activation' &&
+                  transition.source === 'slash-command'
+                ) {
+                  expect(target.state.status).toBe('paused');
+                  expect(target.state.kickoffAdmissionPending).not.toBe(true);
+                  activatingId = snapshot.goalId;
+                }
+                const pause = target.pause.bind(target);
+                target.pause = opts => {
+                  const result = pause(opts);
+                  queued.resolve();
+                  return result;
+                };
+              } else {
+                expect(transition.source).toBe('create_goal');
+                expect(f.machine.state.condition).toBe('original objective');
+                expect(f.machine.state.status).toBe('paused');
+                stagedId = snapshot.goalId;
+              }
+              entered.resolve();
+              await release.promise;
+            }
+            return original.call(this, snapshot, phase, transition, removed);
+          };
+          operation = f.execute(request);
+          await Promise.race([
+            entered.promise,
+            operation.then(() => {
+              throw new Error('Missed the write');
+            }),
+          ]);
+          const goalId =
+            stagedId ??
+            activatingId ??
+            f.runtime.sessionGoals
+              .get(f.sessionID)!
+              .find(m => m.state.kickoffAdmissionPending)!.state.goalId;
+          stop =
+            source === 'steer'
+              ? f.human('session.inbox.enqueued', 'stop')
+              : f.execute('pause', {});
+          if (stagedId && source === 'steer') {
+            await stop;
+            expect(
+              f.runtime.userInterventions.get(f.sessionID)?.stopReason,
+            ).toBe('explicit pause');
+          } else
+            await Promise.race([
+              queued.promise,
+              stop.then(() => {
+                throw new Error('Stop missed the activation');
+              }),
+            ]);
+          release.resolve();
+          await Promise.all([operation, stop]);
+          const machine = f.runtime.sessionGoals
+            .get(f.sessionID)!
+            .find(m => m.state.goalId === goalId)!;
+          expect(machine.state.status).toBe('paused');
+          expect(machine.state.condition).toBe(
+            request === 'resume' ? 'original objective' : 'revised',
+          );
+          expect(machine.state.kickoffAdmissionPending).toBe(true);
+          expect(f.pending?.goalId).toBe(machine.state.goalId);
+          expect(f.payloads).toHaveLength(0);
+          if (source === 'steer') await f.answer();
+          await f.execute('resume ' + machine.state.goalId, {});
+          expect(f.payloads).toHaveLength(1);
+          expect(f.payloads[0]).toMatchObject({
+            ...attachments,
+            delivery: 'queue',
+          });
+          expect(machine.state.status).toBe('active');
+          expect(machine.state.kickoffAdmissionPending).toBe(false);
+          expect(f.pending).toBeUndefined();
+        } finally {
+          SessionStateManager.prototype.writeWalEntry = original;
+          release.resolve();
+          await Promise.allSettled([operation, stop]);
+          await f.dispose();
+        }
+      });
+    }
+  }
+}
+
+test('a new chat pause after a native pause and resume stops the goal', async () => {
+  const f = await fixture();
+  try {
+    await f.execute('pause', {});
+    await f.execute('resume', {});
+    expect(f.machine.state.status).toBe('active');
+    await f.human('session.inbox.enqueued', 'pause');
+    expect(f.machine.state.stopReason).toBe('explicit pause');
+    expect(f.machine.state.status).toBe('paused');
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('a checkpoint during attached creation preserves the file and records the note', async () => {
+  const f = await fixture(true);
+  const entered = deferred(),
+    queued = deferred(),
+    release = deferred();
+  const original = SessionStateManager.prototype.writeWalEntry;
+  let operation: Promise<unknown> | undefined,
+    checkpoint: Promise<unknown> | undefined;
+  try {
+    SessionStateManager.prototype.writeWalEntry = async function (
+      snapshot,
+      phase,
+      transition,
+      removed,
+    ) {
+      if (
+        transition.source === 'create_goal' &&
+        snapshot.sessionID === f.sessionID &&
+        snapshot.kickoffAdmissionPending
+      ) {
+        const target = this.listMachines(f.sessionID).find(
+          m => m.state.goalId === snapshot.goalId,
+        )!;
+        const mutate = target.mutate.bind(target);
+        target.mutate = (fn, opts) => {
+          const result = mutate(fn, opts);
+          queued.resolve();
+          return result;
+        };
+        entered.resolve();
+        await release.promise;
+      }
+      return original.call(this, snapshot, phase, transition, removed);
+    };
+    operation = f.execute('add Reconcile the stops');
+    await Promise.race([
+      entered.promise,
+      operation.then(() => {
+        throw new Error('Missed creation');
+      }),
+    ]);
+    checkpoint = f.execute(
+      'checkpoint The latest timetable is the reference',
+      {},
+    );
+    await Promise.race([
+      queued.promise,
+      checkpoint.then(() => {
+        throw new Error('Missed checkpoint');
+      }),
+    ]);
+    release.resolve();
+    await Promise.all([operation, checkpoint]);
+    const goal = f.runtime.sessionGoals
+      .get(f.sessionID)!
+      .find(m => m.state.condition === 'Reconcile the stops')!.state;
+    expect(goal.lastCheckpoint?.summary).toBe(
+      'The latest timetable is the reference',
+    );
+    expect(goal.status).toBe('active');
+    expect(goal.kickoffAdmissionPending).toBe(false);
+    expect(f.payloads).toHaveLength(1);
+    expect(f.payloads[0]).toMatchObject({...attachments, delivery: 'queue'});
+    expect(f.pending).toBeUndefined();
+  } finally {
+    SessionStateManager.prototype.writeWalEntry = original;
+    release.resolve();
+    await Promise.allSettled([operation, checkpoint]);
+    await f.dispose();
+  }
+});
+
+for (const rollback of [false, true]) {
+  test(`an attached resume awaiting agent selection yields to a replacement that ${rollback ? 'rolls back' : 'commits'}`, async () => {
+    const f = await fixture(true);
+    const selected = deferred(),
+      releaseAgent = deferred(),
+      writing = deferred(),
+      releaseWrite = deferred();
+    const write = SessionStateManager.prototype.writeWalEntry;
+    let resume: Promise<unknown> | undefined,
+      replacement: Promise<unknown> | undefined;
+    try {
+      const command = (args: string) =>
+        f.runtime.executeSlashCommand!(
+          {sessionID: f.sessionID, command: 'goal', arguments: args},
+          {skipKickoff: true, skipReplayRecord: true},
+        );
+      await command('pause');
+      f.setSelectAgent(async () => {
+        selected.resolve();
+        await releaseAgent.promise;
+      });
+      const pending = f.execute('resume');
+      resume = pending;
+      await Promise.race([
+        selected.promise,
+        pending.then(() => {
+          throw Error('missed agent selection');
+        }),
+      ]);
+      SessionStateManager.prototype.writeWalEntry = async function (
+        snapshot,
+        phase,
+        transition,
+        removed,
+      ) {
+        if (
+          snapshot.sessionID === f.sessionID &&
+          snapshot.condition === 'replacement' &&
+          transition.source === 'create_goal'
+        ) {
+          writing.resolve();
+          await releaseWrite.promise;
+          if (rollback) throw Error('Controlled failure');
+        }
+        return write.call(this, snapshot, phase, transition, removed);
+      };
+      const choice = command('replacement');
+      replacement = choice;
+      await Promise.race([
+        writing.promise,
+        choice.then(() => {
+          throw Error('missed replacement');
+        }),
+      ]);
+      releaseAgent.resolve();
+      await Promise.race([pending, f.firstPayload]);
+      expect(f.payloads).toHaveLength(0);
+      expect(f.pending?.attempts).toBe(0);
+      releaseWrite.resolve();
+      expect((await choice).ok).toBe(!rollback);
+      await until(() => f.pending === undefined);
+      expect(f.machine.state.condition).toBe(
+        rollback ? 'original objective' : 'replacement',
+      );
+      expect(f.payloads).toHaveLength(rollback ? 1 : 0);
+      if (rollback)
+        expect(f.payloads[0]).toMatchObject({
+          ...attachments,
+          delivery: 'queue',
+        });
+    } finally {
+      releaseAgent.resolve();
+      releaseWrite.resolve();
+      SessionStateManager.prototype.writeWalEntry = write;
+      await Promise.allSettled([resume, replacement]);
+      await f.dispose();
+    }
+  });
+}
+
+for (const hostEvent of [
+  'session.inbox.enqueued',
+  'session.input.admitted',
+] as const) {
+  test(`${hostEvent}: an earlier unanswered turn delivered during resume cannot block it`, async () => {
+    const f = await fixture(true);
+    try {
+      const created = Date.now();
+      await until(() => Date.now() > created);
+      const resume = f.execute('resume', {});
+      // The command has started, but its mutation is queued on the goal lock.
+      const steer = f.human(hostEvent, 'What is next?', created);
+      expect(humanTurnPending(f.runtime, f.sessionID)).toBe(true);
+      await Promise.all([resume, steer]);
+      expect(f.machine.snapshot().status).toBe('active');
+      expect(humanTurnPending(f.runtime, f.sessionID)).toBe(false);
+      expect(f.payloads).toHaveLength(1);
+      expect(f.payloads[0].text).toContain('original objective');
+    } finally {
+      await f.dispose();
     }
   });
 }

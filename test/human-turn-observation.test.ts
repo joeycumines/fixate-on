@@ -1,7 +1,8 @@
 import {expect, test} from 'bun:test';
 import {createIdleStateFixture, idleAssistant} from './idle-state-fixture.ts';
 import {observeHumanTurn, readHumanMessage} from '../src/human-turn.ts';
-import {deferred} from './wait-for.ts';
+import {deferred, waitFor} from './wait-for.ts';
+import {captureTimeout} from './controlled-timeout.ts';
 
 const human = (id: string, text: string, createdAt?: number) => ({
   id,
@@ -104,6 +105,53 @@ test('a human reply found only in history does not spend continuation stall coun
   expect(f.prompts).toHaveLength(2);
 });
 
+test('pause on the first stall exempts a short human reply but catches the next stalled continuation', async () => {
+  const f = createIdleStateFixture({
+    noProgressTurnsBeforePause: 0,
+    lastAssistantText: 'No.',
+  });
+  const question = human('question', 'Did it pass?');
+  const answer = idleAssistant('answer', 'No.', 2);
+  f.setMessages([question, answer]);
+  await f.idle();
+  expect(f.machine.state.noProgressTurns).toBe(0);
+  expect(f.machine.state.status).toBe('active');
+  expect(f.prompts).toHaveLength(1);
+  f.setMessages([
+    question,
+    answer,
+    {...human('next', 'Continue working.'), synthetic: true},
+    idleAssistant('stalled', 'No.', 2),
+  ]);
+  await f.idle();
+  expect(f.machine.state.noProgressTurns).toBe(1);
+  expect(f.machine.state.stopReason).toBe('no progress');
+  expect(f.prompts).toHaveLength(1);
+});
+
+test('a long cooldown remains interruptible without wrapping to an immediate continuation', async () => {
+  const f = createIdleStateFixture({
+    minDelayMs: 4_000_000_000,
+    lastContinueAt: Date.now(),
+  });
+  f.setMessages([idleAssistant('ready', 'Running tests', 300)]);
+  const timer = captureTimeout(0x7fffffff);
+  try {
+    const waiting = f.idle();
+    await waitFor(() => timer.pendingCount === 1, 'first cooldown interval');
+    timer.fire();
+    expect(f.prompts).toHaveLength(0);
+    await tell(f, 'Please explain the tests.', 'question');
+    await waiting;
+    expect(f.prompts).toHaveLength(0);
+    expect(f.machine.state.status).toBe('active');
+    expect(f.runtime.continuationControllers.size).toBe(0);
+  } finally {
+    f.runtime.continuationControllers.get(f.session.sessionID)?.abort();
+    timer.restore();
+  }
+});
+
 test('a newer unanswered input found in history supersedes an answered marker and invalidates old work', async () => {
   const f = createIdleStateFixture();
   const cleared: Array<string | undefined> = [];
@@ -167,6 +215,23 @@ test('the shared human reader excludes synthetic messages and non-user metadata'
       parts: [{type: 'text', text: 'a'}],
     })?.id,
   ).toBe('real');
+});
+
+test('a file expansion cannot inject a directive or hide its human message on replay', () => {
+  const expanded = {type: 'text', synthetic: true, text: 'stop'};
+  const parts = [expanded, {type: 'text', ignored: true, text: 'pause'}];
+  const info = {role: 'user', id: 'attached'};
+  expect(readHumanMessage({info, parts})).toBeNull();
+  expect(
+    readHumanMessage({
+      info,
+      parts: [...parts, {type: 'text', text: 'Inspect the notes'}],
+    })?.text,
+  ).toBe('Inspect the notes');
+  expect(
+    readHumanMessage({info, parts: [{type: 'text', text: 'stop'}, expanded]})
+      ?.text,
+  ).toBe('stop');
 });
 
 test('read failures while the human response is pending do not pause or spend the prompt failure bound', async () => {

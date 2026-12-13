@@ -133,14 +133,23 @@ test('concurrent add commands each dispatch their own goalID', async () => {
     expect(goalA).toBeTruthy();
     expect(goalB).toBeTruthy();
     expect(goalA).not.toBe(goalB);
+    expect(resA.after?.condition).toBe('first objective');
+    expect(resB.after?.condition).toBe('second objective');
 
     await waitFor(
-      () => prompts.length >= 1,
-      'the kickoff prompt to be dispatched',
+      () => prompts.length >= 2,
+      'both independent kickoff timers to dispatch',
     );
     // Each concurrent add dispatches its own retained kickoff. A prompt must
     // target each command's own objective — neither may be lost or overwritten
     // by the other's dispatch, and no prompt may target an unrelated goal.
+    expect(prompts).toHaveLength(2);
+    expect(
+      prompts.filter(p => p.text.includes('first objective')),
+    ).toHaveLength(1);
+    expect(
+      prompts.filter(p => p.text.includes('second objective')),
+    ).toHaveLength(1);
     const texts = prompts.map(p => p.text).join('\n');
     expect(texts).toContain('first objective');
     expect(texts).toContain('second objective');

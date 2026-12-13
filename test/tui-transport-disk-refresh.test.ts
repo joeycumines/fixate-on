@@ -13,6 +13,8 @@ import {describe, expect, test} from 'bun:test';
 import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {open, sid} from './fixtures/sequence-session.ts';
+import {focusGoalOption} from '../src/tui-views.ts';
 import {GoalsPlugin} from '../src/plugin.ts';
 import type {GoalTuiEvent, GoalTuiSnapshot} from '../src/tui-state.ts';
 import {createTuiStateStore} from '../src/tui-state.ts';
@@ -125,6 +127,46 @@ function snapshot(overrides: Partial<GoalTuiSnapshot> = {}): GoalTuiSnapshot {
 }
 
 describe('disk-refresh loop', () => {
+  test('a saved checkpoint refreshes the paused card and confirms the command once', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'checkpoint-refresh-'));
+    const events: GoalTuiEvent[] = [];
+    const store = createTuiStateStore();
+    const loop = createDiskRefreshLoop({
+      directory,
+      store,
+      onEvent: event => events.push(event),
+    });
+    const {client} = makeV1Client();
+    const hooks = await GoalsPlugin(
+      {client, directory},
+      {idlePoller: false, childSessionJudge: false, kickoffDelayMs: 60000},
+    );
+    try {
+      await runGoalCommand(hooks, SESSION_ID, 'Document the baselines');
+      await runGoalCommand(hooks, SESSION_ID, 'pause');
+      await loop.tick();
+      const initial = store.getFocused(SESSION_ID)!;
+      expect(initial.status).toBe('paused');
+      expect(initial.lastCheckpoint).toBeNull();
+      expect(
+        await runGoalCommand(hooks, SESSION_ID, 'checkpoint Totals reconciled'),
+      ).toContain('Checkpoint saved');
+      await loop.tick();
+      await loop.tick();
+      const updated = store.getFocused(SESSION_ID)!;
+      expect(updated.revision).toBe(initial.revision);
+      expect(updated.lastCheckpoint?.summary).toBe('Totals reconciled');
+      expect(events).toHaveLength(1);
+      expect(events[0].snapshot?.lastCheckpoint).toEqual(
+        updated.lastCheckpoint,
+      );
+    } finally {
+      loop.stop();
+      await hooks.dispose?.();
+      await rm(directory, {recursive: true, force: true});
+    }
+  });
+
   test('silent baseline, then create/transition/remove synthesized from diffs', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'f2-refresh-'));
     try {
@@ -406,4 +448,60 @@ describe('disk-refresh loop', () => {
       await rm(dir, {recursive: true, force: true});
     }
   });
+});
+
+test('middle replacement keeps the numbered picker in command order across a live update', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'middle-step-'));
+  const f = await open(directory);
+  const store = createTuiStateStore();
+  const events: GoalTuiEvent[] = [];
+  const loop = createDiskRefreshLoop({
+    directory,
+    stateRoot: directory,
+    store,
+    onEvent: e => events.push(e),
+  });
+  const choices = () => store.getSnapshots(sid).map(focusGoalOption);
+  try {
+    await f.command('sequence Start; Middle; End');
+    await loop.tick();
+    const [start, middle, end] = store.getSnapshots(sid);
+    expect(choices().map(x => x.value)).toEqual(
+      f.machines().map(m => m.state.goalId),
+    );
+    await f.command('focus 2');
+    await f.command('New middle');
+    const incoming = f.machines()[1].state.goalId;
+    expect(incoming).not.toBe(middle.goalId);
+    const reading = loop.tick();
+    store.applyEvent({
+      kind: 'create',
+      sessionID: sid,
+      goalId: 'live',
+      timestamp: Date.now(),
+      snapshot: {
+        ...start,
+        origin: undefined,
+        goalId: 'live',
+        condition: 'Live only',
+      },
+    });
+    await reading;
+    await loop.tick();
+    const ordered = [start.goalId, incoming, end.goalId];
+    expect(loop.getSnapshots().map(s => s.goalId)).toEqual(ordered);
+    expect(choices().map(x => x.value)).toEqual([...ordered, 'live']);
+    expect(choices()[1].title).toMatch(/^2\. .*New middle$/);
+    await f.command('focus 1');
+    await f.command('focus 2');
+    const count = events.length;
+    await loop.tick();
+    expect(f.runtime.focusedGoalId.get(sid)).toBe(choices()[1].value);
+    expect(store.getFocused(sid)?.goalId).toBe(incoming);
+    expect(events).toHaveLength(count);
+  } finally {
+    loop.stop();
+    await f.hooks.dispose?.();
+    await rm(directory, {recursive: true, force: true});
+  }
 });

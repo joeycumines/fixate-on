@@ -9,6 +9,11 @@
  * back into plugin-v2.ts.
  */
 
+import {GOAL_COMMAND_DESCRIPTION} from './plugin-v2-command-output.ts';
+import {
+  KickoffPreparation,
+  pausedAfterActivation,
+} from './kickoff-preparation.ts';
 import {buildContinueMessage} from './steering.ts';
 import {
   applyV2LegacyCommandUpdates,
@@ -28,10 +33,11 @@ import {
 import {GOAL_TUI_METADATA_KEY} from './tui-state.ts';
 import {GOAL_COMMAND_TEMPLATE_PREFIX} from './native-agent-config.ts';
 import type {PluginHooks} from './hooks.ts';
-import {humanTurnPending} from './human-turn.ts';
+import {activationBaseline, humanTurnPending} from './human-turn.ts';
 import {
   acquirePromptInFlight,
   kickoffAdmissionGuard,
+  KickoffDeferredByReplacement,
   retainKickoffDispatch,
   removeKickoffDispatch,
   type RuntimeState,
@@ -39,7 +45,7 @@ import {
 } from './session-runtime.ts';
 import type {PluginOptions} from './plugin-runtime.ts';
 import type {RecentKickoffTextTracker} from './plugin-v2-command.ts';
-import type {V2Context} from './plugin-v2-helpers.ts';
+import {hasStagedRevert, type V2Context} from './plugin-v2-helpers.ts';
 import type {GuardedV2KickoffDispatch} from './plugin-v2-kickoff-admission.ts';
 
 export interface V2CommandBridgeDeps {
@@ -78,13 +84,12 @@ export async function registerV2GoalCommandBridge(
       if (typeof draft.add === 'function') {
         draft.add({
           name: commandName,
-          description:
-            'Set or manage the persistent thread goal [status|pause|resume|clear|list|history]',
+          description: GOAL_COMMAND_DESCRIPTION,
           execute: async input => {
             const userCommandStartedAt = Date.now();
             const {sessionID, rawArgs, prompt, hasAttachments, delivery} =
               validateV2CommandExecutionInput(input);
-            const interventionAtStart =
+            const observedTurn =
               hooks.runtime?.userInterventions.get(sessionID);
             if (!rawArgs && hasAttachments) {
               throw new Error(
@@ -127,6 +132,9 @@ export async function registerV2GoalCommandBridge(
             }
             // The first persisted activation already carries the input marker.
             // Fence idle while the command prepares its retained dispatch.
+            const kickoffPreparation = hasAttachments
+              ? new KickoffPreparation()
+              : undefined;
             const releaseCommand = hasAttachments
               ? acquirePromptInFlight(hooks.runtime, sessionID)
               : () => {};
@@ -138,6 +146,7 @@ export async function registerV2GoalCommandBridge(
                   skipReplayRecord: true,
                   preserveKickoffOnSkip: true,
                   hasAttachments,
+                  kickoffPreparation,
                   userCommandStartedAt,
                 },
               );
@@ -145,6 +154,21 @@ export async function registerV2GoalCommandBridge(
               if (!runtime) {
                 throw new Error('Goal runtime is unavailable.');
               }
+              // An undo holds a running goal until new input arrives. An
+              // explicit resume is that input, so it must start a turn.
+              const undoHeld =
+                res.ok &&
+                command.action === 'resume' &&
+                !res.enteredActive &&
+                (await hasStagedRevert(
+                  ctx.session.get?.bind(ctx.session),
+                  sessionID,
+                ));
+              const interventionAtStart = activationBaseline(
+                observedTurn,
+                runtime.userInterventions.get(sessionID),
+                userCommandStartedAt,
+              );
               const targetGoalId =
                 res.targetGoalId ?? res.activatedGoal?.goalId;
               const retained = targetGoalId
@@ -152,19 +176,24 @@ export async function registerV2GoalCommandBridge(
                     ?.get(sessionID)
                     ?.get(targetGoalId)
                 : undefined;
-              const target = targetGoalId
+              const machine = targetGoalId
                 ? runtime.sessionGoals
                     .get(sessionID)
-                    ?.find(m => m.snapshot().goalId === targetGoalId)
-                    ?.snapshot()
+                    ?.find(m => m.state.goalId === targetGoalId)
                 : undefined;
+              const target = machine?.snapshot();
+              // Receipt persistence can yield to a chat stop or slash pause.
+              // Check the exact machine again before retaining its dispatch.
               const stoppedActivation =
-                res.stoppedRevision !== undefined &&
-                target?.goalId === res.targetGoalId &&
-                target?.runId === res.targetRunId &&
-                target?.revision === res.stoppedRevision &&
-                target?.status === 'paused' &&
-                target.stopReason === 'explicit pause'
+                target &&
+                machine &&
+                res.ok &&
+                target.goalId === res.targetGoalId &&
+                target.runId === res.targetRunId &&
+                pausedAfterActivation(target, res.targetRevision) &&
+                (res.stoppedRevision === target.revision ||
+                  (target.kickoffAdmissionPending &&
+                    kickoffPreparation?.owns(machine)))
                   ? target
                   : undefined;
               // Explicit resume can re-admit a retained payload even if the goal
@@ -181,6 +210,15 @@ export async function registerV2GoalCommandBridge(
                 res.enteredActive = !retained.inFlight;
                 res.activatedGoal = retained.inFlight ? null : target;
                 res.after = target;
+              } else if (
+                undoHeld &&
+                target?.status === 'active' &&
+                target.runId === res.targetRunId &&
+                target.revision === res.targetRevision
+              ) {
+                res.enteredActive = true;
+                res.activatedGoal = target;
+                res.after = target;
               }
               assertV2CommandCanDispatch({
                 sessionID,
@@ -189,8 +227,9 @@ export async function registerV2GoalCommandBridge(
                 commandName,
                 res,
                 cancelledByHuman:
+                  !!stoppedActivation ||
                   runtime.userInterventions.get(sessionID) !==
-                  interventionAtStart,
+                    interventionAtStart,
                 canDriveSession: hooks.runtime?.canDriveSession?.(sessionID),
               });
               logV2DiagnosticEvent(
@@ -204,11 +243,16 @@ export async function registerV2GoalCommandBridge(
                     throw new Error(
                       `Goal command output is unavailable.\n${res.rendered}`,
                     );
-                  await publishOutput(sessionID, res.rendered);
+                  await publishOutput(
+                    sessionID,
+                    stoppedActivation
+                      ? `Goal paused before kickoff. Use /${commandName} resume ${stoppedActivation.goalId} to continue with the retained inputs.`
+                      : res.rendered,
+                  );
                 }
               };
               const activated =
-                res.activatedGoal ?? stoppedActivation ?? res.after;
+                stoppedActivation ?? res.activatedGoal ?? res.after;
               if ((!res.enteredActive && !stoppedActivation) || !activated) {
                 // Non-activating commands need a passive display channel:
                 // even a synthetic with resume:false enters the model inbox.
@@ -219,9 +263,8 @@ export async function registerV2GoalCommandBridge(
                 .get(sessionID)
                 ?.find(m => m.snapshot().goalId === activated.goalId)
                 ?.snapshot();
-              const expectedRevision = stoppedActivation
-                ? res.stoppedRevision
-                : res.targetRevision;
+              const expectedRevision =
+                stoppedActivation?.revision ?? res.targetRevision;
               if (
                 !live ||
                 live.runId !== activated.runId ||
@@ -328,23 +371,14 @@ export async function registerV2GoalCommandBridge(
                     'Kickoff admission persistence is unavailable.',
                   );
                 await runtime.prepareKickoffAdmission(sessionID, pending);
-                const beforeAdmissionMachine = runtime.sessionGoals
+                const beforeAdmission = runtime.sessionGoals
                   .get(sessionID)
-                  ?.find(m => m.snapshot().goalId === live.goalId);
-                const beforeAdmission = beforeAdmissionMachine?.snapshot();
+                  ?.find(m => m.state.goalId === live.goalId)
+                  ?.snapshot();
+                // The chat hook already queued the stop on this machine. A
+                // newer resume can retain the same run ID, so the old command
+                // may defer its inputs but must never replay the stop.
                 const intervention = runtime.userInterventions.get(sessionID);
-                if (
-                  intervention !== interventionAtStart &&
-                  intervention?.stopReason === 'explicit pause' &&
-                  beforeAdmission?.status === 'active' &&
-                  beforeAdmission.runId === live.runId
-                ) {
-                  await beforeAdmissionMachine!.transition('paused', {
-                    source: 'chat-message',
-                    stopReason: 'explicit pause',
-                    detail: 'An explicit stop cancelled kickoff admission.',
-                  });
-                }
                 if (
                   beforeAdmission?.status === 'active' &&
                   beforeAdmission.runId === live.runId &&
@@ -410,11 +444,12 @@ export async function registerV2GoalCommandBridge(
                   runtime.canDriveSession?.(sessionID) !== false &&
                   currentGoal?.status === 'active' &&
                   currentGoal.runId === live.runId &&
-                  runtime.userInterventions.get(sessionID) !==
-                    interventionAtStart
+                  (error instanceof KickoffDeferredByReplacement ||
+                    runtime.userInterventions.get(sessionID) !==
+                      interventionAtStart)
                 ) {
                   // Agent selection and host input preparation can outlive the
-                  // command. Cancellation by a human turn is a deferral, not a
+                  // command. A replacement or human turn defers it without a
                   // failed admission; the pending payload remains retryable.
                   if (!humanTurnPending(runtime, sessionID))
                     runtime.scheduleKickoff?.(
@@ -464,6 +499,7 @@ export async function registerV2GoalCommandBridge(
                 }
               }
             } finally {
+              kickoffPreparation?.release();
               releaseCommand();
             }
           },

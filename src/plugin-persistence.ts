@@ -4,7 +4,15 @@
  * persistence (`persistFn`), and startup recovery across all existing sessions.
  */
 
-import {deserializeGoal, type PersistedState} from './persistence.ts';
+import {confirmKickoffRecord} from './kickoff-input-text.ts';
+import {createHash} from 'node:crypto';
+import {needsBackgroundNotice} from './background-pause.ts';
+import {TERMINAL_STATUSES} from './goal-types.ts';
+import {
+  deserializeGoal,
+  readBoundedText,
+  type PersistedState,
+} from './persistence.ts';
 import {
   initWalSeqFromLedger,
   recoverState,
@@ -12,6 +20,7 @@ import {
 } from './persistence-wal.ts';
 import {
   acquirePersistenceLease,
+  LeaseConflictError,
   type PersistenceLease,
 } from './persistence-lease.ts';
 import {
@@ -20,7 +29,10 @@ import {
   sessionStatePaths,
 } from './session-paths.ts';
 import {MAX_STATE_FILE_BYTES, portableFileSize} from './fs-portable.ts';
-import type {RuntimeState, KickoffHistoryCommit} from './session-runtime.ts';
+import type {
+  RuntimeState,
+  KickoffInputConfirmation,
+} from './session-runtime.ts';
 import type {SessionStateManager} from './session-state-manager.ts';
 import {mergeRecovered, type PluginOptions} from './plugin-options.ts';
 
@@ -31,7 +43,7 @@ export interface PersistenceWiring {
   ) => Promise<boolean>;
   persistFn: (
     sessionID?: string,
-    confirmation?: KickoffHistoryCommit,
+    confirmation?: KickoffInputConfirmation,
   ) => Promise<boolean>;
   unreadableSessions: Set<string>;
   refusedSessions: Map<string, string>;
@@ -96,24 +108,23 @@ export async function createPersistenceWiring(args: {
     (heldLeases.has(sessionID) &&
       runtime.canDriveSession?.(sessionID) !== false);
   runtime.readKickoffInputHistory = async sessionID => {
-    if (!persistState) return {known: false, unconfirmed: new Set()};
+    if (!persistState) return new Set();
     const paths = pathsForSession(sessionID);
     // A foreign owner can admit inputs after this process's startup scan. Read
     // the same strictly validated snapshot fields again, after fetching host
-    // history; never infer acceptance from this process's stale clean cache.
+    // history, instead of relying on this process's older copy.
     const state = await recoverState(
       paths.statePath,
       paths.ledgerPath,
       pluginOptions.ledgerRetentionFiles,
     );
-    return {
-      known: state.kickoffInputHistoryKnown === true,
-      unconfirmed: new Set(
-        (state.unconfirmedKickoffInputs ?? [])
-          .filter(record => record.sessionID === sessionID)
-          .map(record => record.inputID),
-      ),
-    };
+    if (state.snapshotUnreadable)
+      throw new Error('Saved kickoff inputs could not be read.');
+    return new Set(
+      (state.unconfirmedKickoffInputs ?? [])
+        .filter(record => record.sessionID === sessionID)
+        .map(record => record.inputID),
+    );
   };
 
   // State persistence writes are serialized via a promise chain to prevent race conditions.
@@ -125,10 +136,13 @@ export async function createPersistenceWiring(args: {
    * Fenced individually so one oversized or unreadable session does not block others.
    */
   const unreadableSessions = new Set<string>();
+  const recoveredVersions = new Map<string, string>();
+  const emptyVersion = createHash('sha256').digest('hex');
+  const changedSessions = new Set<string>();
 
   const persistFn = (
     sessionID?: string,
-    confirmation?: KickoffHistoryCommit,
+    confirmation?: KickoffInputConfirmation,
   ): Promise<boolean> => {
     if (runtime.disposed) return Promise.resolve(false);
     if (!persistState) {
@@ -159,11 +173,11 @@ export async function createPersistenceWiring(args: {
           state.settlementReceipts,
           state.focusedGoalIds,
           confirmation
-            ? state.unconfirmedKickoffInputs?.filter(
-                record => record.inputID !== confirmation.inputID,
+            ? confirmKickoffRecord(
+                state.unconfirmedKickoffInputs ?? [],
+                confirmation.inputID,
               )
             : state.unconfirmedKickoffInputs,
-          confirmation ? true : state.kickoffInputHistoryKnown,
           confirmation
             ? {
                 beforeInstall: confirmation.assertActive,
@@ -189,19 +203,22 @@ export async function createPersistenceWiring(args: {
     opts: {report?: boolean} = {},
   ): Promise<boolean> => {
     if (!persistState) return Promise.resolve(true);
-    if (unreadableSessions.has(sessionID)) return Promise.resolve(false);
+    if (persistenceRecoveryFailed || unreadableSessions.has(sessionID))
+      return Promise.resolve(false);
 
     const inFlight = sessionOwnership.get(sessionID);
     if (inFlight) return inFlight;
 
     const pending = (async (): Promise<boolean> => {
-      // Validate paths and ensure containment before attempting I/O.
-      const paths = pathsForSession(sessionID);
+      let lease: PersistenceLease | undefined;
       try {
+        const paths = pathsForSession(sessionID);
+        lease = await acquirePersistenceLease(paths.statePath);
+        const version = createHash('sha256');
+        const size = await portableFileSize(paths.statePath);
         // Enforce snapshot size ceiling to avoid truncating or overwriting valid large state.
-        if ((await portableFileSize(paths.statePath)) > MAX_STATE_FILE_BYTES) {
+        if (size > MAX_STATE_FILE_BYTES) {
           unreadableSessions.add(sessionID);
-          sessionOwnership.delete(sessionID);
           if (
             opts.report !== false &&
             announcedRefusals.get(sessionID) !== SNAPSHOT_OVER_CEILING
@@ -218,14 +235,17 @@ export async function createPersistenceWiring(args: {
           return false;
         }
 
-        // Initialize WAL sequence numbers from the ledger before acquiring lease to prevent seq collision.
+        // Under the lease, compare exactly the snapshot and retained ledger
+        // generations we hydrated. An owner may have rotated away every
+        // entry, or appended work that never reached the snapshot.
+        if (size >= 0) await readBoundedText(paths.statePath, version);
         const partialView = await initWalSeqFromLedger(
           paths.ledgerPath,
           pluginOptions.ledgerRetentionFiles,
+          version,
         );
         if (partialView) {
           unreadableSessions.add(sessionID);
-          sessionOwnership.delete(sessionID);
           if (
             opts.report !== false &&
             announcedRefusals.get(sessionID) !== LEDGER_OVER_CEILING
@@ -244,15 +264,32 @@ export async function createPersistenceWiring(args: {
           return false;
         }
 
-        heldLeases.set(
-          sessionID,
-          await acquirePersistenceLease(paths.statePath),
-        );
+        if (
+          version.digest('hex') !==
+          (recoveredVersions.get(sessionID) ?? emptyVersion)
+        ) {
+          changedSessions.add(sessionID);
+          unreadableSessions.add(sessionID);
+          console.error(
+            `[fixate-on] Session ${sessionID} changed in another process. Reload the plugin before making changes.`,
+          );
+          return false;
+        }
+        if (runtime.disposed) return false;
+        heldLeases.set(sessionID, lease);
+        lease = undefined;
+        recoveredVersions.delete(sessionID);
         refusedSessions.delete(sessionID);
         return true;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        refusedSessions.set(sessionID, message);
+        const conflict = error instanceof LeaseConflictError;
+        refusedSessions.set(
+          sessionID,
+          conflict
+            ? 'This host could not acquire the session file. Check for another running process.'
+            : message,
+        );
 
         // Only log if reporting is enabled and the owner/message changed.
         if (
@@ -260,23 +297,53 @@ export async function createPersistenceWiring(args: {
           announcedRefusals.get(sessionID) !== message
         ) {
           announcedRefusals.set(sessionID, message);
-          console.error(
-            `[fixate-on] goal persistence for session ${sessionID} is already owned by another process; ` +
-              "this host will not write that session's file, and goal state there will not advance. " +
-              message,
-          );
+          if (conflict)
+            console.error(
+              `[fixate-on] goal persistence for session ${sessionID} is already owned by another process; ` +
+                "this host will not write that session's file, and goal state there will not advance. " +
+                message,
+            );
+          else
+            console.error(
+              `[fixate-on] Cannot prepare session ${sessionID}. ${message}`,
+            );
         }
 
-        // Dead owner locks can be reclaimed on subsequent attempts; do not memoize failures.
-        sessionOwnership.delete(sessionID);
-        refusedSessions.set(sessionID, message);
         return false;
+      } finally {
+        if (lease) await lease.release().catch(() => false);
       }
-    })();
+    })().then(owned => {
+      if (!owned) sessionOwnership.delete(sessionID);
+      return owned;
+    });
 
     sessionOwnership.set(sessionID, pending);
     return pending;
   };
+
+  if (persistState) {
+    runtime.prepareMutation = sessionID => {
+      if (runtime.disposed)
+        return Promise.resolve(
+          'NOT SAVED — this session is no longer available.',
+        );
+      if (
+        heldLeases.has(sessionID) &&
+        !unreadableSessions.has(sessionID) &&
+        !persistenceRecoveryFailed
+      )
+        return;
+      return prepareSession(sessionID).then(owned => {
+        if (owned && !runtime.disposed) return;
+        if (changedSessions.has(sessionID))
+          return 'NOT SAVED — another process changed this session. Reload the plugin and check the goals before retrying.';
+        const reason = refusedSessions.get(sessionID);
+        if (reason) return `NOT SAVED — ${reason}`;
+        return 'NOT SAVED — this host cannot write the session. Check the saved state and reload the plugin.';
+      });
+    };
+  }
 
   let initialState: PersistedState | undefined;
   let initialStateError: unknown;
@@ -304,18 +371,19 @@ export async function createPersistenceWiring(args: {
         }
 
         // Read snapshot and replay WAL entries without holding a lease (read-only phase).
+        const version = createHash('sha256');
         const recovered = await recoverState(
           paths.statePath,
           paths.ledgerPath,
           pluginOptions.ledgerRetentionFiles,
+          version,
         );
-        if (recovered.kickoffInputHistoryKnown)
-          runtime.kickoffInputHistoryKnownSessions.add(sessionID);
+        recoveredVersions.set(sessionID, version.digest('hex'));
         if (recovered.snapshotUnreadable && !recovered.snapshotOverCeiling) {
           console.error(
             `[fixate-on] session ${sessionID}'s state snapshot could not be recovered. ` +
-              'Snapshot-only records, including unconfirmed kickoff inputs, cannot be reconstructed from the goal ledger. ' +
-              'This host will not overwrite the missing or unreadable snapshot; restore it or start a new session.',
+              'Its archived results cannot be reconstructed from the goal ledger, so this host will not overwrite it. ' +
+              `Repair it or move it aside, then reload the plugin: ${paths.statePath}`,
           );
           unreadableSessions.add(sessionID);
         }
@@ -346,17 +414,20 @@ export async function createPersistenceWiring(args: {
           unreadableSessions.add(sessionID);
         }
 
-        // Only report lease acquisition failures on startup if the session has active work to pause.
+        // Report lease contention when startup would park work or repair a notice.
         const startupWillWrite = recovered.goals.some(
-          g => g.status === 'active' || g.finalizing || g.continuationClaim,
+          g =>
+            g.status === 'active' ||
+            g.finalizing ||
+            g.continuationClaim ||
+            needsBackgroundNotice(g),
         );
-        await prepareSession(sessionID, {report: startupWillWrite});
+        const writable = await prepareSession(sessionID, {
+          report: startupWillWrite,
+        });
 
         // Filter all recovered entities by sessionID. Discard foreign records in untrusted disk state
         // to prevent cross-session contamination or phantom directory creation.
-        const owned = recovered.goals.filter(
-          goal => goal.sessionID === sessionID,
-        );
         const ownedResults = recovered.results.filter(
           result => result.sessionID === sessionID,
         );
@@ -366,12 +437,44 @@ export async function createPersistenceWiring(args: {
         const ownedFocus = recovered.focusedGoalIds.filter(
           p => p.sessionID === sessionID,
         );
+        const records = (recovered.settlementOrder ?? recovered.goals).filter(
+          goal => goal.sessionID === sessionID,
+        );
+        // A spent budget remains a terminal card until explicitly cleared.
+        // Only completed steps archive automatically. recoverSettlements
+        // checks the exact successor before promoting any queued work.
+        const first = records.findIndex(
+          goal => !TERMINAL_STATUSES.has(goal.status),
+        );
+        const owned = records.filter(
+          goal =>
+            goal.status !== 'complete' ||
+            (writable &&
+              !unreadableSessions.has(sessionID) &&
+              !ownedResults.some(result => result.goalId === goal.goalId)),
+        );
         const ownedReceipts = recovered.settlementReceipts.filter(
           r => r.sessionID === sessionID,
         );
         const ownedIntents = recovered.pendingIntents.filter(
           intent => intent.sessionID === sessionID,
         );
+
+        // Without a surviving focus the manager would pick the last
+        // created goal, which can still be waiting behind its predecessor.
+        const head = records[first];
+        if (
+          head &&
+          owned.some(goal => goal.stopReason === 'queued') &&
+          !ownedFocus.some(item =>
+            owned.some(goal => goal.goalId === item.goalId),
+          )
+        ) {
+          ownedFocus.splice(0, ownedFocus.length, {
+            sessionID,
+            goalId: head.goalId,
+          });
+        }
 
         for (const stray of recovered.goals.filter(
           goal => goal.sessionID !== sessionID,

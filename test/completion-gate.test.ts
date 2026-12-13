@@ -443,6 +443,8 @@ describe('evaluateRecovery', () => {
     // Turn 6: 6 > 5 → escalate
     const {result} = evaluateRecovery(verdict('WORKING'), prior, perGoalConfig);
     expect(result.kind).toBe('escalate');
+    if (result.kind === 'escalate')
+      expect(result.reason).toContain('5 of 5 recovery turns');
   });
 
   test('per-goal maxRecoveryTurns=5 does NOT escalate at turn 5', () => {

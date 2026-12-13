@@ -668,8 +668,7 @@ try {
     const path = join(work, `${action}-cancelled.txt`);
     writeFileSync(path, `${marker}: this input must never reach a model.`);
     if (action === 'compact') {
-      // Make the cancelled input the newest raw exchange, so the host's kept
-      // tail would include it even when the summary request was filtered.
+      // Give the summary genuine work, then make the cancelled input newest.
       for (const turn of [1, 2]) {
         await json(`/api/session/${current.id}/prompt`, {
           text: `GENUINE_BEFORE_CANCELLED_TAIL_${turn}`,
@@ -767,24 +766,64 @@ try {
       const afterCompact = unwrap<Array<Record<string, unknown>>>(
         await json(`/api/session/${current.id}/context`),
       );
-      assert.equal(
+      assert.ok(
         afterCompact.some(
           row => row.type === 'compaction' && row.status === 'completed',
         ),
-        false,
-        'A summary cannot safely install the host-kept cancelled tail.',
+        `A cancelled input must not prevent compaction: ${response.status} ${responseText}`,
+      );
+      const summaryRequests = JSON.stringify(
+        providerRequests.slice(beforeCompact),
       );
       assert.equal(
-        providerRequests.length,
-        beforeCompact,
-        'Affected compaction must be refused before any summary model request.',
+        summaryRequests.includes(marker),
+        false,
+        'The summary request must leave out the cancelled input.',
+      );
+      const beforeNext: number = providerRequests.length;
+      const genuine = `GENUINE_INPUT_${action}_${current.id}`;
+      await json(`/api/session/${current.id}/prompt`, {text: genuine});
+      await waitSession(current.id);
+      const nextRequests = JSON.stringify(providerRequests.slice(beforeNext));
+      assert.ok(
+        nextRequests.includes(genuine),
+        'The compacted session must accept the next input.',
+      );
+      // The system prompt still names the paused goal. Only the conversation
+      // must leave out the cancelled input, including the host's kept tail.
+      const fork = unwrap<{id: string}>(
+        await json(`/api/session/${current.id}/fork`, {}),
+      );
+      const beforeFork: number = providerRequests.length;
+      await json(`/api/session/${fork.id}/prompt`, {text: genuine});
+      await waitSession(fork.id);
+      assert.ok(
+        JSON.stringify(afterCompact).includes(commandMarker),
+        'The host must have kept the cancelled input in its checkpoint.',
+      );
+      const conversation = JSON.stringify(
+        [
+          ...providerRequests.slice(beforeNext, beforeNext + 1),
+          ...providerRequests.slice(beforeFork),
+        ].map(request =>
+          request.messages?.filter(
+            message => (message as {role?: unknown}).role !== 'system',
+          ),
+        ),
+      );
+      assert.ok(conversation.includes('<recent-context>'));
+      assert.equal(
+        conversation.includes(commandMarker) || conversation.includes(marker),
+        false,
+        'A checkpoint must not return the cancelled input to the model.',
       );
       results.cancelledTailCompaction = {
         status: response.status,
-        responseText,
-        completedCheckpoint: false,
-        providerRequests: 0,
+        completedCheckpoint: true,
+        forkedCheckpoint: true,
+        cancelledInputDelivered: false,
       };
+      continue;
     }
     const fork = unwrap<{id: string}>(
       await json(`/api/session/${current.id}/fork`, {}),

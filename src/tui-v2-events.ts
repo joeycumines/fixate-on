@@ -6,6 +6,7 @@
  * - Tool metadata subscription decoding goal events from tool results
  */
 
+import {createComputed, createRoot, on} from 'solid-js';
 import {
   decodeGoalToolMetadata,
   type GoalTuiEventKind,
@@ -16,17 +17,26 @@ import {createDiskRefreshLoop} from './tui-companion-refresh.ts';
 import {
   BRIEFING_SESSION_KEY,
   summarizeGoalsNeedingYou,
+  shouldToast,
   ToastCoalescer,
 } from './tui-toast-policy.ts';
 import {soundForEvent} from './tui-sound.ts';
-import {createDegradedModeDetector} from './tui-action-labels.ts';
 import {PRODUCT_DISPLAY_NAME} from './tui-components.ts';
 import type {StateRootResolver} from './tui-v2-state-root.ts';
 import {GOAL_STATE_ROOT_CHANGED} from './state-root-rpc.ts';
 
+import {
+  matchesWorkspace,
+  type TuiLocation,
+  type TuiLocationContext,
+} from './tui-v2-location.ts';
+
 /** Minimal host surface the event wiring consumes. */
 export interface V2EventContext {
-  data: {on: (event: string, handler: (event: unknown) => void) => () => void};
+  location?: TuiLocation;
+  data: TuiLocationContext['data'] & {
+    on: (event: string, handler: (event: unknown) => void) => () => void;
+  };
   ui: {
     toast: {
       show: (opts: {
@@ -55,6 +65,7 @@ export interface V2EventWiring {
 export function wireV2Events(args: {
   context: V2EventContext;
   store: TuiStateStore;
+  workspaceDirectory?: string;
   stateRoots: StateRootResolver;
   resolveWorkspaceDir: () => Promise<string | undefined>;
   disarmWatchdogs: (sessionID: string) => void;
@@ -137,12 +148,31 @@ export function wireV2Events(args: {
   let bound: Binding | undefined;
   let binding: Promise<Binding | undefined> | null = null;
   let generation = 0;
+  let awaitingLocation = false;
+
+  const unbind = (workspaceChanged: boolean): void => {
+    bound?.loop.stop();
+    // Root membership belongs to the reader, not snapshot.origin. Keep
+    // live-only cards across a root change within the same workspace.
+    const staleGoals = workspaceChanged
+      ? store.getAllSnapshots()
+      : (bound?.loop.getSnapshots() ?? []);
+    bound = undefined;
+    for (const stale of staleGoals) {
+      store.applyEvent({
+        kind: 'remove',
+        sessionID: stale.sessionID,
+        goalId: stale.goalId,
+        timestamp: Date.now(),
+      });
+    }
+  };
 
   /** Root discovery is shared by startup, palette refreshes, and host events. */
   const resolveBinding = (): Promise<Binding | undefined> => {
     if (binding) return binding;
     const pending = (async (): Promise<Binding | undefined> => {
-      while (!disposed) {
+      while (!disposed && !awaitingLocation) {
         const requested = generation;
         const directory = await resolveWorkspaceDir();
         if (disposed) return;
@@ -155,19 +185,7 @@ export function wireV2Events(args: {
         if (requested !== generation) continue;
         if (bound?.directory === directory && bound.root === root) return bound;
 
-        if (bound) {
-          bound.loop.stop();
-          // Root membership belongs to the reader, not snapshot.origin: live
-          // metadata replaces that field. Unrelated live-only goals stay.
-          for (const stale of bound.loop.getSnapshots()) {
-            store.applyEvent({
-              kind: 'remove',
-              sessionID: stale.sessionID,
-              goalId: stale.goalId,
-              timestamp: Date.now(),
-            });
-          }
-        }
+        if (bound) unbind(bound.directory !== directory);
         const loop = createDiskRefreshLoop({
           directory,
           stateRoot: root,
@@ -175,7 +193,8 @@ export function wireV2Events(args: {
           intervalMs: 1000,
           onEvent: event => {
             if (disposed) return;
-            playSound(event.kind, event.snapshot?.status);
+            if (shouldToast(event))
+              playSound(event.kind, event.snapshot?.status);
             coalescer.accept(event, event.sessionID);
           },
         });
@@ -233,12 +252,46 @@ export function wireV2Events(args: {
       'disk-refresh loop: workspace directory never resolved; loop not started',
     );
   };
+  // /cd changes the host's reactive location without a server event. During
+  // sync the current location can disappear. The server's default directory
+  // is not a safe fallback once the user has switched workspaces.
+  const stopWatching = createRoot(dispose => {
+    if (!args.workspaceDirectory)
+      createComputed(
+        on(
+          [
+            () => context.location?.directory,
+            () => context.location?.workspaceID,
+          ],
+          ([directory, workspaceID], previous) => {
+            if (
+              disposed ||
+              (previous &&
+                directory === previous[0] &&
+                workspaceID === previous[1])
+            )
+              return;
+            awaitingLocation = !directory;
+            generation++;
+            stateRoots.invalidate();
+            coalescer.reset();
+            briefingFired = false;
+            unbind(true);
+            if (directory)
+              void refresh().then(current => {
+                if (current) briefIfNeeded();
+              });
+          },
+          {defer: true},
+        ),
+      );
+    return dispose;
+  });
   void startDiskLoop();
 
   // Goal tools attach buffered GoalTuiEvents to their result metadata. The host core
   // re-emits this under `session.tool.success`, which we subscribe to here to decode
   // and apply events directly to the store.
-  const degraded = createDegradedModeDetector();
   let unsub: (() => void) | null = null;
   const rootUnsubs: Array<() => void> = [];
   for (const type of [
@@ -255,30 +308,36 @@ export function wireV2Events(args: {
   try {
     unsub = context.data.on('session.tool.success', (event: unknown) => {
       try {
-        const evData = (
-          event as
-            | {
-                data?: {sessionID?: string; tool?: string; metadata?: unknown};
-              }
-            | null
-            | undefined
-        )?.data;
-        if (
-          evData?.sessionID &&
-          (evData.tool === 'goal-command' ||
-            (typeof evData.tool === 'string' && evData.tool.endsWith('_goal')))
-        ) {
-          disarmWatchdogs(evData.sessionID);
-        }
+        if (disposed || awaitingLocation) return;
+        const envelope = event as
+          | {
+              location?: TuiLocation;
+              data?: {sessionID?: string; metadata?: unknown};
+            }
+          | null
+          | undefined;
+        const evData = envelope?.data;
         const meta = evData?.metadata;
         const events = decodeGoalToolMetadata(meta);
         if (!events) return;
-        // Decoded goal events confirm the plugin is active and publishing.
-        degraded.noteSurfaceAlive();
         for (const parsed of events) {
+          if (evData?.sessionID && parsed.sessionID !== evData.sessionID)
+            continue;
+          if (
+            !matchesWorkspace(
+              context,
+              parsed.sessionID,
+              envelope?.location,
+              args.workspaceDirectory ??
+                context.location?.directory ??
+                bound?.directory,
+            )
+          )
+            continue;
           disarmWatchdogs(parsed.sessionID);
           store.applyEvent(parsed);
-          playSound(parsed.kind, parsed.snapshot?.status);
+          if (shouldToast(parsed))
+            playSound(parsed.kind, parsed.snapshot?.status);
         }
       } catch (err) {
         log(
@@ -298,6 +357,7 @@ export function wireV2Events(args: {
     refresh,
     dispose: () => {
       disposed = true;
+      stopWatching();
       stateRoots.dispose();
       for (const unsubscribe of rootUnsubs) {
         try {

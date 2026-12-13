@@ -3,6 +3,7 @@
  */
 
 import {resolve} from 'node:path';
+import {contextTokens, toNonNegativeInteger} from './accounting.ts';
 import {portableReadBounded} from './fs-portable.ts';
 import {
   DEFAULT_STATE_ROOT,
@@ -128,6 +129,7 @@ async function hydrateFromStateFile(
         timestamp: Date.now(),
       });
     }
+    store.restoreOrder(snapshots);
     const focusedMap = focusedFromParsed(parsed, pathSession);
     const sessionsSeen = new Set(snapshots.map(s => s.sessionID));
     for (const sid of sessionsSeen) {
@@ -223,7 +225,12 @@ function snapshotsFromParsed(
         : 'active',
       revision: typeof r.revision === 'number' ? r.revision : 0,
       turnCount: typeof r.turnCount === 'number' ? r.turnCount : 0,
-      totalTokens: typeof r.totalTokens === 'number' ? r.totalTokens : 0,
+      totalTokens: contextTokens({
+        totalTokens: toNonNegativeInteger(r.totalTokens),
+        compactionBaselineTokens: toNonNegativeInteger(
+          r.compactionBaselineTokens,
+        ),
+      }),
       maxTokens: typeof r.maxTokens === 'number' ? r.maxTokens : 0,
       maxTurns: typeof r.maxTurns === 'number' ? r.maxTurns : 0,
       tokenBudget: typeof r.tokenBudget === 'number' ? r.tokenBudget : null,

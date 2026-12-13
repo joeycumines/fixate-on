@@ -23,6 +23,11 @@ import {
   type VerifierFailure,
 } from './completion-gate.ts';
 import {scanPrematureExit} from './stop-guard.ts';
+import {capBlockedReason} from './persistence.ts';
+import {
+  sessionEvidence,
+  type SessionEvidence,
+} from './verification-evidence.ts';
 import type {
   ClaimCheck,
   ClaimCheckPath,
@@ -50,6 +55,7 @@ export interface CompletionGateDeps {
     sessionID: string;
     cwd: string;
     latestText: string;
+    sessionEvidence?: SessionEvidence;
     candidateIdentity: CandidateIdentity;
   }) => Promise<
     | {
@@ -76,7 +82,7 @@ export interface CompletionGateDeps {
  * Structural definition of the session methods required by the gate runner.
  */
 export interface GateRunSession extends GoalWorkSession {
-  autoPromote?: () => Promise<void>;
+  autoPromote?: (predecessor: GoalStateMachine) => Promise<void>;
   beginSettlement?: (receipt: {
     goalId: string;
     sessionID: string;
@@ -125,6 +131,8 @@ export interface GateRunArgs {
   triageReason: string | null;
   preRunAssistantID: string;
   sendRecoveryPrompt: SendRecoveryPrompt;
+  recentMessages?: readonly unknown[];
+  updateGoal?: SessionEvidence['updateGoal'];
   /** Whether the agent's claim asserts completion (default) or a blocker. */
   claimedStatus?: 'complete' | 'blocked';
 }
@@ -166,11 +174,10 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
   const finish = async (
     options: {
       archive?: {kind: string; source: TransitionSource};
-      promote?: boolean;
       announcement?: string;
     } = {},
   ) => {
-    if (!scope.current()) return;
+    if (!scope.canFinish()) return;
     if (options.archive) {
       await session.beginSettlement?.({
         goalId: goal.goalId,
@@ -180,20 +187,19 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
         revision: machine.currentRevision,
         startedAt: Date.now(),
       });
-      if (!scope.current()) return;
+      if (!scope.canFinish()) return;
     }
     session.setPendingIntent(goal.goalId, null);
     if (!(await scope.persist())) return;
-    // Promotion needs the completed head to retain focus. Removing it first
-    // focuses a queued successor, which is deliberately not promotable while
-    // another nonterminal goal owns that focus.
+    // Keep the terminal predecessor until its successor has inherited the
+    // assistant turn boundary. The queue checks eligibility under lock.
     if (
-      scope.current() &&
-      options.promote &&
+      scope.canFinish() &&
+      options.archive &&
       session.autoPromote &&
       session.isOrdered()
     )
-      await session.autoPromote();
+      await session.autoPromote(machine);
     if (options.archive) {
       await session.removeGoal(goal.goalId, options.archive.source);
       await session.persist();
@@ -227,6 +233,10 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
       sessionID,
       cwd,
       latestText: goal.lastAssistantText || '',
+      sessionEvidence: {
+        ...sessionEvidence(goal, cwd, args.recentMessages ?? []),
+        ...(args.updateGoal && {updateGoal: args.updateGoal}),
+      },
       candidateIdentity,
     });
   } catch (err) {
@@ -360,6 +370,10 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
         !(await scope.transition('paused', {
           source: 'update_goal',
           stopReason: 'unattested completion asserted repeatedly',
+          recoveryPause: {
+            unchangedResults: unchangedOnFault,
+            lastStatus: `Paused after ${unchangedOnFault} unchanged results without an attestation.`,
+          },
           detail:
             `The agent asserted completion ${unchangedOnFault} times with no change to the workspace ` +
             'and no attestation obtainable. Paused rather than looping; resume once the work changes.',
@@ -443,7 +457,6 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
   let target: GoalStatus = 'paused';
   let transition: TransitionOptions;
   let announcement: string | undefined;
-  let promote = false;
 
   // Describe the verdict once, then apply every claim and transition through the
   // same guarded scope. No branch may proceed after losing its human-turn boundary.
@@ -459,7 +472,6 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
         stopReason: 'completed (verifier: COMPLETE)',
         detail: `Goal marked complete via update_goal (verifier verdict: COMPLETE, candidate ${result.verdict.candidate})`,
       };
-      promote = true;
       break;
     case 'settle-unattestable':
       check.path = 'none';
@@ -480,7 +492,6 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
         announcement =
           `Goal paused without an attestation: ${result.reason}. ` +
           'The blocker claim could not be independently checked.';
-        promote = false;
       } else {
         target = 'complete';
         transition = {
@@ -493,11 +504,12 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
         announcement =
           `Goal settled without an attestation: ${result.reason}. ` +
           'The completion is recorded as unattested — no verifier could confirm it.';
-        promote = true;
       }
       break;
     case 'settle-blocked': {
-      const blockedReason = result.verdict.outstanding.join('; ');
+      const blockedReason = capBlockedReason(
+        result.verdict.outstanding.join('; '),
+      );
       outcome = {status: 'blocked-acknowledged', detail: blockedReason};
       target = 'blocked';
       transition = {
@@ -506,7 +518,6 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
         blockedReason,
         detail: `Verifier reported BLOCKED: ${blockedReason}`,
       };
-      promote = true;
       break;
     }
     case 'settle-needs-input': {
@@ -517,7 +528,6 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
         stopReason: `needs input (verifier: NEEDS_INPUT): ${reason}`,
         detail: `Verifier reported NEEDS_INPUT: ${reason}`,
       };
-      promote = true;
       break;
     }
     case 'settle-cancelled':
@@ -536,10 +546,13 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
       transition = {
         source: 'update_goal',
         stopReason: 'recovery exhausted (escalated)',
+        recoveryPause: {
+          unchangedResults: evaluation.next.unchangedResults,
+          lastStatus: `Escalated: ${result.reason}`,
+        },
         detail: result.reason,
       };
-      announcement = `Recovery exhausted: ${result.reason}. Goal paused (escalated).`;
-      promote = true;
+      announcement = `Goal paused. ${result.reason}`;
       break;
     case 'recover':
       if (
@@ -590,21 +603,6 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
       return;
   }
   if (!(await scope.transition(target, transition))) return;
-  if (result.kind === 'escalate') {
-    if (
-      !(await scope.mutate(
-        g => {
-          g.lastStatus = `Escalated: ${result.reason}`;
-        },
-        {
-          source: 'update_goal',
-          detail: 'Set last status to escalation reason',
-          skipPersist: true,
-        },
-      ))
-    )
-      return;
-  }
   await finish({
     archive:
       target === 'complete'
@@ -616,7 +614,6 @@ export async function runCompletionGate(args: GateRunArgs): Promise<void> {
                 : 'completion-gate',
           }
         : undefined,
-    promote,
     announcement,
   });
 }

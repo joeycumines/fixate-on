@@ -1,4 +1,8 @@
 import {expect, test} from 'bun:test';
+import {mkdtemp, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {open, sid} from './fixtures/sequence-session.ts';
 import {setup} from '../src/plugin-v2.ts';
 import {SessionStateManager} from '../src/session-state-manager.ts';
 import {deserializeGoal, serializeGoal} from '../src/persistence.ts';
@@ -18,6 +22,79 @@ function usage(sessionID: string, input: number, output: number, cost = 0) {
     tokens: {input, output, reasoning: 0, cache: {read: 0, write: 0}},
   };
 }
+
+for (const source of ['earlier event', 'cold session read']) {
+  test(`a new budget excludes prior usage from a ${source} even after restart`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'activation-budget-'));
+    const read = async (id: string) => usage(id, 10000, 0, 1);
+    let f = await open(
+      directory,
+      undefined,
+      source === 'cold session read' ? read : undefined,
+    );
+    const spend = (input: number, cost: number) =>
+      f.hooks.event!({
+        type: 'session.usage.updated',
+        properties: {sessionID: sid, ...usage(sid, input, 0, cost)},
+      });
+    try {
+      if (source === 'earlier event') await spend(10000, 1);
+      expect((await f.command('Measure progress --token-budget 500')).ok).toBe(
+        true,
+      );
+      await f.hooks.dispose?.();
+      f = await open(directory);
+      await spend(10010, 1.25);
+      await f.idle();
+      expect(f.machines()[0].state).toMatchObject({
+        totalTokens: 10010,
+        usage: {input: 10, cost: 0.25},
+        status: 'active',
+      });
+      await spend(10500, 2);
+      await f.idle();
+      expect(f.machines()[0].state).toMatchObject({
+        usage: {input: 500, cost: 1},
+        status: 'budgetLimited',
+      });
+    } finally {
+      await f.hooks.dispose?.();
+      await rm(directory, {recursive: true, force: true});
+    }
+  });
+}
+
+test('an unavailable budget baseline leaves the prior goal untouched', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'activation-unavailable-'));
+  let total = 1250;
+  let available = true;
+  const f = await open(directory, undefined, async id =>
+    available ? usage(id, total, 0) : {id},
+  );
+  try {
+    expect((await f.command('Keep this goal')).ok).toBe(true);
+    available = false;
+    for (const prefix of ['', 'add ']) {
+      const result = await f.command(prefix + 'Measure --token-budget 100');
+      expect(result.ok).toBe(false);
+      expect(result.rendered).toContain('session usage');
+      expect(f.machines().map(m => m.state.condition)).toEqual([
+        'Keep this goal',
+      ]);
+    }
+    available = true;
+    total += 300;
+    expect((await f.command('add Measure --token-budget 100')).ok).toBe(true);
+    await f.hooks.event!({
+      type: 'session.usage.updated',
+      properties: {sessionID: sid, ...usage(sid, total + 20, 0)},
+    });
+    expect(f.machines().map(m => m.state.usage.input)).toEqual([320, 20]);
+  } finally {
+    await f.hooks.dispose?.();
+    await rm(directory, {recursive: true, force: true});
+  }
+});
 
 function registerMachines(
   fixture: ReturnType<typeof createIdleStateFixture>,
@@ -387,8 +464,8 @@ test('native idle refreshes durable totals while another session blocks the usag
   const sessionID = 'native-idle-budget';
   const otherID = 'native-idle-other';
   const totals = new Map([
-    [sessionID, usage(sessionID, 900, 100)],
-    [otherID, usage(otherID, 10, 10)],
+    [sessionID, usage(sessionID, 0, 0)],
+    [otherID, usage(otherID, 0, 0)],
   ]);
   const sessionHooks = new Map<string, (input: unknown) => Promise<void>>();
   const tools = new Map<
@@ -493,6 +570,8 @@ test('native idle refreshes durable totals while another session blocks the usag
     }
     expect(listMachines).toBeDefined();
     const machine = listMachines!(sessionID)[0]!;
+    totals.set(sessionID, usage(sessionID, 900, 100));
+    totals.set(otherID, usage(otherID, 10, 10));
     push({
       type: 'session.usage.updated',
       data: {sessionID, ...totals.get(sessionID)},

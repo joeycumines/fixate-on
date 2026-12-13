@@ -6,187 +6,33 @@
  * tool results. The route and keymap consume that one store.
  */
 
-import {
-  createTuiStateStore,
-  GOAL_TUI_EVENT_TITLE,
-  type GoalTuiSnapshot,
-} from './tui-state.ts';
+import {TERMINAL_STATUSES} from './goal-types.ts';
+import {createTuiStateStore, GOAL_TUI_EVENT_TITLE} from './tui-state.ts';
 import {PRODUCT_DISPLAY_NAME} from './tui-components.ts';
 import {
   dashboardFooterText,
   dashboardGoalActions,
+  focusGoalOption,
   formatGoalStatusDashboard,
+  newGoalHint,
   resolveFocusedGoalId,
+  resolveFocusedGoal,
+  terminalCardHint,
 } from './tui-views.ts';
+import {createV2Actions} from './tui-v2-actions.ts';
+import type {V2Context} from './tui-v2-context.ts';
 import {
-  createDegradedModeDetector,
-  outcomeNeutralLabel,
-  watchdogTimeoutMessage,
-} from './tui-action-labels.ts';
-import {DashboardRoute, type HostTheme} from './tui-dashboard-route.tsx';
-import {createSignal, onCleanup} from 'solid-js';
+  DashboardRoute,
+  type HostTheme,
+  type ScrollHandlers,
+} from './tui-dashboard-route.tsx';
+import {createSignal, onCleanup, untrack} from 'solid-js';
 import {type V2EventContext, wireV2Events} from './tui-v2-events.ts';
-import {
-  type GoalOutputTuiContext,
-  wireGoalCommandOutput,
-} from './tui-v2-command-output.ts';
+import {wireGoalCommandOutput} from './tui-v2-command-output.ts';
 import {showGoalCommandReceipt} from './tui-v2-receipt-dialog.tsx';
-import {
-  createStateRootResolver,
-  type StateRootRpcClient,
-} from './tui-v2-state-root.ts';
+import {createStateRootResolver} from './tui-v2-state-root.ts';
 
-// Minimal Context interface consumed by the plugin until @opencode-ai/plugin/tui
-// is officially published. Unknown-shaped fields are typed as `unknown` and narrowed at use sites.
-
-interface V2KeymapCommand {
-  id?: string;
-  title?: string;
-  description?: string;
-  group?: string;
-  enabled?: boolean | (() => boolean);
-  bind?: false | string;
-  palette?: true;
-  slash?: {name: string; aliases?: string[]; arguments?: true};
-  run: (input?: string, event?: unknown) => void | false | Promise<void>;
-}
-
-interface V2Context {
-  readonly options: Readonly<Record<string, unknown>>;
-  /**
-   * Current workspace location (`host.location.current`).
-   * Used as a fallback to auto-create a session if a palette goal action is triggered
-   * when no session is active (e.g., from the welcome screen).
-   */
-  readonly location?: {directory: string; workspaceID?: string};
-  readonly client: {
-    rpc?: GoalOutputTuiContext['client']['rpc'] & StateRootRpcClient['rpc'];
-    session: {
-      synthetic(params: {
-        sessionID: string;
-        text: string;
-        description?: string;
-        delivery?: string;
-        resume?: boolean;
-      }): Promise<unknown>;
-      command(params: {
-        sessionID: string;
-        command: string;
-        arguments: string;
-      }): Promise<unknown>;
-      create(params: {
-        id?: string;
-        title?: string;
-        agent?: string;
-        model?: unknown;
-        location: {directory: string; workspaceID?: string};
-      }): Promise<unknown>;
-    };
-  };
-  readonly keymap: {
-    layer(
-      input: () => {
-        mode?: string;
-        enabled?: boolean | (() => boolean);
-        priority?: number;
-        commands?: ReadonlyArray<V2KeymapCommand>;
-        bindings?: ReadonlyArray<{key: string; cmd: string}>;
-      },
-    ): void;
-  };
-  readonly theme?: unknown;
-  readonly ui: {
-    readonly dialog: {
-      show(render: () => unknown, onClose?: () => void): void;
-      set(options: {size?: string; centered?: boolean}): void;
-      clear(): void;
-      alert(opts: {title: string; message: string}): Promise<void>;
-      confirm(opts: {
-        title: string;
-        message: string;
-        label?: {confirm?: string; cancel?: string};
-      }): Promise<boolean | undefined>;
-      prompt(opts: {
-        title: string;
-        description?: string;
-        placeholder?: string;
-        value?: string;
-      }): Promise<string | undefined>;
-      select<V>(opts: {
-        title: string;
-        placeholder?: string;
-        options: ReadonlyArray<{
-          title: string;
-          value: V;
-          description?: string;
-          category?: string;
-          disabled?: boolean;
-        }>;
-        current?: V;
-      }): Promise<V | undefined>;
-    };
-    readonly toast: {
-      show(opts: {
-        title?: string;
-        message: string;
-        variant?: string;
-        duration?: number;
-      }): void;
-    };
-    readonly router: {
-      register(page: {
-        name: string;
-        render: (input: {data?: Record<string, unknown>}) => unknown;
-      }): () => void;
-      navigate(
-        dest:
-          | {
-              type: string;
-              id?: string;
-              name?: string;
-              data?: Record<string, unknown>;
-            }
-          | {type: 'home'}
-          | {
-              type: 'session';
-              sessionID: string;
-            },
-      ): void;
-      current(): {type: string; sessionID?: string; name?: string};
-    };
-    readonly tabs?: {
-      enabled(): boolean;
-      open(sessionID: string): boolean;
-    };
-    readonly format: {path(value: string): string};
-  };
-  readonly data: {
-    on(type: string, handler: (event: unknown) => void): () => void;
-  };
-  readonly attention: {
-    notify(opts: {
-      title?: string;
-      message: string;
-      notification?: boolean | {when?: string};
-      sound?: boolean | {name?: string; volume?: number; when?: string};
-    }): Promise<{
-      ok: boolean;
-      notification: boolean;
-      sound: boolean;
-      skipped?: string;
-    }>;
-  };
-}
-
-const GOAL_PREFIX = 'ctrl+shift+g';
-
-/**
- * Creates a keybinding chord (`ctrl+shift+g <actionKey>`).
- * Note: 's' is deliberately avoided because the host reserves `<leader>s` for status.
- */
-function chord(actionKey: string): string {
-  return `${GOAL_PREFIX} ${actionKey}`;
-}
+import {goalBinding, goalShortcut} from './tui-chords.ts';
 
 /**
  * Extracts `.directory` from a host response, handling both raw objects
@@ -262,139 +108,12 @@ export const GoalTuiPluginV2 = {
       }
     };
 
-    // Cache in-flight session creation to deduplicate rapid concurrent triggers,
-    // and remember the last auto-created session to avoid spawning redundant empty sessions.
-    let creatingSession: {key: string; promise: Promise<string | null>} | null =
-      null;
-    let lastAutoCreated: {
-      directory: string;
-      workspaceID?: string;
-      sessionID: string;
-    } | null = null;
-
-    /**
-     * Resolves the session to dispatch goal commands to.
-     * Prefers the active session. If no session is open (e.g. on the welcome screen),
-     * auto-creates a session for the workspace location and navigates to it.
-     */
-    const resolveGoalSession = async (): Promise<string | null> => {
-      const active = activeSessionID();
-      if (active) return active;
-
-      const directory = context.location?.directory;
-      const workspaceID = context.location?.workspaceID;
-      if (!directory) {
-        context.ui.toast.show({
-          variant: 'warning',
-          title: PRODUCT_DISPLAY_NAME,
-          message: 'Open a session before controlling a goal.',
-        });
-        return null;
-      }
-
-      // Reuse recently auto-created session for this workspace to avoid duplicate session creation.
-      if (
-        lastAutoCreated &&
-        lastAutoCreated.directory === directory &&
-        lastAutoCreated.workspaceID === workspaceID
-      ) {
-        return lastAutoCreated.sessionID;
-      }
-
-      // Deduplicate concurrent session creation requests for the same directory.
-      if (creatingSession?.key === directory) {
-        return creatingSession.promise;
-      }
-
-      const promise = (async (): Promise<string | null> => {
-        try {
-          const created = await context.client.session.create({
-            location: {directory},
-          });
-          const sessionID = (created as {id?: string})?.id;
-          if (!sessionID)
-            throw new Error('session.create returned no session id');
-
-          // Surface the session using tabs if supported, otherwise navigate to it.
-          const tabbed =
-            context.ui.tabs &&
-            typeof context.ui.tabs.enabled === 'function' &&
-            context.ui.tabs.enabled();
-          const surfaced = tabbed ? context.ui.tabs!.open(sessionID) : false;
-          if (!surfaced) {
-            try {
-              context.ui.router.navigate({type: 'session', sessionID});
-            } catch {
-              // Navigation failure is handled gracefully.
-            }
-          }
-          lastAutoCreated = {directory, workspaceID, sessionID};
-          return sessionID;
-        } catch (error) {
-          context.ui.toast.show({
-            variant: 'error',
-            title: PRODUCT_DISPLAY_NAME,
-            message: `Could not open a session: ${error instanceof Error ? error.message : String(error)}`,
-          });
-          return null;
-        }
-      })();
-
-      creatingSession = {key: directory, promise};
-      try {
-        return await promise;
-      } finally {
-        if (creatingSession?.key === directory) creatingSession = null;
-      }
-    };
-
-    // Active command watchdog timers. Cleared when execution confirmation is received;
-    // triggers a warning toast if no response arrives before timeout.
-    const activeWatchdogs = new Map<
-      string,
-      {
-        timer: ReturnType<typeof setTimeout>;
-        command: string;
-        sessionID: string;
-      }
-    >();
-
-    // Detects whether server plugin failed to load, which causes dispatches to fail silently.
-    const degraded = createDegradedModeDetector();
-
-    const armWatchdog = (
-      sessionID: string,
-      command: string,
-      timeoutMs = 15000,
-    ): void => {
-      const rootCommand = command.trim().split(/\s+/)[0];
-      const key = `${sessionID}:${rootCommand}`;
-      const existing = activeWatchdogs.get(key);
-      if (existing) {
-        clearTimeout(existing.timer);
-      }
-      const timer = setTimeout(() => {
-        activeWatchdogs.delete(key);
-        context.ui.toast.show({
-          variant: 'warning',
-          title: PRODUCT_DISPLAY_NAME,
-          message:
-            degraded.checkDispatch() ??
-            watchdogTimeoutMessage('v2', command, timeoutMs),
-          duration: 8000,
-        });
-      }, timeoutMs);
-      activeWatchdogs.set(key, {timer, command, sessionID});
-    };
-
-    const disarmWatchdogs = (sessionID: string): void => {
-      for (const [key, w] of activeWatchdogs.entries()) {
-        if (w.sessionID === sessionID) {
-          clearTimeout(w.timer);
-          activeWatchdogs.delete(key);
-        }
-      }
-    };
+    const [feedback, setFeedback] = createSignal<string>();
+    const actions = createV2Actions(context, message => {
+      if (!dashboardOpen || !scrollHandlers) return false;
+      setFeedback(message);
+      return true;
+    });
 
     const stateRoots = createStateRootResolver({
       explicit: opts.stateRoot,
@@ -468,70 +187,29 @@ export const GoalTuiPluginV2 = {
     let events: ReturnType<typeof wireV2Events> | null = null;
 
     const ensureHydrated = async (): Promise<void> => {
-      let lastDir: string | undefined;
-      let lastCount = -1;
-      for (let attempt = 0; attempt < 8; attempt++) {
-        if (stateRoots.isDisposed()) return;
-        const dir = await events?.refresh();
-        lastDir = dir;
-        if (dir) {
-          lastCount = store.getAllSnapshots().length;
-          if (lastCount > 0) {
-            lastHydration.dir = dir;
-            lastHydration.count = lastCount;
-            return;
-          }
-        }
-        await new Promise(r => setTimeout(r, 350));
-      }
-      lastHydration.dir = lastDir;
-      lastHydration.count = Math.max(lastCount, 0);
-      log(
-        'info',
-        `hydration exhausted: dir=${lastDir ?? 'unresolved'} snapshots=${Math.max(lastCount, 0)}`,
-      );
+      // refresh awaits the shared root lookup and disk read. An empty
+      // workspace is a valid result and the live subscription follows changes.
+      const dir = await events?.refresh();
+      if (stateRoots.isDisposed()) return;
+      lastHydration.dir = dir;
+      lastHydration.count = store.getAllSnapshots().length;
     };
 
-    const sendGoalCommand = async (
-      command: string,
-      opts?: {label?: string; timeoutMs?: number},
-    ): Promise<void> => {
-      const sessionID = await resolveGoalSession();
-      if (!sessionID) return;
+    const sendGoalCommand = (command: string, sessionID = dashboardSession()) =>
+      actions.send(command, sessionID);
 
-      try {
-        // The plugin exposes no command RPC, and opencode v2 has no before-execute
-        // hook. Commands are driven by synthesizing an agent steer that instructs
-        // the agent to call the registered `goal-command` tool with the subcommand.
-        const directive =
-          `[${PRODUCT_DISPLAY_NAME}] Execute the following goal command by calling the ` +
-          '`goal-command` tool exactly once, passing its `subcommand` parameter ' +
-          `verbatim as the single argument:\n\n${command}\n\n` +
-          'Do not ask for confirmation, do not summarize or describe the action, ' +
-          'and do not perform any other work. Call the tool now and reply with ' +
-          'only its returned output.';
-        await context.client.session.synthetic({
-          sessionID,
-          text: directive,
-          description: `${PRODUCT_DISPLAY_NAME}: ${command}`,
-        });
-        armWatchdog(sessionID, command, opts?.timeoutMs);
-        // Show an outcome-neutral toast: the command was requested, but asynchronous
-        // execution outcome cannot be determined immediately.
-        context.ui.toast.show({
-          variant: 'info',
-          title: PRODUCT_DISPLAY_NAME,
-          message: opts?.label ?? outcomeNeutralLabel(command),
-        });
-      } catch (error) {
-        // Invalidate cached session so subsequent attempts create a fresh session instead of retrying a dead one.
-        lastAutoCreated = null;
-        context.ui.toast.show({
-          variant: 'error',
-          title: PRODUCT_DISPLAY_NAME,
-          message: `Command failed: ${error instanceof Error ? error.message : String(error)}`,
-        });
-      }
+    const focusCard = (goalId: string) => {
+      const sid = dashboardSession();
+      if (
+        sid &&
+        store
+          .getSnapshots(sid)
+          .some(
+            goal =>
+              goal.goalId === goalId && !TERMINAL_STATUSES.has(goal.status),
+          )
+      )
+        void sendGoalCommand(`focus ${goalId}`, sid);
     };
 
     // DashboardRoute renders full goal cards, status gauges, and actions.
@@ -552,19 +230,35 @@ export const GoalTuiPluginV2 = {
         }
         return [];
       }
-      return formatGoalStatusDashboard(snaps, sid ?? null);
+      return formatGoalStatusDashboard(
+        snaps,
+        sid ?? null,
+        actions.commandName(sid),
+      );
     };
+
+    const commandName = () => actions.commandName(dashboardSession());
+    const emptyDashboard = () =>
+      `No goals found on disk for this workspace${lastHydration.dir ? ` (checked ${lastHydration.dir})` : ''}. ${newGoalHint(commandName())}`;
 
     // Only display goal control keybindings in the footer if an active goal belongs
     // to the targeted session, preventing actions against foreign sessions.
-    const dashboardFooter = (targetSessionID: () => string | null): string =>
+    // Mounting the modal adds a keymap layer and invalidates the host's
+    // shortcut selector. Do not resubscribe the mounting computation to it.
+    const shortcut = (id: string, key: string) =>
+      untrack(() => context.keymap.shortcuts?.('fixate-on.' + id)?.[0]) ||
+      goalShortcut(key);
+    const dashboardFooter = (
+      targetSessionID: () => string | null,
+      dismiss = 'esc close',
+    ): string =>
       dashboardFooterText(
-        resolveFocusedGoalId(store, targetSessionID()),
-        chord('d'),
-        chord('p'),
-        chord('r'),
-        chord('c'),
-        'esc',
+        resolveFocusedGoal(store, targetSessionID()),
+        shortcut('dashboard', 'd'),
+        shortcut('pause', 'p'),
+        shortcut('resume', 'r'),
+        shortcut('clear', 'c'),
+        dismiss,
       );
 
     let dashboardRouteDispose: (() => void) | null = null;
@@ -576,18 +270,22 @@ export const GoalTuiPluginV2 = {
           const [rev, setRev] = createSignal(0);
           const unsub = store.subscribe(() => setRev(r => r + 1));
           onCleanup(() => {
-            // Route unmount without onClose must not leave the global scroll
-            // binds armed: they would shadow host arrow/page keys while the
-            // dashboard is gone.
-            dashboardOpen = false;
-            dashboardSessionID = null;
-            scrollHandlers = null;
+            routeScroll = null;
+            if (!dashboardOpen) dashboardSessionID = null;
             try {
               unsub();
             } catch {
               // Teardown is best-effort.
             }
           });
+          // Plugin pages have no host modal to supply Escape. Scope this
+          // binding to the page's Solid owner and the host's base input mode.
+          const closePage = () => context.ui.router.navigate({type: 'home'});
+          context.keymap.layer(() => ({
+            commands: [
+              {bind: 'escape', title: 'Close goal dashboard', run: closePage},
+            ],
+          }));
           // The theme is read reactively (not hoisted out of the render) so a
           // host theme swap repaints the dashboard with the new dialog surface.
           const theme = () => dialogTheme();
@@ -613,44 +311,33 @@ export const GoalTuiPluginV2 = {
           };
           const hydrationText = () => {
             const s = snapshots();
-            return s.length === 0
-              ? `No goals found on disk for this workspace${lastHydration.dir ? ` (checked ${lastHydration.dir})` : ''}. Use /goal <condition> to set one.`
-              : undefined;
+            return s.length === 0 ? emptyDashboard() : undefined;
           };
           return DashboardRoute({
+            commandName,
             sections,
             snapshots,
             activeSessionID: viewSessionID,
             focusedGoalId,
-            onSelectGoal: (goalId: string) => {
-              const sid = activeSessionID();
-              if (sid) void store.getFocused(sid);
-              void sendGoalCommand(`focus ${goalId}`);
-            },
+            onSelectGoal: focusCard,
             ...dashboardGoalActions(
               store,
               dashboardSession,
               c => void sendGoalCommand(c),
             ),
-            onFocus: (goalId: string) => {
-              void sendGoalCommand(`focus ${goalId}`);
-            },
-            onClose: () => {
-              dashboardOpen = false;
-              dashboardSessionID = null;
-              scrollHandlers = null;
-              try {
-                context.ui.router.navigate({type: 'home'});
-              } catch {
-                // Ignore navigation errors on dismissal.
-              }
-            },
+            onFocus: focusCard,
+            onClose: closePage,
             registerScrollCommands: handlers => {
-              scrollHandlers = handlers;
+              routeScroll = handlers;
             },
             theme,
-            footer: dashboardFooter(dashboardSession),
-            hydrationText: hydrationText(),
+            get footer() {
+              rev();
+              return dashboardFooter(dashboardSession, 'esc home');
+            },
+            get hydrationText() {
+              return hydrationText();
+            },
           });
         },
       });
@@ -662,14 +349,14 @@ export const GoalTuiPluginV2 = {
     let dashboardOpen = false;
     let dashboardSessionID: string | null = null;
     let dashboardUnsubscribe: (() => void) | null = null;
-    // Keyboard-scroll handlers registered by the dashboard route's render.
-    // Null while the dashboard dialog is closed; scroll commands no-op then.
-    let scrollHandlers: {
-      up: () => void;
-      down: () => void;
-      pageUp: () => void;
-      pageDown: () => void;
-    } | null = null;
+    let scrollHandlers: ScrollHandlers | null = null;
+    let routeScroll: ScrollHandlers | null = null;
+    const scrollTarget = () => {
+      if (dashboardOpen && scrollHandlers) return scrollHandlers;
+      if (context.keymap.mode && context.keymap.mode.current() !== 'base')
+        return null;
+      return routeScroll;
+    };
 
     /** Resolves the theme on the dialog surface, where the dashboard renders. */
     const dialogTheme = (): HostTheme => {
@@ -693,9 +380,9 @@ export const GoalTuiPluginV2 = {
     // Resolves the session for the dashboard. On custom routes, activeSessionID
     // is null, so fall back to the stored dashboardSessionID.
     const dashboardSession = (): string | null =>
-      (isDashboardRouteActive() && dashboardSessionID
+      dashboardOpen || isDashboardRouteActive()
         ? dashboardSessionID
-        : activeSessionID()) ?? null;
+        : activeSessionID();
 
     /**
      * Renders or repaints the DashboardRoute within a host dialog.
@@ -771,6 +458,7 @@ export const GoalTuiPluginV2 = {
           // Hosts without runtime modal layers fall back to the global scroll commands.
         }
         return DashboardRoute({
+          commandName,
           sections: dashboardSections,
           snapshots: () => {
             const s = dashboardSessionID ?? activeSessionID();
@@ -783,17 +471,13 @@ export const GoalTuiPluginV2 = {
             return resolveFocusedGoalId(store, s ?? null);
           },
           activeSessionID: dashboardSession,
-          onSelectGoal: (goalId: string) => {
-            void sendGoalCommand(`focus ${goalId}`);
-          },
+          onSelectGoal: focusCard,
           ...dashboardGoalActions(
             store,
             () => dashboardSessionID ?? activeSessionID(),
             c => void sendGoalCommand(c),
           ),
-          onFocus: (goalId: string) => {
-            void sendGoalCommand(`focus ${goalId}`);
-          },
+          onFocus: focusCard,
           onClose: () => {
             dashboardOpen = false;
             dashboardSessionID = null;
@@ -816,13 +500,12 @@ export const GoalTuiPluginV2 = {
             scrollHandlers = handlers;
           },
           theme: () => dialogTheme(),
-          footer: dashboardFooter(
-            () => dashboardSessionID ?? activeSessionID(),
-          ),
+          get feedback() {
+            return feedback();
+          },
+          footer: dashboardFooter(dashboardSession),
           hydrationText:
-            store.getAllSnapshots().length === 0
-              ? `No goals found on disk for this workspace${lastHydration.dir ? ` (checked ${lastHydration.dir})` : ''}. Use /goal <condition> to set one.`
-              : undefined,
+            store.getAllSnapshots().length === 0 ? emptyDashboard() : undefined,
         });
       };
 
@@ -853,6 +536,10 @@ export const GoalTuiPluginV2 = {
     };
 
     const renderDashboard = async (): Promise<void> => {
+      if (isDashboardRouteActive()) {
+        await ensureHydrated();
+        return;
+      }
       const sid = activeSessionID();
       if (
         (sid && store.getSnapshots(sid).length === 0) ||
@@ -861,6 +548,8 @@ export const GoalTuiPluginV2 = {
         await ensureHydrated();
       }
 
+      if (stateRoots.isDisposed() || activeSessionID() !== sid) return;
+      setFeedback(undefined);
       dashboardOpen = true;
       dashboardSessionID = sid;
 
@@ -876,7 +565,13 @@ export const GoalTuiPluginV2 = {
       dashboardUnsubscribe = store.subscribe(event => {
         if (!dashboardOpen) return;
         const targetSid = dashboardSessionID ?? activeSessionID();
-        if (targetSid && event.sessionID !== targetSid) return;
+        if (
+          targetSid &&
+          event.sessionID !== targetSid &&
+          store.getSnapshots(targetSid).length
+        )
+          return;
+        setFeedback(undefined);
         repaintDashboard();
       });
     };
@@ -886,50 +581,53 @@ export const GoalTuiPluginV2 = {
      * Uses `dashboardSession()` rather than `activeSessionID()` because `activeSessionID()`
      * is null when the dashboard route itself is active.
      */
-    const keymapDispatch = async (
-      targeted: (goalId: string) => string,
-      bare: string,
-    ): Promise<void> => {
+    const keymapTarget = async (clearing = false) => {
       const sid = dashboardSession();
       if (sid === null) {
-        await sendGoalCommand(bare);
+        actions.warn();
         return;
       }
-      let goalId = resolveFocusedGoalId(store, sid);
-      if (goalId === null) {
+      let goal = resolveFocusedGoal(store, sid);
+      if (!goal) {
         await events?.refresh();
-        goalId = resolveFocusedGoalId(store, sid);
+        goal = resolveFocusedGoal(store, sid);
       }
-      if (goalId === null) return;
-      await sendGoalCommand(targeted(goalId));
+      if (!goal) {
+        actions.warn('This session has no goals.');
+        return;
+      }
+      const hint = terminalCardHint(goal, actions.commandName(sid));
+      if (!clearing && hint) {
+        actions.warn(hint);
+        return;
+      }
+      return {sid, goalId: goal.goalId};
     };
 
-    /**
-     * Prompts the user for input and dispatches the command for the target goal.
-     * Resolves the target goal ID before opening the prompt to avoid collecting input
-     * when no appropriate goal is focused.
-     */
+    const keymapDispatch = async (verb: 'pause' | 'resume' | 'clear') => {
+      const target = await keymapTarget(verb === 'clear');
+      if (target) await sendGoalCommand(`${verb} ${target.goalId}`, target.sid);
+    };
+
     const keymapPromptThen = async (
       verb: 'edit' | 'checkpoint',
       prompt: () => Promise<string | undefined>,
     ): Promise<void> => {
-      const sid = dashboardSession();
-      let goalId = sid === null ? null : resolveFocusedGoalId(store, sid);
-      if (sid !== null && goalId === null) {
-        await events?.refresh();
-        goalId = resolveFocusedGoalId(store, sid);
-      }
-      if (sid !== null && goalId === null) return;
+      const target = await keymapTarget();
+      if (!target) return;
       const operand = await prompt();
-      if (!operand) return;
-      await sendGoalCommand(
-        goalId === null ? `${verb} ${operand}` : `${verb} ${goalId} ${operand}`,
-      );
+      if (operand?.trim())
+        await sendGoalCommand(
+          `${verb} ${target.goalId} ${operand}`,
+          target.sid,
+        );
     };
 
     // OpenCode 2.x gates command reachability by the active input mode: the palette
     // and other modals push their own mode, so a base-mode layer vanishes from the
     // palette the moment it opens. The layer must be global to stay reachable.
+    // The filtered palette reserves room for group and shortcuts. Keep the
+    // product name in the searchable title only so both chords fit beside it.
     context.keymap.layer(() => ({
       mode: 'global',
       commands: [
@@ -937,9 +635,8 @@ export const GoalTuiPluginV2 = {
           id: 'fixate-on.dashboard',
           title: `${PRODUCT_DISPLAY_NAME}: Dashboard`,
           description: 'Open the live goal dashboard',
-          group: PRODUCT_DISPLAY_NAME,
           palette: true,
-          bind: chord('d'),
+          bind: goalBinding('d'),
           run: async () => {
             await renderDashboard();
           },
@@ -948,40 +645,36 @@ export const GoalTuiPluginV2 = {
           id: 'fixate-on.pause',
           title: `${PRODUCT_DISPLAY_NAME}: Pause Goal`,
           description: 'Pause the active goal',
-          group: PRODUCT_DISPLAY_NAME,
           palette: true,
-          bind: chord('p'),
+          bind: goalBinding('p'),
           run: async () => {
-            await keymapDispatch(id => `pause ${id}`, 'pause');
+            await keymapDispatch('pause');
           },
         },
         {
           id: 'fixate-on.resume',
           title: `${PRODUCT_DISPLAY_NAME}: Resume Goal`,
           description: 'Resume a paused goal',
-          group: PRODUCT_DISPLAY_NAME,
           palette: true,
-          bind: chord('r'),
+          bind: goalBinding('r'),
           run: async () => {
-            await keymapDispatch(id => `resume ${id}`, 'resume');
+            await keymapDispatch('resume');
           },
         },
         {
           id: 'fixate-on.clear',
-          title: `${PRODUCT_DISPLAY_NAME}: Clear Goals`,
-          description: 'Clear active goal(s)',
-          group: PRODUCT_DISPLAY_NAME,
+          title: `${PRODUCT_DISPLAY_NAME}: Clear Goal`,
+          description: 'Clear the focused goal',
           palette: true,
-          bind: chord('c'),
+          bind: goalBinding('c'),
           run: async () => {
-            await keymapDispatch(id => `clear ${id}`, 'clear');
+            await keymapDispatch('clear');
           },
         },
         {
           id: 'fixate-on.list',
           title: `${PRODUCT_DISPLAY_NAME}: List Goals`,
           description: 'List all active and archived goals',
-          group: PRODUCT_DISPLAY_NAME,
           palette: true,
           run: async () => {
             await sendGoalCommand('list');
@@ -991,7 +684,6 @@ export const GoalTuiPluginV2 = {
           id: 'fixate-on.history',
           title: `${PRODUCT_DISPLAY_NAME}: Show History`,
           description: 'Show goal history and transition log',
-          group: PRODUCT_DISPLAY_NAME,
           palette: true,
           run: async () => {
             await sendGoalCommand('history');
@@ -1001,9 +693,8 @@ export const GoalTuiPluginV2 = {
           id: 'fixate-on.edit',
           title: `${PRODUCT_DISPLAY_NAME}: Edit Objective`,
           description: 'Edit objective of the active goal',
-          group: PRODUCT_DISPLAY_NAME,
           palette: true,
-          bind: chord('e'),
+          bind: goalBinding('e'),
           run: async () => {
             await keymapPromptThen('edit', () =>
               context.ui.dialog.prompt({
@@ -1017,9 +708,8 @@ export const GoalTuiPluginV2 = {
           id: 'fixate-on.checkpoint',
           title: `${PRODUCT_DISPLAY_NAME}: Save Checkpoint`,
           description: 'Save a checkpoint for the active goal',
-          group: PRODUCT_DISPLAY_NAME,
           palette: true,
-          bind: chord('k'),
+          bind: goalBinding('k'),
           run: async () => {
             await keymapPromptThen('checkpoint', () =>
               context.ui.dialog.prompt({
@@ -1033,34 +723,26 @@ export const GoalTuiPluginV2 = {
           id: 'fixate-on.focus',
           title: `${PRODUCT_DISPLAY_NAME}: Focus Goal`,
           description: 'Focus a specific goal in the session',
-          group: PRODUCT_DISPLAY_NAME,
           palette: true,
-          bind: chord('f'),
+          bind: goalBinding('f'),
           run: async () => {
-            const sid = activeSessionID();
+            const sid = dashboardSession();
             let goals = sid ? store.getSnapshots(sid) : [];
             if (goals.length === 0 && sid) {
               await ensureHydrated();
               goals = store.getSnapshots(sid);
             }
+            goals = goals.filter(goal => !TERMINAL_STATUSES.has(goal.status));
             if (goals.length === 0) {
-              context.ui.toast.show({
-                variant: 'warning',
-                title: PRODUCT_DISPLAY_NAME,
-                message: 'No active goals to focus.',
-              });
+              actions.warn('No active goals to focus.');
               return;
             }
             const goalId = await context.ui.dialog.select({
               title: 'Focus Goal',
-              options: goals.map((g: GoalTuiSnapshot, idx: number) => ({
-                title: `${idx + 1}. ${g.condition}`,
-                value: g.goalId,
-                description: `Status: ${g.status}`,
-              })),
+              options: goals.map(focusGoalOption),
             });
             if (goalId) {
-              await sendGoalCommand(`focus ${goalId}`);
+              await sendGoalCommand(`focus ${goalId}`, sid);
             }
           },
         },
@@ -1068,16 +750,16 @@ export const GoalTuiPluginV2 = {
           id: 'fixate-on.add',
           title: `${PRODUCT_DISPLAY_NAME}: Add Goal`,
           description: 'Add a new goal to the session',
-          group: PRODUCT_DISPLAY_NAME,
           palette: true,
-          bind: chord('a'),
+          bind: goalBinding('a'),
           run: async () => {
+            const start = actions.start(dashboardSession());
             const obj = await context.ui.dialog.prompt({
               title: 'Add New Goal',
               placeholder: 'New goal objective',
             });
-            if (obj) {
-              await sendGoalCommand(`add ${obj}`);
+            if (obj?.trim()) {
+              await start(`add ${obj}`);
             }
           },
         },
@@ -1085,25 +767,24 @@ export const GoalTuiPluginV2 = {
           id: 'fixate-on.sequence',
           title: `${PRODUCT_DISPLAY_NAME}: Start Sequence`,
           description: 'Start an ordered sequence of goals',
-          group: PRODUCT_DISPLAY_NAME,
           palette: true,
           run: async () => {
+            const start = actions.start(dashboardSession());
             const t = await context.ui.dialog.prompt({
               title: 'Start Goal Sequence',
               placeholder: 'Objective 1; Objective 2; Objective 3',
             });
-            if (t) {
-              await sendGoalCommand(`sequence ${t}`);
+            if (t?.trim()) {
+              await start(`sequence ${t}`);
             }
           },
         },
         {
           id: 'fixate-on.handback',
-          title: `${PRODUCT_DISPLAY_NAME}: Handback Deliverables`,
+          title: `${PRODUCT_DISPLAY_NAME}: Handback`,
           description: 'Generate reviewable diff and handback deliverables',
-          group: PRODUCT_DISPLAY_NAME,
           palette: true,
-          bind: chord('h'),
+          bind: goalBinding('h'),
           run: async () => {
             await sendGoalCommand('handback');
           },
@@ -1112,75 +793,28 @@ export const GoalTuiPluginV2 = {
           id: 'fixate-on.review-payload',
           title: `${PRODUCT_DISPLAY_NAME}: External Review Payload`,
           description: 'Generate paste-ready external review payload',
-          group: PRODUCT_DISPLAY_NAME,
           palette: true,
           run: async () => {
             await sendGoalCommand('review-payload');
           },
         },
-        // Dashboard scrolling: the host scrollbox moves on mouse wheel only;
-        // these commands drive its ref so arrow/page keys scroll too. They
-        // no-op when the dashboard dialog is not open.
-        {
-          id: 'fixate-on.scroll.up',
-          title: `${PRODUCT_DISPLAY_NAME}: Scroll Dashboard Up`,
-          description: 'Scroll the goal dashboard up one line',
+        // A modal has its own layer to beat the host's session bindings.
+        // These bindings also drive the standalone dashboard page.
+        ...(
+          [
+            ['up', 'up', 'up', 'Up'],
+            ['down', 'down', 'down', 'Down'],
+            ['page-up', 'pageup', 'pageUp', 'Page Up'],
+            ['page-down', 'pagedown', 'pageDown', 'Page Down'],
+          ] as const
+        ).map(([id, bind, move, label]) => ({
+          id: 'fixate-on.scroll.' + id,
+          title: PRODUCT_DISPLAY_NAME + ': Scroll Dashboard ' + label,
           group: PRODUCT_DISPLAY_NAME,
-          bind: 'up',
-          enabled: () => dashboardOpen && scrollHandlers !== null,
-          run: () => {
-            try {
-              scrollHandlers?.up();
-            } catch {
-              // A throwing scrollbox ref must not escape into the keymap engine.
-            }
-          },
-        },
-        {
-          id: 'fixate-on.scroll.down',
-          title: `${PRODUCT_DISPLAY_NAME}: Scroll Dashboard Down`,
-          description: 'Scroll the goal dashboard down one line',
-          group: PRODUCT_DISPLAY_NAME,
-          bind: 'down',
-          enabled: () => dashboardOpen && scrollHandlers !== null,
-          run: () => {
-            try {
-              scrollHandlers?.down();
-            } catch {
-              // See scroll.up.
-            }
-          },
-        },
-        {
-          id: 'fixate-on.scroll.page-up',
-          title: `${PRODUCT_DISPLAY_NAME}: Page Dashboard Up`,
-          description: 'Scroll the goal dashboard up one page',
-          group: PRODUCT_DISPLAY_NAME,
-          bind: 'pageup',
-          enabled: () => dashboardOpen && scrollHandlers !== null,
-          run: () => {
-            try {
-              scrollHandlers?.pageUp();
-            } catch {
-              // See scroll.up.
-            }
-          },
-        },
-        {
-          id: 'fixate-on.scroll.page-down',
-          title: `${PRODUCT_DISPLAY_NAME}: Page Dashboard Down`,
-          description: 'Scroll the goal dashboard down one page',
-          group: PRODUCT_DISPLAY_NAME,
-          bind: 'pagedown',
-          enabled: () => dashboardOpen && scrollHandlers !== null,
-          run: () => {
-            try {
-              scrollHandlers?.pageDown();
-            } catch {
-              // See scroll.up.
-            }
-          },
-        },
+          bind,
+          enabled: () => scrollTarget() !== null,
+          run: () => scrollTarget()?.[move](),
+        })),
       ],
     }));
 
@@ -1190,10 +824,11 @@ export const GoalTuiPluginV2 = {
     // after setup and share this reader when they need an up-to-date target.
     events = wireV2Events({
       context: context as unknown as V2EventContext,
+      workspaceDirectory: opts.workspaceDirectory,
       store,
       stateRoots,
       resolveWorkspaceDir,
-      disarmWatchdogs,
+      disarmWatchdogs: actions.confirm,
       log,
     });
 
@@ -1203,11 +838,15 @@ export const GoalTuiPluginV2 = {
     });
 
     return () => {
+      dashboardOpen = false;
+      dashboardUnsubscribe?.();
+      dashboardUnsubscribe = null;
+      scrollHandlers = null;
+      routeScroll = null;
       disposeOutput();
       disposeReceipt?.();
       events?.dispose();
-      for (const w of activeWatchdogs.values()) clearTimeout(w.timer);
-      activeWatchdogs.clear();
+      actions.dispose();
       if (dashboardRouteDispose) {
         try {
           dashboardRouteDispose();

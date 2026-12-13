@@ -47,6 +47,7 @@ export async function createNativeKickoffFixture(
     maxPromptFailures?: number;
     rejectHooks?: string[];
     omitHistory?: boolean;
+    failHistory?: boolean;
   } = {},
 ) {
   const stateRoot = join(directory, 'state');
@@ -77,11 +78,15 @@ export async function createNativeKickoffFixture(
     string,
     Array<(input: HookInput) => Promise<void> | void>
   >();
-  const forks = new Map<string, string>();
   let calls = 0;
   let beforePromptHook: () => Promise<void> = async () => {};
   let afterPromptHook: () => Promise<void> = async () => {};
   let onAdmitted: () => void = () => {};
+  // Match the 2.x host: a staged undo keeps synthetic input from starting a
+  // turn, while a prompt commits the undo first.
+  const undone = new Map<string, string>();
+  const turns: Array<{sessionID: string; type: string}> = [];
+  let failGet = false;
   const host = {
     hook: async (
       name: string,
@@ -98,14 +103,15 @@ export async function createNativeKickoffFixture(
         },
       };
     },
-    context: async ({sessionID}: {sessionID: string}) =>
-      history.get(sessionID) ?? [],
-    get: async ({sessionID}: {sessionID: string}) => ({
-      id: sessionID,
-      ...(forks.has(sessionID)
-        ? {fork: {sessionID: forks.get(sessionID)}}
-        : {}),
-    }),
+    context: async ({sessionID}: {sessionID: string}) => {
+      if (options.failHistory) throw new Error('history unavailable');
+      return history.get(sessionID) ?? [];
+    },
+    get: async ({sessionID}: {sessionID: string}) => {
+      if (failGet) throw new Error('session unavailable');
+      const messageID = undone.get(sessionID);
+      return {id: sessionID, ...(messageID ? {revert: {messageID}} : {})};
+    },
     prompt: async (payload: Record<string, unknown>) => {
       calls++;
       await beforePromptHook();
@@ -115,6 +121,14 @@ export async function createNativeKickoffFixture(
           messageID: payload.id,
         } as HookInput);
       await afterPromptHook();
+      const sessionID = String(payload.sessionID);
+      const boundary = undone.get(sessionID);
+      if (boundary) {
+        const rows = history.get(sessionID) ?? [];
+        const index = rows.findIndex(row => row.id === boundary);
+        if (index >= 0) rows.splice(index);
+        undone.delete(sessionID);
+      }
       return admit(payload, 'user');
     },
     synthetic: async (payload: Record<string, unknown>) => {
@@ -135,6 +149,7 @@ export async function createNativeKickoffFixture(
       metadata: payload.metadata as Record<string, unknown>,
     };
     rows.push(message);
+    if (!undone.has(sessionID)) turns.push({sessionID, type});
     onAdmitted();
     return message;
   }
@@ -168,7 +183,13 @@ export async function createNativeKickoffFixture(
     hooks,
     execute,
     history,
-    forks,
+    turns,
+    stageUndo(sessionID: string, messageID: string) {
+      undone.set(sessionID, messageID);
+    },
+    set failGet(value: boolean) {
+      failGet = value;
+    },
     get calls() {
       return calls;
     },
@@ -217,7 +238,6 @@ export async function createNativeKickoffFixture(
         ),
       ) as {
         unconfirmedKickoffInputs?: Array<{sessionID: string; inputID: string}>;
-        kickoffInputHistoryKnown?: boolean;
       };
     },
     async dispose() {

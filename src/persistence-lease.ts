@@ -22,6 +22,8 @@ export interface PersistenceLease {
   release: () => Promise<boolean>;
 }
 
+export class LeaseConflictError extends Error {}
+
 export interface AcquireLeaseOptions {
   malformedGraceMs?: number;
   now?: () => number;
@@ -152,7 +154,7 @@ export async function acquirePersistenceLease(
       const description = existing
         ? `pid ${existing.pid} on ${existing.hostname}`
         : 'an unknown owner';
-      throw new Error(
+      throw new LeaseConflictError(
         `The lease is already owned by ${description}. ` +
           'Close the other OpenCode instance, or point the two at different state roots via the `stateRoot` option ' +
           'or the FIXATE_ON_STATE_ROOT environment variable.',

@@ -63,8 +63,12 @@ export async function executeContinuation(
     current.status === goal.status &&
     (current.continuationClaim as typeof claim | null)?.[PROMPT_OWNER] ===
       owner;
-  const ownsPrompt = (current: Readonly<GoalState> = machine.snapshot()) =>
+  const ownsAttempt = (current: Readonly<GoalState> = machine.snapshot()) =>
     ownsPreparation(current) && machine.currentControlEpoch === controlEpoch;
+  const ownsResponse = (current?: Readonly<GoalState>) =>
+    ownsAttempt(current) && deps.idleGuard?.() !== false;
+  const canSubmit = (current?: Readonly<GoalState>) =>
+    !scope.retiring() && ownsResponse(current);
 
   // One preparation transaction is released if no host call was made. Restore
   // only values still owned by this preparation, preserving later bookkeeping
@@ -92,9 +96,9 @@ export async function executeContinuation(
     const result = await machine.mutate(fn, {
       ...options,
       guard: current =>
-        ownsPrompt(current) && (options.guard?.(current) ?? true),
+        canSubmit(current) && (options.guard?.(current) ?? true),
     });
-    return result.ok && ownsPrompt();
+    return result.ok && canSubmit();
   };
 
   let response: {error?: {name?: string; message?: string}} = {};
@@ -115,7 +119,7 @@ export async function executeContinuation(
         guard: scope.current,
       },
     );
-    if (!installed.ok || !ownsPrompt()) return;
+    if (!installed.ok || !canSubmit()) return;
     if (
       !(await prepare(
         g => {
@@ -184,7 +188,7 @@ export async function executeContinuation(
       response =
         (await deps.sessionApi.promptAsync(sessionID, promptInput, {
           assertActive: () => {
-            if (!ownsPrompt()) {
+            if (!canSubmit()) {
               // Both adapters run this guard before their host call, never
               // after it. A guard refusal establishes that nothing was sent;
               // other transport failures do not establish that fact.
@@ -243,8 +247,13 @@ export async function executeContinuation(
       );
     }
   }
-  if (!ownsPrompt()) return;
+  // Synthetic submission can wake the parent before returning. Its acceptance
+  // still belongs to this attempt, but a stale refusal cannot charge the goal.
+  if (!ownsAttempt() || (response.error && !ownsResponse())) return;
 
+  // Settle at the revision a completion intent may already reference. Each
+  // outcome needs its own WAL entry or replay can restore the preparation
+  // over a newer snapshot at that same revision.
   const deferKey = `${sessionID}:${goal.goalId}`;
   const maxFailures = deps.defaultOpts?.maxPromptFailures ?? 3;
   let lastRevision: number | undefined;
@@ -266,6 +275,7 @@ export async function executeContinuation(
           g.lastStatus = `Deferred ${deferrals}x (host busy); paused.`;
         } else {
           runtime?.deferCounts.set(deferKey, deferrals);
+          g.continuationClaim = null;
           g.lastStatus = `Deferred (${deferrals}): host busy; will retry next idle.`;
         }
       },
@@ -275,8 +285,7 @@ export async function executeContinuation(
           ? 'Continuation deferred past bound'
           : 'Continuation deferred (session busy)',
         skipRevision: true,
-        skipPersist: true,
-        guard: ownsPrompt,
+        guard: ownsResponse,
       },
     );
     if (!recorded.ok) return;
@@ -304,14 +313,15 @@ export async function executeContinuation(
           g.lastStatus = sessionGone
             ? `The goal's session no longer exists; paused after ${g.promptFailures} failure(s).`
             : `Auto-continue failed; paused after ${g.promptFailures} failure(s).`;
+        } else {
+          g.continuationClaim = null;
         }
       },
       {
         source: 'idle-handler',
         detail: 'Prompt failure',
         skipRevision: true,
-        skipPersist: true,
-        guard: ownsPrompt,
+        guard: ownsResponse,
       },
     );
     if (!recorded.ok) return;
@@ -329,7 +339,8 @@ export async function executeContinuation(
       g => {
         runtime?.deferCounts.delete(deferKey);
         deferralEpochs.delete(machine);
-        g.promptFailures = 0;
+        // The 2.x synthetic API acknowledges admission before the model runs.
+        g.promptFailures = g.executionFailures ?? 0;
         // Remove only notices included in this accepted prompt, preserving
         // additions while the host was preparing it. A semantic change keeps
         // the objective-update flag for the next turn instead of losing it.
@@ -352,10 +363,9 @@ export async function executeContinuation(
       },
       {
         source: 'idle-handler',
-        detail: 'Prompt succeeded, reset failure count',
+        detail: 'Continuation prompt accepted',
         skipRevision: true,
-        skipPersist: true,
-        guard: ownsPrompt,
+        guard: ownsAttempt,
       },
     );
     if (!recorded.ok) return;
@@ -369,25 +379,10 @@ export async function executeContinuation(
       source: 'idle-handler',
       stopReason: pauseReason,
       detail: pauseDetail,
-      guard: ownsPrompt,
+      guard: ownsResponse,
     });
     if (!paused.ok) return;
     lastRevision = paused.revision;
-  } else if (response.error) {
-    const cleared = await machine.mutate(
-      g => {
-        g.continuationClaim = null;
-      },
-      {
-        source: 'idle-handler',
-        detail: 'Released failed continuation for a bounded retry',
-        skipRevision: true,
-        skipPersist: true,
-        guard: ownsPrompt,
-      },
-    );
-    if (!cleared.ok) return;
-    lastRevision = cleared.revision;
   }
   if (scope.ownsMachine() && machine.currentRevision === lastRevision)
     await session.persist();

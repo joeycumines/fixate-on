@@ -1,9 +1,6 @@
-// review-10 residual fixes: (A) background deferral expiry must not authorize
-// continuation without an authoritative clear; (B) queue→steer inbox promotion
-// must synthesize steering with the retained enqueue payload.
+import {capturePoller} from './idle-state-fixture.ts';
 import {describe, expect, test} from 'bun:test';
 import {
-  createHooks,
   type HookDeps,
   type SessionApi,
   type SessionContext,
@@ -14,8 +11,8 @@ import {createLoopPolicy} from '../src/continuation-loop.ts';
 import {
   blockingBackgroundJobKeys,
   nextDeferralOnBlockedIdle,
-  shouldSuppressTrailingIdle,
-} from '../src/plugin-v2-helpers.ts';
+} from '../src/background-deferral.ts';
+import {shouldSuppressTrailingIdle} from '../src/plugin-v2-helpers.ts';
 
 function makeGoal(): ReturnType<typeof createGoalState> {
   return {
@@ -81,10 +78,6 @@ function makeDeps(
   } as unknown as HookDeps;
 }
 
-async function sleep(ms: number) {
-  await new Promise(resolve => setTimeout(resolve, ms));
-}
-
 describe('background job keys (authoritative identity)', () => {
   test('uses per-job identifiers for subagent/image/video/codemode and excludes shell/finished jobs', () => {
     expect(
@@ -124,15 +117,11 @@ describe('background deferral expiry', () => {
       jobSince: {'subagent:child-1': past},
     });
     const deps = makeDeps(makeSession(machine), runtime);
-    const hooks = createHooks({
-      ...deps,
-      idlePoller: true,
-      idlePollerIntervalMs: 20,
-      idleQuietMs: 30,
-      idleGraceMs: 0,
-    });
+    const tick = capturePoller({...deps, idleQuietMs: 0, idleGraceMs: 0});
+    const {hooks} = tick;
     try {
-      await sleep(200);
+      await tick();
+      await tick();
       // Still deferred: the poller extended the gate, never synthesized idle.
       expect(machine.snapshot().status).toBe('active');
       expect(
@@ -158,15 +147,11 @@ describe('background deferral expiry', () => {
       jobSince: {'subagent:child-1': veryOld},
     });
     const deps = makeDeps(makeSession(machine), runtime);
-    const hooks = createHooks({
-      ...deps,
-      idlePoller: true,
-      idlePollerIntervalMs: 20,
-      idleQuietMs: 30,
-      idleGraceMs: 0,
-    });
+    const tick = capturePoller({...deps, idleQuietMs: 0, idleGraceMs: 0});
+    const {hooks} = tick;
     try {
-      await sleep(200);
+      await tick();
+      await tick();
       expect(machine.snapshot().status).toBe('paused');
       expect(machine.snapshot().stopReason).toBe(
         'background completion unreported',
@@ -198,15 +183,11 @@ describe('background deferral expiry', () => {
       jobSince: {'subagent:child-1': veryOld},
     });
     const deps = makeDeps(session, runtime);
-    const hooks = createHooks({
-      ...deps,
-      idlePoller: true,
-      idlePollerIntervalMs: 20,
-      idleQuietMs: 30,
-      idleGraceMs: 0,
-    });
+    const tick = capturePoller({...deps, idleQuietMs: 0, idleGraceMs: 0});
+    const {hooks} = tick;
     try {
-      await sleep(200);
+      await tick();
+      await tick();
       expect(machineA.snapshot().status).toBe('paused');
       expect(machineB.snapshot().status).toBe('paused');
       expect(machineA.snapshot().stopReason).toBe(
@@ -298,15 +279,11 @@ describe('bounded escalation with mixed goal statuses', () => {
     deps.announceGoalDecision = async () => {
       announces += 1;
     };
-    const hooks = createHooks({
-      ...deps,
-      idlePoller: true,
-      idlePollerIntervalMs: 20,
-      idleQuietMs: 30,
-      idleGraceMs: 0,
-    });
+    const tick = capturePoller({...deps, idleQuietMs: 0, idleGraceMs: 0});
+    const {hooks} = tick;
     try {
-      await sleep(200);
+      await tick();
+      await tick();
       // Only the active goal may transition to paused; paused->paused and
       // blocked->paused are not in TRANSITION_TABLE and must be skipped.
       expect(active.snapshot().status).toBe('paused');
@@ -374,15 +351,11 @@ describe('bounded escalation with mixed goal statuses', () => {
     deps.announceGoalDecision = async () => {
       announces += 1;
     };
-    const hooks = createHooks({
-      ...deps,
-      idlePoller: true,
-      idlePollerIntervalMs: 20,
-      idleQuietMs: 30,
-      idleGraceMs: 0,
-    });
+    const tick = capturePoller({...deps, idleQuietMs: 0, idleGraceMs: 0});
+    const {hooks} = tick;
     try {
-      await sleep(200);
+      await tick();
+      await tick();
       expect(machine.snapshot().status).toBe('active');
       expect(announces).toBe(0);
       expect(runtime.backgroundDeferrals!.has('s1')).toBe(true);
@@ -535,13 +508,8 @@ describe('execution/step start does not clear a background deferral', () => {
       jobSince: {'subagent:child-1': past},
     });
     const deps = makeDeps(makeSession(machine), runtime);
-    const hooks = createHooks({
-      ...deps,
-      idlePoller: true,
-      idlePollerIntervalMs: 20,
-      idleQuietMs: 30,
-      idleGraceMs: 0,
-    });
+    const tick = capturePoller({...deps, idleQuietMs: 0, idleGraceMs: 0});
+    const {hooks} = tick;
     try {
       // A control-only event (compaction / execution start) arrives while the
       // deferral is outstanding: it must NOT clear the deferral maps.
@@ -552,7 +520,8 @@ describe('execution/step start does not clear a background deferral', () => {
       });
       expect(runtime.backgroundDeferrals!.has('s1')).toBe(true);
       expect(runtime.backgroundBlockedUntil.has('s1')).toBe(true);
-      await sleep(150);
+      await tick();
+      await tick();
       // The poller extended the deferral rather than driving a continuation.
       expect(machine.snapshot().status).toBe('active');
       expect((runtime.backgroundBlockedUntil.get('s1') ?? 0) > Date.now()).toBe(

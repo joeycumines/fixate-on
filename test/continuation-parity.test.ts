@@ -24,10 +24,11 @@ import {
   createHooks,
   type HookDeps,
   isExplicitStopMessage,
-  markSlashDispatch,
   type SessionApi,
   type SessionContext,
 } from '../src/hooks.ts';
+import {formatCommandHeader} from '../src/commands.ts';
+import {isSlashEchoMessage} from '../src/command-dispatch.ts';
 import {createRuntimeState} from '../src/session-state-manager.ts';
 import type {GoalState} from '../src/state-machine.ts';
 import {createGoalState, GoalStateMachine} from '../src/state-machine.ts';
@@ -606,7 +607,7 @@ describe('v1 echo guard: chat.message replaying command-hook output', () => {
     expect(machine.snapshot().status).toBe('active');
   });
 
-  test("rapid successive dispatches queue their fingerprints — the FIRST command's echo stays suppressed", async () => {
+  test('successive command receipts stay suppressed by message ID', async () => {
     const goal = createGoalState('session-echo-q', 'Build the feature', {
       minDelayMs: 0,
       goalId: 'goal-echo-q',
@@ -624,24 +625,22 @@ describe('v1 echo guard: chat.message replaying command-hook output', () => {
     const session = makeSessionContext(machine);
     const hooks = createHooks(makeDeps(session, makeMockSessionApi()));
 
-    markSlashDispatch('session-echo-q', 'add fix the flake');
-    markSlashDispatch('session-echo-q', 'status');
-
-    await hooks['chat.message']!(
-      {sessionID: 'session-echo-q'},
-      {
-        parts: [{type: 'text', text: 'add fix the flake'}],
-      },
-    );
-    expect(machine.snapshot().status).toBe('active');
-
-    await hooks['chat.message']!(
-      {sessionID: 'session-echo-q'},
-      {
-        parts: [{type: 'text', text: 'status'}],
-      },
-    );
-    expect(machine.snapshot().status).toBe('active');
+    for (const [id, text] of [
+      [
+        'first',
+        formatCommandHeader(false, 'add') +
+          '\nAdded and focused new goal: fix the flake',
+      ],
+      ['second', formatCommandHeader(true, 'status')],
+    ]) {
+      await hooks['chat.message']!(
+        {sessionID: 'session-echo-q', messageID: id},
+        {parts: [{type: 'text', text}]},
+      );
+      expect(machine.snapshot().status).toBe('active');
+    }
+    expect(isSlashEchoMessage('session-echo-q', 'first')).toBe(true);
+    expect(isSlashEchoMessage('session-echo-q', 'second')).toBe(true);
 
     await hooks['chat.message']!(
       {sessionID: 'session-echo-q'},

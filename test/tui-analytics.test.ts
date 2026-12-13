@@ -326,6 +326,12 @@ describe('formatBudgetWarning', () => {
     expect(warning).toContain('limit reached');
   });
 
+  test('a single token remaining does not report a spent budget', () => {
+    const a = computeAnalytics(makeSnapshot({tokenBudget: 50001}));
+    expect(formatAnalyticsSummary(a)).not.toContain('100%');
+    expect(formatBudgetWarning(a)).not.toContain('limit reached');
+  });
+
   test('returns warning over 100%', () => {
     const a = computeAnalytics(makeSnapshot({tokenBudget: 25000})); // 200%
     const warning = formatBudgetWarning(a);

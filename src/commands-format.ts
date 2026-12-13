@@ -4,17 +4,26 @@
  */
 
 import type {GoalLifecycleEvent, GoalState} from './state-machine.ts';
+import {awaitsPromotion, TERMINAL_STATUSES} from './goal-types.ts';
 import type {GoalResult} from './persistence.ts';
 import {
   claimQualityLabel,
   describeVerifier,
   unattestedReason,
 } from './claim-vocabulary.ts';
-import {chargedTokens} from './accounting.ts';
-import {isSignalHistoryEntry} from './tui-views.ts';
+import {
+  chargedTokens,
+  contextLimitReached,
+  contextTokens,
+} from './accounting.ts';
+import {isSignalHistoryEntry, proposalLines} from './tui-views.ts';
 import {formatRelativeTime} from './tui-components.ts';
 import {brakeCeiling, brakeCeilingFormatted} from './brake-format.ts';
-import {isSelfResolvingStop, stopReasonLabel} from './status-label.ts';
+import {
+  isSelfResolvingStop,
+  statusTag,
+  stopReasonLabel,
+} from './status-label.ts';
 
 /**
  * Formats a mode-aware header for command output.
@@ -25,6 +34,14 @@ export function formatCommandHeader(
 ): string {
   const prefix = hasTui ? TUI_MODE_HEADER : SERVER_MODE_HEADER;
   return `${prefix} /${subcommand}`;
+}
+
+/** A quoted header in the middle of ordinary steering is not a receipt. */
+export function isCommandReceipt(text: string): boolean {
+  return (
+    text.startsWith(`${SERVER_MODE_HEADER} /`) ||
+    text.startsWith(`${TUI_MODE_HEADER} /`)
+  );
 }
 
 type LastClaim = GoalState['lastClaim'];
@@ -61,24 +78,44 @@ const STATE_SENTENCES: Record<string, string> = {
   complete: 'Complete',
 };
 
-/** One-line state description plus verification outcome. */
-function stateSentence(goal: GoalState): string {
-  const base = STATE_SENTENCES[goal.status] ?? `State: ${goal.status}`;
+/** A claim survives retries and resume. Only the current state can say the
+ * goal is done or waiting for the user. Keep the full history in verbose output. */
+function currentClaim(goal: GoalState): string {
   const claim = goal.lastClaim;
-  if (!claim) return base;
-  // A refuted or unverifiable claim on an active goal is notable; an attested claim accompanies complete state.
+  if (!claim) return '';
   if (
-    claim.outcome.status === 'verified-complete' &&
-    goal.status !== 'complete'
+    claim.outcome.status === 'blocked-acknowledged' &&
+    goal.status !== 'blocked'
   )
-    return base;
-  return `${base}. ${claimSentence(claim)}`;
+    return '';
+  if (goal.status !== 'complete') {
+    if (claim.outcome.status === 'verified-complete') return '';
+    if (claim.outcome.status === 'unverifiable-claim')
+      return `Completion is unconfirmed because no attestation could be obtained (${unattestedReason(claim)}).`;
+  }
+  return claimSentence(claim);
 }
 
 function brakesLine(goal: GoalState): string {
   const turns = `${goal.turnCount}/${brakeCeiling(goal.maxTurns)} turns`;
-  const tokens = `${goal.totalTokens.toLocaleString()}/${brakeCeilingFormatted(goal.maxTokens, n => n.toLocaleString())} ctx tokens`;
+  const tokens = `${contextTokens(goal).toLocaleString()}/${brakeCeilingFormatted(goal.maxTokens, n => n.toLocaleString())} ctx tokens`;
   return `Brakes: ${turns} | ${tokens}`;
+}
+
+export function contextLimitGuidance(
+  goal: Readonly<GoalState>,
+  commandName: string,
+): string {
+  if (TERMINAL_STATUSES.has(goal.status) || !contextLimitReached(goal))
+    return '';
+  return `Context limit reached. Resume keeps this usage. Start a new session for fresh context, or focus this goal and replace it with \`/${commandName} <objective> --max-tokens <n>\` using a limit above current usage.`;
+}
+
+export function terminalGuidance(
+  goal: Readonly<GoalState>,
+  commandName: string,
+) {
+  return `Run \`/${commandName} clear ${goal.goalId}\` to remove this goal. To create a new goal alongside any others, use \`/${commandName} add <objective>\`.`;
 }
 
 /**
@@ -87,29 +124,47 @@ function brakesLine(goal: GoalState): string {
 export function formatStatusHeadline(
   goal: GoalState,
   commandName = 'goal',
+  queueHint?: string,
 ): string {
-  const lines: string[] = [`${stateSentence(goal)}: ${goal.condition}`];
+  const state =
+    goal.status === 'active' && goal.promptFailures > 0
+      ? 'Active — last attempt failed'
+      : (STATE_SENTENCES[goal.status] ?? `State: ${goal.status}`);
+  const claim = currentClaim(goal);
+  const lines: string[] = [
+    claim
+      ? `${state}. ${claim}\nObjective: ${goal.condition}`
+      : `${state}: ${goal.condition}`,
+  ];
+  const limit = contextLimitGuidance(goal, commandName);
   lines.push(brakesLine(goal));
   if (!goal.lastClaim && goal.status === 'complete') {
     lines.push('Done, but no attestation could be obtained.');
   }
-  if (goal.pendingProposal) {
+  if (goal.pendingProposal && !TERMINAL_STATUSES.has(goal.status)) {
     lines.push(
       `Pending proposal awaiting your receipt: run /${commandName} accept or /${commandName} reject.`,
     );
   }
-  if (goal.status === 'active' || goal.finalizing) {
+  if (TERMINAL_STATUSES.has(goal.status)) {
     lines.push(
-      `Next: keep working toward the objective; the loop continues on idle. Detail: /${commandName} status --verbose`,
+      `${terminalGuidance(goal, commandName)} Details in /${commandName} status --verbose.`,
     );
   } else if (isSelfResolvingStop(goal.status, goal.stopReason)) {
     // Avoid prompting "resume" if the stop is self-resolving; calling resume resets turnCount mid-turn.
     lines.push(
-      `Next: nothing — ${stopReasonLabel(goal.stopReason ?? '')}. Detail: /${commandName} status --verbose`,
+      `${queueHint ?? stopReasonLabel(goal.stopReason, commandName, goal.status)} Detail: /${commandName} status --verbose`,
+    );
+    if (limit) lines.push(limit);
+  } else if (limit) {
+    lines.push(limit);
+  } else if (goal.status === 'active' || goal.status === 'finalizing') {
+    lines.push(
+      `Next: keep working toward the objective; the loop continues on idle. Detail: /${commandName} status --verbose`,
     );
   } else {
     lines.push(
-      `Next: run /${commandName} resume to continue, or /${commandName} clear to discard. Full wall: /${commandName} status --verbose`,
+      `Run /${commandName} resume to continue or /${commandName} clear ${goal.goalId} to discard this goal. Details in /${commandName} status --verbose.`,
     );
   }
   return lines.join('\n');
@@ -118,9 +173,10 @@ export function formatStatusHeadline(
 export function formatStatus(
   goal: GoalState,
   commandName = 'goal',
-  opts?: {verbose?: boolean},
+  opts?: {verbose?: boolean; queueHint?: string},
 ): string {
-  if (opts?.verbose === false) return formatStatusHeadline(goal, commandName);
+  if (opts?.verbose === false)
+    return formatStatusHeadline(goal, commandName, opts.queueHint);
   const now =
     goal.finishedAt ?? (goal.pausedAt > 0 ? goal.pausedAt : Date.now());
   const elapsed = Math.max(
@@ -128,7 +184,9 @@ export function formatStatus(
     Math.round((now - (goal.startedAt || now)) / 1000),
   );
   let statusLabel =
-    goal.status === 'active' ? 'Active goal' : `Goal (status: ${goal.status})`;
+    goal.status === 'active'
+      ? 'Active goal'
+      : `Goal (status: ${statusTag(goal.status, goal.stopReason)})`;
   if (goal.status === 'complete') {
     if (goal.lastClaim?.outcome.status === 'unverifiable-claim') {
       statusLabel = `Goal (status: complete [unattested: ${unattestedReason(goal.lastClaim)}])`;
@@ -152,8 +210,12 @@ export function formatStatus(
 
   lines.push(
     `Auto-continues sent: ${goal.turnCount}/${brakeCeiling(goal.maxTurns)}`,
-    `Context tokens: ${goal.totalTokens.toLocaleString()}/${brakeCeilingFormatted(goal.maxTokens, n => n.toLocaleString())}`,
+    `Context tokens: ${contextTokens(goal).toLocaleString()}/${brakeCeilingFormatted(goal.maxTokens, n => n.toLocaleString())}`,
   );
+  if (goal.compactionBaselineTokens > 0)
+    lines.push(
+      `Since compaction: ${goal.totalTokens.toLocaleString()} context tokens`,
+    );
 
   if (typeof goal.tokenBudget === 'number' && goal.tokenBudget > 0) {
     const used = chargedTokens(goal.usage);
@@ -199,7 +261,8 @@ export function formatStatus(
   if (goal.lastClaim) {
     const c = goal.lastClaim;
     const checkTarget = c.check.target ? ` (${c.check.target})` : '';
-    lines.push(claimSentence(c));
+    const sentence = currentClaim(goal);
+    if (sentence) lines.push(sentence);
     const quality = claimQualityLabel(c.outcome.status);
     lines.push(
       `Last claim: [${quality}] check=${c.check.path}${checkTarget} verdict=${c.check.verdict} detail="${c.outcome.detail}"`,
@@ -212,9 +275,9 @@ export function formatStatus(
     lines.push('Recent checkpoint: none yet');
   }
 
-  if (goal.pendingProposal) {
+  if (goal.pendingProposal && !TERMINAL_STATUSES.has(goal.status)) {
     lines.push(
-      `Pending proposal [${goal.pendingProposal.proposalId}]: ${goal.pendingProposal.reason}`,
+      ...proposalLines(goal.pendingProposal),
       `  Run /${commandName} accept to apply or /${commandName} reject to discard`,
     );
   }
@@ -223,20 +286,33 @@ export function formatStatus(
     `Last status: ${goal.lastStatus || 'No assistant turn recorded yet.'}`,
   );
 
-  if (goal.status !== 'active') {
-    lines.push(`Stopped: ${stopReasonLabel(goal.stopReason || 'unknown')}`);
+  const limit = contextLimitGuidance(goal, commandName);
+  const waiting = isSelfResolvingStop(goal.status, goal.stopReason);
+  const stopped = goal.status !== 'active' && goal.status !== 'finalizing';
+  if (waiting) {
+    lines.push(
+      opts?.queueHint ??
+        stopReasonLabel(goal.stopReason, commandName, goal.status),
+    );
+  } else if (stopped) {
+    if (goal.stopReason)
+      lines.push(
+        `Stopped: ${limit ? goal.stopReason : stopReasonLabel(goal.stopReason, commandName, goal.status)}`,
+      );
     if (goal.blockedReason) lines.push(`Blocked reason: ${goal.blockedReason}`);
+  }
+  if (limit) {
+    lines.push(limit);
+  } else if (stopped && !waiting) {
     if (goal.status === 'blocked') {
       lines.push(
         `Suggested action: address the blocker, then run /${commandName} resume`,
       );
-    } else if (goal.status === 'budgetLimited') {
-      lines.push(
-        `Suggested action: run /${commandName} clear and create a new goal for a fresh budget`,
-      );
+    } else if (TERMINAL_STATUSES.has(goal.status)) {
+      lines.push(terminalGuidance(goal, commandName));
     } else {
       lines.push(
-        `Suggested action: run /${commandName} resume to continue, or /${commandName} clear to discard`,
+        `Suggested action: run /${commandName} resume to continue, or /${commandName} clear ${goal.goalId} to discard this goal.`,
       );
     }
   }
@@ -289,6 +365,23 @@ export function formatHistoryRaw(history: GoalLifecycleEvent[]): string {
   return lines.join('\n');
 }
 
+/** A queued step starts automatically only when its predecessor can hand off.
+ * Use the same eligibility test as startup settlement, including spent budgets. */
+export function queuedResumeHint(
+  goals: GoalState[],
+  commandName: string,
+): string | undefined {
+  const first = goals.findIndex(goal => !TERMINAL_STATUSES.has(goal.status));
+  const next = goals[first];
+  if (
+    next?.status !== 'paused' ||
+    next.stopReason !== 'queued' ||
+    awaitsPromotion(goals[first - 1], next)
+  )
+    return;
+  return `No earlier step can start the queue. Run /${commandName} resume ${next.goalId} to start “${next.condition}”.`;
+}
+
 export function formatGoalList(
   goals: GoalState[],
   archived: GoalResult[],
@@ -302,6 +395,9 @@ export function formatGoalList(
 
   const lines: string[] = [];
   if (isOrdered) lines.push('(ordered sequence)');
+  const queueHint = isOrdered
+    ? queuedResumeHint(goals, commandName)
+    : undefined;
   if (goals.length > 0) {
     lines.push(`Goals (${goals.length}):`);
     goals.forEach((goal, index) => {
@@ -312,13 +408,21 @@ export function formatGoalList(
             ? 'background'
             : 'idle';
       const state =
-        goal.status !== 'active' || goal.stopReason
-          ? ` — ${goal.stopReason ? stopReasonLabel(goal.stopReason) : goal.status}`
-          : '';
-      lines.push(`${index + 1}. [${marker}] ${goal.condition}${state}`);
+        queueHint && goal.stopReason === 'queued'
+          ? ''
+          : goal.status !== 'active' || goal.stopReason
+            ? ` — ${goal.stopReason ? stopReasonLabel(goal.stopReason, commandName, goal.status) : goal.status}`
+            : '';
+      const tag = isSelfResolvingStop(goal.status, goal.stopReason)
+        ? `[${statusTag(goal.status, goal.stopReason)}] `
+        : '';
+      lines.push(
+        `${index + 1}. [${marker}] ${tag}${goal.condition}${state}\n   ID ${goal.goalId}`,
+      );
     });
+    if (queueHint) lines.push(queueHint);
     lines.push(
-      'Markers: focused = driven now | idle = active between turns | background = waiting (paused or queued).',
+      'Markers: focused = selected for commands | idle = active between turns | background = waiting or stopped.',
     );
     lines.push(`Switch with \`/${commandName} focus <number>\`.`);
   } else {

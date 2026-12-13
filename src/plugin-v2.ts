@@ -36,6 +36,10 @@ import {
   bridgeExperimentalIdle,
   runV2EventLoop,
 } from './plugin-v2-event-bridge.ts';
+import {
+  createV2Activity,
+  refreshV2BackgroundDeferral,
+} from './plugin-v2-activity.ts';
 import {registerV2GoalCommandBridge} from './plugin-v2-command-bridge.ts';
 import {
   readV2SettledAssistant,
@@ -104,11 +108,14 @@ export function createV2ClientShim(
     const translated = v1PartsToV2Text(input);
     const asyncSessionID = translated.sessionID ?? '';
     if (translated.agent && asyncSessionID) {
-      await selectAgent(asyncSessionID, translated.agent);
+      try {
+        await selectAgent(asyncSessionID, translated.agent);
+      } finally {
+        // A newer turn also supersedes a failed selection. No host prompt
+        // was attempted, so its turn and claim still belong to the caller.
+        options?.assertActive?.();
+      }
     }
-    // Agent selection may yield to a new human turn. No await may separate this
-    // check from submitting the continuation to the host.
-    options?.assertActive?.();
     return session.synthetic({
       sessionID: asyncSessionID,
       text: translated.text,
@@ -533,11 +540,21 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
     runtime?: import('./session-state-manager.ts').RuntimeState;
   };
 
+  const get = ctx.session?.get?.bind(ctx.session);
+  const activity = createV2Activity(
+    hooks.runtime!,
+    get,
+    ctx.session?.wait?.bind(ctx.session),
+  );
   // A cleared session ID can be reused; stale idle/turn records would suppress
   // the new goal's first idle. Chain onto whatever the v1 hooks registered.
   if (hooks.runtime) {
+    hooks.runtime.prepareSessionIdle = activity.prepareSessionIdle;
+    hooks.runtime.refreshBackgroundDeferral = id =>
+      refreshV2BackgroundDeferral(id, hooks.runtime!, get);
     const previousClear = hooks.runtime.clearSessionIdleTracking;
     hooks.runtime.clearSessionIdleTracking = (sessionID: string) => {
+      activity.clear(sessionID);
       previousClear?.(sessionID);
       idleStateBySession.delete(sessionID);
       lastObservedTurnBySession.delete(sessionID);
@@ -563,6 +580,7 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
   const disposeAll = async (): Promise<void> => {
     if (disposed) return;
     disposed = true;
+    activity.dispose();
     stopEventLoop = true;
     stopEventLoopResolve?.();
     try {
@@ -652,6 +670,12 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
         const reg = await ctx.session.hook('context', async input => {
           if (!input?.sessionID) return;
           const sessionID = input.sessionID;
+          try {
+            await activity.primary(sessionID);
+          } catch (error) {
+            // A local checkpoint failure must not reject the user's model request.
+            console.error('Failed to resume background-paused goals', error);
+          }
           recordMessages(
             sessionID,
             Array.isArray(input.messages) ? input.messages : [],
@@ -731,6 +755,7 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
           if (!input?.sessionID) return;
           await bridgeExperimentalIdle(input.sessionID, input.background, {
             hooks,
+            activity,
             idleStateBySession,
             lastObservedTurnBySession,
             nextIdleSeq: () => ++idleSeq,
@@ -744,6 +769,7 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
 
     // Bridge 2: Subscribe to v2 event streams and map to v1 event handlers.
     eventLoop = runV2EventLoop({
+      activity,
       ctx,
       hooks,
       idleStateBySession,
@@ -764,6 +790,7 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
       sessionID: string,
       retained: unknown,
       assertActive: () => void,
+      assertIdle: () => void,
     ) => {
       const dispatch = retained as {
         method: 'prompt' | 'synthetic';
@@ -773,7 +800,12 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
       // carry the goal's resolved agent, and a retry must run under that same
       // agent rather than the host's current default. A switch failure fails
       // the retry so the bounded kickoff path retains the attachment inputs.
-      await kickoffAdmission.dispatch(sessionID, dispatch, assertActive);
+      await kickoffAdmission.dispatch(
+        sessionID,
+        dispatch,
+        assertActive,
+        assertIdle,
+      );
     };
 
     // Bridge 3: Register goal tools with v2 schema and codemode options.

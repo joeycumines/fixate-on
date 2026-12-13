@@ -5,6 +5,7 @@
  */
 
 import type {GoalMode, GoalState, GoalStateMachine} from './state-machine.ts';
+import {exceedsGoalTermLimit, MAX_GOAL_OBJECTIVE_LENGTH} from './goal-types.ts';
 import type {CreateGoalOptions} from './tools.ts';
 
 export const CLEAR_COMMANDS = new Set([
@@ -156,13 +157,17 @@ export function parseGoalCommand(line: string): ParsedGoalCommand {
   const list = /^(list|ls)(?:\s+(all))?$/i.exec(trimmed);
   if (list)
     return result('list', list[1].toLowerCase(), list[2]?.toLowerCase() ?? '');
-  const clear = /^([A-Za-z]+)(?:[ \t]+(\S+))?$/.exec(trimmed);
-  if (clear && CLEAR_COMMANDS.has(clear[1].toLowerCase()))
-    return result('clear', clear[1].toLowerCase(), clear[2] ?? '');
   const token = /^([A-Za-z][A-Za-z-]*)(?:[ \t]+([\s\S]*))?$/.exec(trimmed);
   const root = token?.[1].toLowerCase();
-  if (!root || !SUBCOMMAND_ROOTS.has(root) || CLEAR_COMMANDS.has(root))
+  if (!root || !SUBCOMMAND_ROOTS.has(root)) return result('set', null, trimmed);
+  if (CLEAR_COMMANDS.has(root)) {
+    // A quoted blank is an explicit invalid reference. Keep it intact so
+    // it can neither clear the session nor become a replacement objective.
+    const target = token?.[2] ?? '';
+    if (!/\s/.test(target) || !stripWrappingQuotes(target).trim())
+      return result('clear', root, target);
     return result('set', null, trimmed);
+  }
   const operand = token?.[2]?.trim() ?? '';
   if (
     STATUS_COMMANDS.has(root) ||
@@ -185,19 +190,38 @@ export function isReadOnlyGoalCommand(line: string): boolean {
   return parseGoalCommand(line).readOnly;
 }
 
-export function stripWrappingQuotes(text: string): string {
-  if (text.length >= 2) {
-    const first = text[0];
-    const last = text[text.length - 1];
-    if (
-      (first === '"' && last === '"') ||
-      (first === "'" && last === "'") ||
-      (first === '`' && last === '`')
-    ) {
-      return text.slice(1, -1);
+function isQuote(char: string): boolean {
+  return char === '"' || char === "'" || char === '`';
+}
+
+function wordCharacter(char?: string): boolean {
+  return /[\p{L}\p{M}\p{N}_]/u.test(char ?? '');
+}
+
+/** Find the matching delimiter once, respecting escaped quotes and prose
+ * apostrophes. The end of the string denotes an unclosed span. */
+function quoteEnd(input: string, start: number): number {
+  const quote = input[start];
+  for (let i = start + 1; i < input.length; i++) {
+    if (input[i] === '\\') {
+      i++;
+      continue;
     }
+    if (input[i] !== quote) continue;
+    if (
+      quote === "'" &&
+      wordCharacter(input[i - 1]) &&
+      wordCharacter(input[i + 1])
+    )
+      continue;
+    return i;
   }
-  return text;
+  return input.length;
+}
+
+export function stripWrappingQuotes(text: string): string {
+  if (!isQuote(text[0]) || quoteEnd(text, 0) !== text.length - 1) return text;
+  return text.slice(1, -1).replaceAll('\\' + text[0], text[0]);
 }
 
 interface ParsedGoalArgs {
@@ -210,7 +234,7 @@ interface ParsedGoalArgs {
 const FLAG_PARSERS: Record<string, (value: string) => number> = {
   '--max-turns': v => parsePositiveInt(v, 'max-turns'),
   '--max-duration-ms': v => parsePositiveInt(v, 'max-duration-ms'),
-  '--max-minutes': v => parsePositiveInt(v, 'max-minutes') * 60 * 1000,
+  '--max-minutes': v => parsePositiveInt(v, 'max-minutes', 60_000),
   '--max-tokens': v => parsePositiveInt(v, 'max-tokens'),
   '--cooldown-ms': v => parseNonNegativeInt(v, 'cooldown-ms'),
   '--no-progress-threshold': v =>
@@ -223,90 +247,130 @@ const FLAG_PARSERS: Record<string, (value: string) => number> = {
   '--max-blocked-turns': v => parseNonNegativeInt(v, 'max-blocked-turns'),
 };
 
-export function parsePositiveInt(value: string, flag: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new Error(`--${flag} must be a positive integer (got "${value}")`);
+export function parsePositiveInt(
+  value: string,
+  flag: string,
+  scale = 1,
+): number {
+  const parsed = Number(value) * scale;
+  if (!/^\+?\d+$/.test(value) || !Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(
+      `--${flag} must be a positive integer up to ${Math.floor(Number.MAX_SAFE_INTEGER / scale)} (got "${value}")`,
+    );
   }
   return parsed;
 }
 
 export function parseNonNegativeInt(value: string, flag: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+  const parsed = Number(value);
+  if (!/^\+?\d+$/.test(value) || !Number.isSafeInteger(parsed) || parsed < 0) {
     throw new Error(
-      `--${flag} must be a non-negative integer (got "${value}")`,
+      `--${flag} must be a non-negative integer up to ${Number.MAX_SAFE_INTEGER} (got "${value}")`,
     );
   }
   return parsed;
 }
 
-export function splitObjectives(input: string): string[] {
+export function splitObjectives(
+  input: string,
+  errors: string[] = [],
+): string[] {
   const parts: string[] = [];
-  let current = '';
-  let quoteChar: string | null = null;
+  let start = 0;
   for (let i = 0; i < input.length; i++) {
     const char = input[i];
-    const isQuote = char === '"' || char === "'" || char === '`';
-    if (isQuote && (quoteChar === null || quoteChar === char)) {
-      quoteChar = quoteChar === null ? char : null;
-      current += char;
-    } else if (quoteChar === null && char === ';') {
-      parts.push(current);
-      current = '';
-    } else if (quoteChar === null && char === '\n') {
-      parts.push(current);
-      current = '';
-    } else if (quoteChar === null && char === '\r' && input[i + 1] === '\n') {
-      parts.push(current);
-      current = '';
-      i++;
-    } else {
-      current += char;
+    if (char === "'" && wordCharacter(input[i - 1])) continue;
+    if (isQuote(char)) {
+      i = quoteEnd(input, i);
+      if (i === input.length) {
+        errors.push('Missing closing quote in sequence objective.');
+        return [];
+      }
+    } else if (char === ';' || char === '\n') {
+      parts.push(input.slice(start, i));
+      start = i + 1;
     }
   }
-  parts.push(current);
-  return parts.map(p => stripWrappingQuotes(p.trim())).filter(Boolean);
+  parts.push(input.slice(start));
+  return parts
+    .map(p => stripWrappingQuotes(p.trim()))
+    .filter(part => part.trim());
 }
 
-export function parseBudgetShorthand(value: string): number {
+export function parseBudgetShorthand(
+  value: string,
+  flag: '--budget' | '--token-budget' = '--budget',
+): number {
   const match = /^(\d+(?:\.\d+)?)\s*([km])?$/i.exec(value.trim());
   if (!match)
     throw new Error(
-      `--budget must be a number with optional k/m suffix (got "${value}")`,
+      `${flag} must be a number with optional k/m suffix (got "${value}")`,
     );
-  const num = parseFloat(match[1]);
+  // Shift the decimal point as text. Binary rounding can turn 1.001k
+  // into a fraction or drop a sub-token remainder on a large limit.
+  const [whole, fraction = ''] = match[1].split('.');
   const suffix = match[2]?.toLowerCase();
-  const result =
-    suffix === 'k' ? num * 1000 : suffix === 'm' ? num * 1_000_000 : num;
-  if (!Number.isSafeInteger(result) || result <= 0) {
+  const scale = suffix === 'k' ? 3 : suffix === 'm' ? 6 : 0;
+  const result = Number(whole + fraction.slice(0, scale).padEnd(scale, '0'));
+  if (
+    /[1-9]/.test(fraction.slice(scale)) ||
+    !Number.isSafeInteger(result) ||
+    result <= 0
+  ) {
     throw new Error(
-      `--budget must resolve to a positive integer (got "${value}")`,
+      `${flag} must resolve to a positive integer (got "${value}")`,
     );
   }
   return result;
 }
 
-function parseGoalArguments(input: string): ParsedGoalArgs {
+/** Split only outside quoted spans. A quoted shell command may itself
+ * contain options, equals signs, or significant whitespace. */
+function argumentTokens(input: string, errors: string[]): string[] {
   const tokens: string[] = [];
-  for (const raw of input.trim().split(/\s+/)) {
-    const eqMatch = /^(--[a-z][-a-z]*=)(.+)$/i.exec(raw);
-    if (eqMatch) {
-      tokens.push(eqMatch[1].slice(0, -1));
-      tokens.push(eqMatch[2]);
-    } else {
-      tokens.push(raw);
+  let i = 0;
+  while (i < input.length) {
+    if (/\s/.test(input[i])) {
+      i++;
+      continue;
     }
+    let start = i;
+    if (input.startsWith('--', i)) {
+      while (i < input.length && !/[\s=]/.test(input[i])) i++;
+      tokens.push(input.slice(start, i));
+      if (input[i] !== '=') continue;
+      start = ++i;
+    }
+    if (isQuote(input[i])) {
+      i = quoteEnd(input, i);
+      if (i === input.length) {
+        const last = tokens.at(-1);
+        errors.push(
+          last?.startsWith('--')
+            ? 'Missing closing quote in flag value ' + last
+            : 'Missing closing quote in objective',
+        );
+        break;
+      }
+      i++;
+    }
+    while (i < input.length && !/\s/.test(input[i])) i++;
+    tokens.push(input.slice(start, i));
   }
+  return tokens;
+}
+
+function parseGoalArguments(input: string): ParsedGoalArgs {
   const conditionParts: string[] = [];
   const options: CreateGoalOptions = {};
   let tokenBudget: number | null = null;
   const errors: string[] = [];
+  const tokens = argumentTokens(input, errors);
 
   let i = 0;
   while (i < tokens.length) {
     const token = tokens[i];
-    const flagMatch = /^--([a-z][-a-z]*)$/i.exec(token);
+    const flagMatch = /^--(.+)$/.exec(token);
 
     if (!flagMatch) {
       conditionParts.push(token);
@@ -319,7 +383,7 @@ function parseGoalArguments(input: string): ParsedGoalArgs {
     if (flag === '--success' || flag === '--success-criteria') {
       const value = readQuotedValue(tokens, ++i);
       if (value.error) {
-        errors.push(value.error);
+        errors.push(`${value.error} ${flag}`);
         break;
       }
       options.successCriteria = value.text;
@@ -327,7 +391,7 @@ function parseGoalArguments(input: string): ParsedGoalArgs {
     } else if (flag === '--constraints' || flag === '--non-goals') {
       const value = readQuotedValue(tokens, ++i);
       if (value.error) {
-        errors.push(value.error);
+        errors.push(`${value.error} ${flag}`);
         break;
       }
       options.constraints = value.text;
@@ -340,13 +404,17 @@ function parseGoalArguments(input: string): ParsedGoalArgs {
     ) {
       const value = readQuotedValue(tokens, ++i);
       if (value.error) {
-        errors.push(value.error);
+        errors.push(`${value.error} ${flag}`);
         break;
       }
       const newPointers = value.text
         .split(',')
         .map(s => s.trim())
         .filter(Boolean);
+      if (newPointers.length === 0) {
+        errors.push(`Missing value for flag ${flag}`);
+        break;
+      }
       options.artifactPointers = [
         ...(options.artifactPointers ?? []),
         ...newPointers,
@@ -355,7 +423,7 @@ function parseGoalArguments(input: string): ParsedGoalArgs {
     } else if (flag === '--mode') {
       const value = readQuotedValue(tokens, ++i);
       if (value.error) {
-        errors.push(value.error);
+        errors.push(`${value.error} ${flag}`);
         break;
       }
       const mode = value.text.toLowerCase();
@@ -370,7 +438,7 @@ function parseGoalArguments(input: string): ParsedGoalArgs {
     } else if (flag === '--budget') {
       const value = readQuotedValue(tokens, ++i);
       if (value.error) {
-        errors.push(value.error);
+        errors.push(`${value.error} ${flag}`);
         break;
       }
       try {
@@ -382,11 +450,11 @@ function parseGoalArguments(input: string): ParsedGoalArgs {
     } else if (flag === '--token-budget') {
       const value = readQuotedValue(tokens, ++i);
       if (value.error) {
-        errors.push(value.error);
+        errors.push(`${value.error} ${flag}`);
         break;
       }
       try {
-        tokenBudget = parseBudgetShorthand(value.text);
+        tokenBudget = parseBudgetShorthand(value.text, flag);
       } catch (e) {
         errors.push(e instanceof Error ? e.message : String(e));
       }
@@ -396,7 +464,7 @@ function parseGoalArguments(input: string): ParsedGoalArgs {
       if (parser) {
         const value = readQuotedValue(tokens, ++i);
         if (value.error) {
-          errors.push(value.error);
+          errors.push(`${value.error} ${flag}`);
           break;
         }
         try {
@@ -430,7 +498,16 @@ function parseGoalArguments(input: string): ParsedGoalArgs {
   }
 
   const condition = stripWrappingQuotes(conditionParts.join(' ').trim());
-  return {condition, options, tokenBudget, errors};
+  if (exceedsGoalTermLimit(options))
+    errors.push(
+      `Success criteria, constraints and each artifact pointer must be ${MAX_GOAL_OBJECTIVE_LENGTH} characters or fewer.`,
+    );
+  return {
+    condition: condition.trim() ? condition : '',
+    options,
+    tokenBudget,
+    errors,
+  };
 }
 
 /**
@@ -449,7 +526,7 @@ const RAW_OPERAND_ROOTS = new Set(['edit', 'focus', 'checkpoint']);
  * This distinction is critical for duplicate-dispatch detection: while the canonical
  * key intentionally folds `add` and `set` together (both create goals), a missed
  * duplicate on `add` merely adds an extra goal, whereas a missed duplicate on a bare
- * objective triggers `replaceGoals`, wiping unfinished goals and rewriting the objective.
+ * objective triggers `replaceGoals`, replacing the focused unfinished goal.
  */
 export function isBareGoalObjective(line: string): boolean {
   return parseGoalCommand(line).action === 'set';
@@ -537,38 +614,24 @@ export function readQuotedValue(
   tokens: string[],
   startIndex: number,
 ): {text: string; nextIndex: number; error?: string} {
-  if (startIndex >= tokens.length) {
+  while (tokens[startIndex] === '=') startIndex++;
+  if (startIndex >= tokens.length || tokens[startIndex] === '') {
     return {text: '', nextIndex: startIndex, error: 'Missing value for flag'};
   }
   const first = tokens[startIndex];
-  if (first === '=') {
-    return readQuotedValue(tokens, startIndex + 1);
+  if (isQuote(first[0])) {
+    // argumentTokens already kept the whole quoted span. Never scan ahead
+    // through a later flag to find a second closing delimiter.
+    if (quoteEnd(first, 0) !== first.length - 1)
+      return {
+        text: '',
+        nextIndex: startIndex,
+        error: 'Invalid quoted value for flag',
+      };
+    const inner = stripWrappingQuotes(first);
+    return {text: inner.trim() ? inner : '', nextIndex: startIndex + 1};
   }
-  const quoteChar = first[0];
-  const isQuote = quoteChar === '"' || quoteChar === "'" || quoteChar === '`';
-  if (isQuote && (first.length === 1 || !first.endsWith(quoteChar))) {
-    const parts: string[] = [first];
-    let idx = startIndex + 1;
-    while (idx < tokens.length && !tokens[idx].endsWith(quoteChar)) {
-      parts.push(tokens[idx]);
-      idx++;
-    }
-    if (idx < tokens.length) {
-      parts.push(tokens[idx]);
-      idx++;
-      const combined = parts.join(' ').slice(1, -1);
-      return {text: combined, nextIndex: idx};
-    }
-    return {
-      text: '',
-      nextIndex: idx,
-      error: 'Missing closing quote in flag value',
-    };
-  }
-  if (isQuote && first.endsWith(quoteChar) && first.length > 1) {
-    return {text: first.slice(1, -1), nextIndex: startIndex + 1};
-  }
-  if (/^--([a-z][-a-z]*)$/i.test(first)) {
+  if (/^--./.test(first)) {
     return {text: '', nextIndex: startIndex, error: 'Missing value for flag'};
   }
   return {text: first, nextIndex: startIndex + 1};
@@ -591,7 +654,7 @@ export function resolveGoalRef(
     const index = Number.parseInt(trimmed, 10);
     const goal =
       index >= 1 && index <= goals.length ? goals[index - 1] : undefined;
-    return goal ? {ok: true, goal} : {ok: false, reason: 'none', matches: 0};
+    if (goal) return {ok: true, goal};
   }
   const exact = goals.find(g => g.goalId === trimmed);
   if (exact) return {ok: true, goal: exact};
@@ -612,13 +675,15 @@ export function splitLeadingGoalId(
   goals: GoalState[],
   operand: string,
 ): {goalId: string | null; rest: string} {
-  const space = operand.search(/[ \t]/);
-  if (space <= 0) return {goalId: null, rest: operand};
-  const candidate = operand.slice(0, space);
-  if (goals.some(g => g.goalId === candidate))
-    return {goalId: candidate, rest: operand.slice(space + 1)};
-  if (GOAL_ID_SHAPE.test(candidate))
-    return {goalId: candidate, rest: operand.slice(space + 1)};
+  // A missing operand still belongs to its explicit target. Falling back
+  // to the focused goal here would turn an ID into a new objective or note.
+  const space = operand.search(/\s/);
+  const candidate = space < 0 ? operand : operand.slice(0, space);
+  if (GOAL_ID_SHAPE.test(candidate) || goals.some(g => g.goalId === candidate))
+    return {
+      goalId: candidate,
+      rest: operand.slice(candidate.length).trimStart(),
+    };
   return {goalId: null, rest: operand};
 }
 

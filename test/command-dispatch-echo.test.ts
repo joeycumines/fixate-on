@@ -1,9 +1,9 @@
 import {expect, spyOn, test} from 'bun:test';
 import {
   isSlashEchoMessage,
-  markSlashDispatch,
   recordSlashEchoMessage,
 } from '../src/command-dispatch.ts';
+import {formatCommandHeader} from '../src/commands.ts';
 import {createIdleStateFixture, idleAssistant} from './idle-state-fixture.ts';
 
 for (const delivery of [undefined, 'queue'] as const) {
@@ -19,9 +19,13 @@ for (const delivery of [undefined, 'queue'] as const) {
         time: {created: 1001},
         parts: [{type: 'text', text: 'status'}],
       };
-      markSlashDispatch(sessionID, 'status');
-      const input = {sessionID, messageID: echo.id};
-      await fixture.hooks['chat.message']!(input, {parts: echo.parts});
+      await fixture.hooks['chat.message']!(
+        {sessionID},
+        {
+          message: {id: echo.id},
+          parts: [{type: 'text', text: formatCommandHeader(false, 'status')}],
+        },
+      );
       expect(isSlashEchoMessage(sessionID, echo.id)).toBe(true);
       const assistant = idleAssistant(
         'prior-assistant',

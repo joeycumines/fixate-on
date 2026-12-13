@@ -7,6 +7,7 @@
  */
 
 import type {ClaimRecord, GoalState, RunBaseline} from './state-machine.ts';
+import {contextTokens} from './accounting.ts';
 import {claimQualityLabel, describeVerifier} from './claim-vocabulary.ts';
 
 export interface RiskSite {
@@ -532,13 +533,14 @@ export async function buildHandbackDeliverable(
   customRules: ReadonlyArray<RiskClassRule> = [],
 ): Promise<HandbackDeliverable> {
   const diff = await generateReviewableDiff(cwd, customRules, goal.baseline);
+  const totalTokens = contextTokens(goal);
   const reviewPayload = buildExternalReviewPayload({
     goalId: goal.goalId,
     objective: goal.condition,
     status: goal.status,
     diff,
     lastClaim: goal.lastClaim,
-    totalTokens: goal.totalTokens,
+    totalTokens,
     turnCount: goal.turnCount,
   });
 
@@ -549,7 +551,7 @@ export async function buildHandbackDeliverable(
     status: goal.status,
     createdAt: goal.createdAt,
     finishedAt: goal.finishedAt,
-    totalTokens: goal.totalTokens,
+    totalTokens,
     turnCount: goal.turnCount,
     claims: goal.claims ? [...goal.claims] : [],
     diff,

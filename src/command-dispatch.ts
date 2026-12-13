@@ -23,44 +23,14 @@ export function isCommandTemplateEcho(text: string): boolean {
   return text.trimStart().startsWith(GOAL_COMMAND_TEMPLATE_PREFIX);
 }
 
-// Stock v1 replays a slash submission back through chat.message in two shapes:
-// our formatted hook output and the bare-arguments line. This map fingerprints
-// each dispatch so the pause path can tell that echo from genuine steering:
-// only an exact in-window text match counts.
-const recentSlashEcho = new Map<string, Array<{at: number; args: string}>>();
-const SLASH_ECHO_WINDOW_MS = 5000;
+// The idle hook can scan persisted history long after a command was
+// dispatched. Remember the rendered message by ID, never by bare arguments
+// that a human could independently submit (including a fresh "pause").
 const MAX_SLASH_ECHO_SESSIONS = 256;
-const MAX_SLASH_ECHO_PER_SESSION = 16;
-
-/** Record the arguments of a slash-command dispatch for this session. */
-export function markSlashDispatch(sessionID: string, args: string): void {
-  if (!sessionID) return;
-  if (
-    !recentSlashEcho.has(sessionID) &&
-    recentSlashEcho.size >= MAX_SLASH_ECHO_SESSIONS
-  ) {
-    const oldest = recentSlashEcho.keys().next().value;
-    if (oldest !== undefined) recentSlashEcho.delete(oldest);
-  }
-  const now = Date.now();
-  const queue = (recentSlashEcho.get(sessionID) ?? []).filter(
-    e => now - e.at < SLASH_ECHO_WINDOW_MS,
-  );
-  queue.push({at: now, args});
-  while (queue.length > MAX_SLASH_ECHO_PER_SESSION) queue.shift();
-  recentSlashEcho.set(sessionID, queue);
-}
-
-// The idle hook is the fallback when chat.message is dropped. It must suppress
-// a replayed slash echo WITHOUT swallowing a later genuine message that happens
-// to use the same text. Record the replay's message id when chat.message matches
-// the fingerprint, then skip only that id in the idle history scans.
-// Once identified, the message remains a replay even after a slow host turn.
-// Bound retained history by identity count, not the text fingerprint's TTL.
 const echoedMessageIDs = new Map<string, Set<string>>();
 const MAX_ECHOED_MESSAGE_IDS = 256;
 
-/** Remember that a host chat replay matched a slash dispatch fingerprint. */
+/** Remember a recognized host replay for later history scans. */
 export function recordSlashEchoMessage(
   sessionID: string,
   messageID: string | undefined,
@@ -85,20 +55,6 @@ export function isSlashEchoMessage(
 ): boolean {
   if (!sessionID || !messageID) return false;
   return echoedMessageIDs.get(sessionID)?.has(messageID) ?? false;
-}
-
-/** Consume a matching in-window echo fingerprint for this session, if any. */
-export function matchSlashEcho(sessionID: string, text: string): boolean {
-  const queue = recentSlashEcho.get(sessionID);
-  if (!queue || queue.length === 0) return false;
-  const now = Date.now();
-  const matchIndex = queue.findIndex(
-    e => now - e.at < SLASH_ECHO_WINDOW_MS && text === e.args,
-  );
-  if (matchIndex < 0) return false;
-  queue.splice(matchIndex, 1);
-  if (queue.length === 0) recentSlashEcho.delete(sessionID);
-  return true;
 }
 
 // Stock v1 1.18.32 runs BOTH command channels for a single `/goal` submission:

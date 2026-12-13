@@ -1,5 +1,5 @@
 /**
- * Exercise the real v2.2.7 host with the child verifier and v2 client adapter.
+ * Exercise an installed v2 host with the child verifier and v2 client adapter.
  * OPENCODE_BINARY=/path/to/opencode bun hack/verify-child-permissions.ts
  * Only the model provider is simulated; session persistence and permissions
  * run through an isolated official host. Logs and JSON evidence stay in /tmp.
@@ -377,12 +377,56 @@ async function until(check: () => boolean | Promise<boolean>, label: string) {
   throw new Error(`Timed out: ${label}\n${stderr}`);
 }
 
+type AgentInfo = {id: string; permissions?: unknown[]};
+
+async function waitForPolicy(phase: 'startup' | 'reload'): Promise<AgentInfo> {
+  const required = ['*' + fixtureName];
+  if (phase === 'reload') required.push('*reload-readiness-marker');
+  let observed: unknown;
+  let verifier: AgentInfo | undefined;
+  try {
+    // Agent registration can precede the global policy transform, including
+    // when the new plugin generation already accepts requests.
+    await until(
+      async () => {
+        observed = unwrap<unknown>(await json('/api/agent'));
+        if (!Array.isArray(observed)) return false;
+        verifier = observed.find(agent => agent?.id === 'goal-verify');
+        const rules = verifier?.permissions;
+        return (
+          Array.isArray(rules) &&
+          required.every(resource =>
+            rules.some(rule => {
+              if (!rule || typeof rule !== 'object') return false;
+              const r = rule as Record<string, unknown>;
+              return (
+                r.action === 'read' &&
+                r.resource === resource &&
+                r.effect === 'deny'
+              );
+            }),
+          )
+        );
+      },
+      `verifier read denials during ${phase}: ${required.join(', ')}`,
+    );
+  } finally {
+    const snapshot = JSON.stringify(observed ?? null, null, 2);
+    writeFileSync(join(root, 'observed-agents.json'), snapshot);
+    writeFileSync(join(root, `observed-agents-${phase}.json`), snapshot);
+  }
+  assert.ok(verifier);
+  return verifier;
+}
+
 const results: Array<Record<string, unknown>> = [];
 try {
   await until(() => Boolean(baseURL), 'host startup');
   await until(async () => {
-    const agents = unwrap<Array<{id: string}>>(await json('/api/agent'));
-    return agents.some(agent => agent.id === 'goal-verify');
+    const agents = unwrap<unknown>(await json('/api/agent'));
+    return (
+      Array.isArray(agents) && agents.some(agent => agent?.id === 'goal-verify')
+    );
   }, 'verifier agent registration');
   const readinessSession = unwrap<SessionInfo>(
     await json('/api/session', {title: 'Verifier policy readiness probe'}),
@@ -431,49 +475,7 @@ try {
       join(root, `observed-agents-${phase}-before-activation.json`),
       JSON.stringify(beforeActivation, null, 2),
     );
-    // Agent inventory exposes registrations before the config plugin applies
-    // global policy. On v2.2.7 the provider endpoint awaits Plugin.awaitActivation
-    // for this same explicit location; catalog presence alone is not readiness.
-    await json('/api/provider');
-    const observedAgents = unwrap<Array<{id: string; permissions?: unknown[]}>>(
-      await json('/api/agent'),
-    );
-    writeFileSync(
-      join(root, 'observed-agents.json'),
-      JSON.stringify(observedAgents, null, 2),
-    );
-    writeFileSync(
-      join(root, `observed-agents-${phase}.json`),
-      JSON.stringify(observedAgents, null, 2),
-    );
-    const verifierAgent = observedAgents.find(
-      agent => agent.id === 'goal-verify',
-    );
-    assert.ok(
-      verifierAgent?.permissions?.some((rule: unknown) => {
-        const r = rule as {
-          action?: unknown;
-          resource?: unknown;
-          effect?: unknown;
-        };
-        return (
-          r.action === 'read' &&
-          r.resource === '*' + fixtureName &&
-          r.effect === 'deny'
-        );
-      }),
-      'Configured deny is present on the actual verifier agent',
-    );
-    if (phase === 'reload') {
-      assert.ok(
-        verifierAgent?.permissions?.some(
-          (rule: unknown) =>
-            (rule as {resource?: unknown}).resource ===
-            '*reload-readiness-marker',
-        ),
-        'The reloaded config policy is visible after activation',
-      );
-    }
+    const verifierAgent = await waitForPolicy(phase);
     const cases = [
       {
         label: 'explicit-parent-allow',
@@ -527,7 +529,7 @@ try {
         const expectedPermissions = buildVerifierChildPermissions(
           parentObserved[1],
           parent.id,
-          verifierAgent?.permissions,
+          verifierAgent.permissions,
         ).permissions;
         const deniedUntilAdmission = [
           {action: '*', resource: '*', effect: 'deny'},
@@ -574,6 +576,19 @@ try {
         const toolReply = (requests[1].messages ?? []).filter(
           (message: unknown) => (message as {role?: unknown})?.role === 'tool',
         );
+        assert.equal(toolReply.length, 1);
+        const resultPart = toolReply[0] as {
+          tool_call_id: string;
+          content: string;
+        };
+        assert.equal(resultPart.tool_call_id, 'call_fixture_read');
+        if (!scenario.expectedFixtureRead) {
+          assert.equal(
+            JSON.parse(resultPart.content).error?.type,
+            'permission.rejected',
+            'A malformed tool call or missing file is not a permission decision',
+          );
+        }
         const fixtureWasRead =
           JSON.stringify(toolReply).includes(fixtureMarker);
         assert.equal(

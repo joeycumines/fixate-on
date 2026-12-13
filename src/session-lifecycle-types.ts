@@ -3,9 +3,12 @@ import type {
   GoalState,
   GoalStateMachine,
 } from './state-machine.ts';
-import type {PersistedState} from './persistence.ts';
+import type {PersistedState, WalTransition} from './persistence.ts';
 import type {DefaultGoalOptions, RuntimeState} from './session-runtime.ts';
 import type {GoalBroadcaster} from './tui-state.ts';
+
+export type LedgerTransition = CommitTransition &
+  Pick<WalTransition, 'beforeGoalId' | 'creation'>;
 
 /**
  * Host interface implemented by SessionStateManager and consumed by goal lifecycle operations.
@@ -23,11 +26,10 @@ export interface SessionLifecycleHost {
   resultRetentionMs: number;
   defaultOpts: Required<DefaultGoalOptions>;
   logError: (message: string, error?: unknown) => Promise<void>;
-  pendingWalWrite: Promise<void> | null;
+  enqueueWalWrite(write: () => Promise<void>): Promise<void>;
   pendingCreateIds: Set<string>;
   invalidatedBySession: Map<string, Set<string>>;
   pendingInvalidationCheckpoints: Set<string>;
-  clearingSessions: Set<string>;
   broadcaster: GoalBroadcaster | null;
 
   withSessionLifecycle<T>(
@@ -40,6 +42,7 @@ export interface SessionLifecycleHost {
   createOnCommit(): (
     snapshot: Readonly<GoalState>,
     transition: CommitTransition,
+    publish?: () => void,
   ) => Promise<void>;
 
   createOnUsageUpdate():
@@ -48,7 +51,7 @@ export interface SessionLifecycleHost {
   writeWalEntry(
     snapshot: GoalState,
     phase: 'committed' | 'aborted',
-    transition: CommitTransition,
+    transition: LedgerTransition,
     removed?: boolean,
   ): Promise<void>;
 

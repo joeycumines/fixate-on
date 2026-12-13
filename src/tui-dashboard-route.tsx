@@ -163,6 +163,7 @@ export interface DashboardRouteProps {
    * active goal without attribution while that session's tools report no goal.
    */
   activeSessionID: () => string | null;
+  commandName: () => string | null;
   focusedGoalId: () => string | null;
   onSelectGoal: (goalId: string) => void;
   onPause: () => void;
@@ -177,6 +178,7 @@ export interface DashboardRouteProps {
    */
   theme: HostTheme | (() => HostTheme);
   footer: string;
+  feedback?: string;
   hydrationText?: string;
   /**
    * Optional hook for keyboard scrolling: the caller (the v2 companion) wires
@@ -271,8 +273,7 @@ export function DashboardRoute(props: DashboardRouteProps) {
         {snaps().length === 0 ? (
           <box paddingLeft={1} paddingRight={1} paddingTop={1}>
             <text fg={palette().muted}>
-              {props.hydrationText ??
-                'No active goals. Use /goal <condition> to set one.'}
+              {props.hydrationText ?? 'No active goals.'}
             </text>
           </box>
         ) : (
@@ -297,13 +298,15 @@ export function DashboardRoute(props: DashboardRouteProps) {
                   </text>
                 </box>
                 <box paddingLeft={1} paddingRight={1} flexDirection="column">
-                  {goalCardLines(snap, props.activeSessionID()).map(
-                    (line, i) => (
-                      <text fg={cardLineColor(line, i, snap.status, palette())}>
-                        {line.text}
-                      </text>
-                    ),
-                  )}
+                  {goalCardLines(
+                    snap,
+                    props.activeSessionID(),
+                    props.commandName(),
+                  ).map((line, i) => (
+                    <text fg={cardLineColor(line, i, snap.status, palette())}>
+                      {line.text}
+                    </text>
+                  ))}
                 </box>
               </box>
             );
@@ -326,6 +329,11 @@ export function DashboardRoute(props: DashboardRouteProps) {
           </box>
         ))}
       </scrollbox>
+      {props.feedback ? (
+        <text flexShrink={0} fg={palette().accent}>
+          {props.feedback.slice(0, 200)}
+        </text>
+      ) : null}
       <box
         flexShrink={0}
         paddingLeft={1}

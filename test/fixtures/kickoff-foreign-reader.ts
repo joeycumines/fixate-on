@@ -20,7 +20,7 @@ process.on('message', message => {
         ids: (await f.context('s')).map(row => (row as {id: string}).id),
         forkIds: (await f.context('fork')).map(row => (row as {id: string}).id),
         cachedUnconfirmed: [
-          ...(f.hooks.runtime.unconfirmedKickoffInputs.get('s') ?? []),
+          ...(f.hooks.runtime.unconfirmedKickoffInputs.get('s')?.keys() ?? []),
         ],
       });
     } catch (error) {
@@ -34,6 +34,5 @@ process.on('message', message => {
 });
 process.send?.({
   kind: 'ready',
-  known: f.hooks.runtime.kickoffInputHistoryKnownSessions.has('s'),
   owner: f.hooks.runtime.canDriveSession?.('s'),
 });

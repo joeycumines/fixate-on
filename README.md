@@ -154,13 +154,13 @@ Plain language is the primary interface (`/goal <objective>` works without flags
 |:---|:---|
 | `/goal <objective> [flags]` | Sets or replaces the focused goal in the current session. |
 | `/goal add <objective> [flags]` | Creates and focuses a new goal while leaving existing unfinished goals active. |
-| `/goal sequence <obj1>; <obj2>` | Queues multiple objectives (separated by `;` or newlines) as an ordered pipeline. Focuses the first and keeps successors paused (`queued`) until auto-promoted when the active goal settles as `complete`. |
+| `/goal sequence <obj1>; <obj2>` | Replaces the session’s live goals with an ordered pipeline. Separate objectives with `;` or newlines. The first runs immediately. Successors wait for their predecessors to reach `complete` or `budgetLimited`. |
 | `/goal status [--full \| --verbose]` | Shows a plain-language state summary, remaining brakes, and next step. `--full` or `--verbose` adds the usage breakdown, recovery counters, and recorded claims. Alias: `info`. |
-| `/goal list [all]` | Lists numbered live goals and settled goals in the per-session archive, with state markers (`focused` = driven now, `idle` = active between turns, `background` = waiting). Alias: `ls`. |
+| `/goal list [all]` | Lists numbered live goals with IDs and the per-session archive, with state markers (`focused` = selected for commands, `idle` = active between turns, `background` = waiting or stopped). Alias: `ls`. |
 | `/goal focus <number \| goalId>` | Switches which goal bare commands and the TUI target. Persisted on disk without altering goal status; unfocused active goals keep running. |
 | `/goal pause [<goalId>]` | Pauses the focused or named goal while retaining its state and history. |
-| `/goal resume [<goalId>]` | Resumes a paused, blocked, or brake-stopped goal, resets the turn count, and starts a fresh window for configured per-run limits while preserving the objective and history. |
-| `/goal edit <new objective>` | Revises the focused goal's objective in place, preserving limits and history and clearing paused or blocked state. If a hard brake already triggered, run `/goal resume` to reset limits. |
+| `/goal resume [<goalId>]` | Resumes a paused or blocked goal and resets its turn and stall windows. The objective, token usage and history are preserved. |
+| `/goal edit <new objective>` | Revises the focused goal's objective in place, preserving turn count, token usage, limits and history and clearing paused or blocked state. |
 | `/goal checkpoint <note>` | Records a progress note on the focused goal. |
 | `/goal history [--verbose \| --full]` | Displays the lifecycle event trail and latest progress note. `--verbose` and `--full` include bookkeeping entries. Alias: `log`. |
 | `/goal accept [proposalId]` | Applies the focused goal's pending proposal from `propose_goal_change` (objective, success criteria, constraints, and artifact pointers) and clears it. If `proposalId` is supplied, it must match. Alias: `accept-proposal`. |
@@ -169,11 +169,11 @@ Plain language is the primary interface (`/goal <objective>` works without flags
 | `/goal review` | Returns only the external review payload from the focused goal's handback deliverable. Alias: `review-payload`. |
 | `/goal clear [<goalId>]` | Removes live goal state and saved status. Clears immediately when one live goal exists; when multiple live goals exist, requires `<goalId>` (or a unique prefix). Aliases: `stop`, `off`, `reset`, `none`, `cancel`. |
 
-Commands that accept `<goalId>` (`pause`, `resume`, `focus`, `clear`) match a full ID or a unique prefix. Ambiguous prefixes return an error.
+Commands that accept `<goalId>` (`pause`, `resume`, `focus`, `clear`) match a full ID or a unique prefix. For `focus`, `pause`, and `resume`, an in-range list number takes precedence over a numeric prefix. Use the full ID to avoid a collision. Ambiguous prefixes return an error.
 
 ### Per-goal flags
 
-Flags accept `--flag value` or `--flag=value`. Quote multi-word values. Unknown flags, missing values, non-positive integers, or invalid `--mode` values fail with an explicit error instead of being folded into the objective.
+Flags accept `--flag value` or `--flag=value`. Quote multi-word values and objectives containing literal flags, as in `/goal "Document --max-turns 5"`. The 4,000-character limit applies separately to the objective, success criteria, constraints and each artifact pointer. Unknown flags, missing values, invalid modes and malformed limits fail before replacement. Counts and durations require whole numbers. Budget suffixes may include decimals if the result is a whole number of tokens.
 
 | Flag | Description |
 |:---|:---|
@@ -186,7 +186,7 @@ Flags accept `--flag value` or `--flag=value`. Quote multi-word values. Unknown 
 | `--max-duration-ms <n>` | Stall brake in milliseconds (time without progress). |
 | `--max-tokens <n>` | Cumulative context-token ceiling (cannot be raised by agent tools). |
 | `--budget <n>` | Shorthand for `--max-tokens`; accepts `k` and `m` suffixes (for example, `100k`, `1.5m`). |
-| `--token-budget <n>` | Advisory API-cost token budget (`k` and `m` suffixes supported; `null` = unbounded). Triggers a one-time advisory warning when crossed. |
+| `--token-budget <n>` | Charged-token limit, also accepting `k` and `m`. When usage reaches the limit, the next eligible idle settles the goal as `budgetLimited`. Omit for no charged-token limit. |
 | `--cooldown-ms <n>` | Minimum delay between continuations in milliseconds (`0` = no delay). |
 | `--no-progress-threshold <n>` | Output-token floor for a stalled turn (`0` = disable no-progress heuristic). |
 | `--no-progress-turns <n>` | Consecutive stalled low-output turns before pausing (`0` = pause on first). |
@@ -202,7 +202,7 @@ Flags accept `--flag value` or `--flag=value`. Quote multi-word values. Unknown 
 
 Goals are **session-scoped**: each goal belongs to one session and is stored in that session's state file. Sharing a single goal across two sessions is rejected.
 
-A session can hold multiple goals at once, and every unfinished goal in the session is driven on session idle, including unfocused goals. `/goal <objective>` replaces the focused goal, `/goal add <objective>` adds and focuses a new goal while keeping prior goals active, and `/goal focus <number | goalId>` changes which goal bare commands and the TUI target. In an ordered pipeline created with `/goal sequence`, only the first goal runs; queued successors stay paused until the active goal settles as `complete`, at which point the next queued goal is promoted and focused automatically.
+Each active goal can continue when the session goes idle, including unfocused goals. `/goal <objective>` replaces the focused goal, `/goal add <objective>` adds and focuses a new goal while keeping prior goals active, and `/goal focus <number | goalId>` changes which goal bare commands and the TUI target. In an ordered pipeline, completing a step or exhausting its charged-token budget promotes and focuses the next queued step. Selecting another card preserves that order. Replacing a queued step keeps its position and waits for earlier steps. Clearing a step does not advance the queue. If no earlier step can start it, use `/goal list` and `/goal resume <goalId>` on the first queued step. Attachments require an immediate kickoff.
 
 When a session is forked, live goals are copied into the fork with new `goalId` values while the parent session keeps its own goals. Copies preserve the objective, success criteria, constraints, artifact pointers, mode, and brake settings; turn counts, token usage, recovery and fault counters, blocked streaks, claims, and pending intents start empty. Settled goals (`complete`, `budgetLimited`) are not copied. On OpenCode 2.x, a durable `session.forked` event carries `parentID` and the fork boundary, triggering the copy automatically. On OpenCode 1.x, forks are created as unrelated top-level sessions without a `parentID`; because the plugin does not guess ancestry from session titles, 1.x forks start without copied goals.
 
@@ -210,9 +210,11 @@ If the host cannot read a session (for example, after deletion), failed reads ne
 
 ### Continuation loop and user intervention
 
-Active goals are injected into the primary system prompt as user-provided task data, separate from system, developer, tool, and repository policies. When a goal is paused, the plugin omits the objective from the system prompt and requires an explicit `/goal resume`.
+Active goals are injected into the primary system prompt as user-provided task data, separate from system, developer, tool, and repository policies. Paused goals contribute a hold instruction with the objective withheld. An explicit pause requires `/goal resume`. Restart recovery, queued steps and background waits can resolve automatically.
 
 When the session goes idle, the plugin waits `minDelayMs` and checks that the session is still idle and that no human message, newer assistant turn, Plan-agent switch, rejected permission, abort, or provider error intervened. Continuations preserve the initiating turn's agent, provider/model, and variant. If OpenCode reports itself busy, the plugin defers the continuation without consuming turn budget and retries on the next idle, bounded by `maxPromptFailures`.
+
+On OpenCode 2.x a native idle that reports a running subagent, image, video or code job holds continuation. A job still outstanding after 15 minutes pauses automatic continuation once the parent is idle. A new job in the same child session gets a fresh wait. Other jobs keep their own deadlines. When the host starts another primary turn or reports an idle with no blocking jobs, the plugin lifts this automatic pause without resetting limits. Use `/goal pause` to keep the goal paused.
 
 Sending an ordinary message while a goal is active yields the turn to you. The goal stays **active**, with its objective in the system prompt. The plugin cancels pending continuations and invalidates outstanding completion decisions; OpenCode handles steering the running turn. The loop continues automatically on the next idle after the host has answered your latest message. Direct replies restart the consecutive no-progress and no-tool-call streaks without resetting accumulated turns or token usage.
 
@@ -220,11 +222,17 @@ Sending an ordinary message while a goal is active yields the turn to you. The g
 
 Messages queued by the host also leave the goal active. The plugin records a notice and history entry, and continues the loop once the turn settles.
 
+Automatic continuation waits while an undo is staged, so `/redo` can still restore the messages. `/goal resume`, or any other goal command that starts work, makes the undo permanent and starts a turn, as sending a message does. On OpenCode 1.x every goal command does this, because the host runs it as a prompt.
+
 > A goal persisted as `paused` with the legacy `user intervention` stop reason — from an older plugin version whose message handling paused goals — is not resumed automatically. Run `/goal resume` to continue it.
 
 When OpenCode compacts a session, the plugin injects a summary reconstructed from persisted goal state (objective, status, budget usage, recent progress notes, and lifecycle trail) so the goal survives compaction. Because session context is shared, token usage accrues to every unfinished goal in the session.
 
-When a brake is reached, the plugin sends one final wrap-up prompt asking the assistant to summarize what is done, what remains, and the next concrete step. The prompt instructs the assistant to call `update_goal {status: "complete"}` only if the objective is satisfied, and to avoid marking the goal `blocked` solely because a brake fired. Run `/goal resume` to continue with a fresh window for configured per-run limits.
+The context limit (`--max-tokens` or `--budget`) requests a wrap-up as usage approaches the ceiling, by default at 80%. Reaching a turn, stall or context limit pauses the goal and requests a final summary when the host is free. `/goal resume` resets the turn and stall windows. Context usage survives compaction, edit and resume, so an exhausted goal can pause again immediately.
+
+OpenCode 1.x reports context usage per message. The plugin keeps the largest reading in each compaction window and adds those readings together. OpenCode 2.x reports a running session total that includes earlier work in the same session. Start a new session for fresh context. To keep working here, focus the goal and replace it with `/goal <objective> --max-tokens <n>`, choosing a limit above current usage.
+
+The separate `--token-budget` counts input, cache writes, output and reasoning. On OpenCode 2.x the budget starts at the session usage recorded when the goal is created. The context limit still includes earlier work. Exhaustion is terminal.
 
 ### Completion verification
 
@@ -255,8 +263,8 @@ Completion and blocking use structured agent tools (`registerTools: true`). If `
 | Tool | Arguments | Behavior |
 |:---|:---|:---|
 | `get_goal` | _(none)_ | Returns the focused goal, remaining token and completion-budget details, or `null` if no goal is focused. |
-| `create_goal` | `objective` (string), `token_budget` (optional positive integer) | Creates an active goal (`token_budget` sets the advisory API-cost ceiling; `null` = unbounded). Fails if an unfinished goal already exists in the session; terminal goals do not block creation. |
-| `update_goal` | `status` (`"complete"` \| `"blocked"`) | Transitions the focused goal. Accepts only `status`. |
+| `create_goal` | `objective` (string), `token_budget` (optional positive integer) | Creates an active goal when no unfinished goal exists. The optional charged-token limit has the same terminal effect as `--token-budget`. |
+| `update_goal` | `status` (`"complete"` \| `"blocked"`) | Records a claim on the focused goal. A queued step cannot accept a claim. Use `focus_goal` to select the running step first. |
 | `list_goals` | _(none)_ | Lists all goals in the current session. |
 | `focus_goal` | `goal_id` (string) | Changes the focused goal in the current session. |
 | `propose_goal_change` | proposal fields | Records a pending proposal for user review via `/goal accept` or `/goal reject`. Agents cannot raise turn or token ceilings directly. |
@@ -264,8 +272,8 @@ Completion and blocking use structured agent tools (`registerTools: true`). If `
 
 Goal statuses are `active`, `paused`, `blocked`, `budgetLimited`, and `complete`:
 
-- `complete` and `budgetLimited` are terminal. A `budgetLimited` goal cannot be resumed, paused, or moved to `blocked`, and does not block `create_goal`.
-- Calling `update_goal {status: "complete"}` records a pending completion claim that the completion gate evaluates after the current step finishes.
+- `complete` and `budgetLimited` are terminal. A `budgetLimited` goal stays visible across restarts until cleared. It cannot be resumed, paused, or moved to `blocked`, and does not block `create_goal`.
+- Calling `update_goal {status: "complete"}` records a pending claim. The completion gate evaluates it after the step finishes. For local checks, cite the exact non-sensitive command and result in the final reply so the judge can match the recorded run.
 - Calling `update_goal {status: "blocked"}` captures the blocker reason from the assistant's latest turn text and rejects the transition until the same blocker recurs `maxBlockedTurns` consecutive times (default `3`, configurable via `--max-blocked-turns`). The streak persists across idle turns when re-asserted and resets on `/goal resume` or any non-blocked turn.
 
 ## Configuration & Persistence
@@ -282,9 +290,9 @@ State root resolution follows this precedence order:
 
 On OpenCode 2.x the companion asks the server plugin for its resolved state root, so `stateRoot` needs setting only on the server entry in `opencode.json`. A `stateRoot` on the companion's own `cli.json` entry overrides that answer. If the server plugin does not answer, the companion falls back to `FIXATE_ON_STATE_ROOT`, then the default. On OpenCode 1.x the two entries resolve the root independently: pass the identical `stateRoot` to both, or set `FIXATE_ON_STATE_ROOT`.
 
-Active goals loaded from disk after a restart open in a `paused` state with a recovery note so unattended continuations do not resume automatically.
+After a restart, active goals enter recovery. Once the host uses that session again, its next eligible idle resumes the interrupted work with the existing budget. Opening a workspace alone does not restart other sessions. Explicit pauses survive a restart.
 
-Because each session persists to its own file, multiple OpenCode processes can share one worktree without locking each other out. If another live process already holds a session's write lease, the plugin still loads with all tools enabled and skips writing that session's state file.
+Multiple OpenCode processes can share one worktree. While another process owns a session, the plugin can show its saved goals and refuses changes to that session. Once the owner exits, changes can resume if the saved state is unchanged. If it changed, reload the plugin and check the current goals before retrying.
 
 ### Plugin options
 
@@ -338,6 +346,10 @@ When `maxTurns` or `maxTokens` is `0`, the limit is disabled and renders as `unl
 | `registerAgents` | `true` | Registers the `goal` and `goal-verify` agents (`config` hook on 1.x, `agent.transform` on 2.x), preserving existing agents with those names and leaving the default agent unchanged. |
 | `goalAgentName` | `"goal"` | Name for the auto-registered goal agent. |
 | `verifierAgentName` | `"goal-verify"` | Name for the auto-registered read-only verifier subagent. |
+| `idlePoller` | `true` | Checks for missed idle events and overdue background waits. Disabling it leaves those waits dependent on host events. |
+| `idlePollerIntervalMs` | `5000` | Interval between fallback checks. |
+| `idleQuietMs` | `10000` | Time an eligible assistant turn must stay unchanged before a fallback idle. |
+| `idleGraceMs` | `30000` | Delay after a native idle before fallback checks for the same session. Due verifier retries can run sooner. |
 | `goalMessages` | `true` | Enables user-visible announcements for verdicts, attestation faults, pauses, recovery turns, and unattested settlements (routed to structured logs and TUI toasts by default). |
 | `goalMessenger` | _(none)_ | Custom `(sessionID, text)` callback for routing announcements and command receipts. |
 | `sdkShape` | `"legacy"` | Session-client argument shape: `"legacy"` (`{ path, body, query }`) or `"flat"` (`{ sessionID, ... }`). |
@@ -356,7 +368,7 @@ When `maxTurns` or `maxTokens` is `0`, the limit is disabled and renders as `unl
 | Runtime and OS | Bun `>=1.0.0`, OpenCode 1.x (`>=1.17.18`), and OpenCode 2.x. Tested on Linux, macOS, and Windows. The npm install of 0.2.0 was exercised on OpenCode 1.19.6 and 2.4.5; earlier versions in range were compared with host source only (plugin loaders and OpenTUI imports). |
 | Package exports | `.` and `./server` load the server plugin and `./tui` loads the companion, each on both 1.x and 2.x. |
 | Experimental hooks | Relies on `experimental.chat.system.transform` and related lifecycle hooks. Re-test against your exact OpenCode build and provider stack before unattended runs. |
-| Read-only built-in judge | The built-in `goal-verify` subagent only uses `read`, `glob`, and `grep`. It cannot run shell commands and relies on workspace inspection plus evidence cited by the working agent. |
+| Read-only built-in judge | The built-in `goal-verify` subagent only uses `read`, `glob`, and `grep`. It inspects the workspace and the worker’s evidence. It can see recent session evidence for commands cited in the goal or final reply, choices selected in question dialogs, and subagent launches and returns. When a reply quotes a complete command result exactly, the judge can see where the quote matches. This channel sends no raw tool output, free-form replies or delegated prompts. The judge cannot run commands. |
 
 For TUI host API requirements, see [`docs/tui-integration.md#host-api-requirements`](docs/tui-integration.md#host-api-requirements).
 
@@ -386,8 +398,8 @@ Start by inspecting the current state, stop reason, brake usage, recorded claims
 
 ### When a goal does not continue
 
-1. Check whether the pause is self-resolving. Goals paused for `recovery` or `queued` sequence ordering resume automatically. Goals stopped by `explicit pause`, brakes, no-progress or no-tool-call limits, prompt failures, `recovery exhausted`, or a legacy `user intervention` pause from an older version wait for user action.
-2. Run `/goal resume` after addressing the cause. This resets the turn count and starts a fresh window for configured per-run limits while keeping the objective and history.
+1. Check whether the pause is self-resolving. The status view explains what clears a restart, queue or background wait. Allow it to clear automatically to preserve the current budget. Goals stopped by `explicit pause`, brakes, no-progress or no-tool-call limits, prompt failures, `recovery exhausted`, or a legacy `user intervention` pause from an older version wait for user action.
+2. For an exhausted context limit, start a new session or set a new goal with a higher limit. For a turn or stall limit, run `/goal resume` after addressing the cause. This preserves token usage, the objective and history.
 3. Inspect OpenCode's structured logs for persistence, prompt dispatch, or verifier faults, and verify that the working directory and state root match across server and TUI entries.
 
 **Privacy note:** Redact `state.json`, `.ledger.jsonl`, and `FIXATE_ON_EVENT_LOG` files before attaching them to public issues. They contain goal text, progress notes, local paths, and session identifiers.
